@@ -7230,7 +7230,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-engine-machining"
-version = "0.67.0"
+version = "0.69.0"
 dependencies = [
  "cad-geom",
  "schemars",
@@ -7361,7 +7361,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-feature-machining"
-version = "0.67.0"
+version = "0.69.0"
 dependencies = [
  "cad-geom",
  "cavalier_contours",
