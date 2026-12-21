@@ -217,12 +217,14 @@ pub(super) fn show_confirm(app: &mut SolveApp, ctx: &egui::Context) {
     let title = tr!(app, "ui.machining.menu_delete_setup").to_string();
     let message =
         tr!(app, "ui.machining.delete_setup_message", name = &setup.name, count = &setup.operations.len().to_string()).to_string();
+    let detail = tr!(app, "ui.machining.cannot_undo").to_string();
     let delete = tr!(app, "ui.machining.delete").to_string();
     let cancel = tr!(app, "ui.cancel").to_string();
     let (closed, answer) = crate::ui_kit::Confirm::new(egui::Id::unique(("sc_machining_delete_setup", id)), "delete", &title)
         .tone(crate::ui_kit::Tone::Warning)
         .actions(&delete, &cancel, None)
         .selected(crate::ui_kit::Action::Cancel)
+        .detail(&detail)
         .show(ctx, true, |ui| {
             ui.label(&message);
         });
