@@ -43,12 +43,17 @@ fn tools(report: &Value) -> Vec<Tool> {
 
 /// The library's tools as `(id, name)`, read from the engine the first time they are wanted.
 pub(super) fn library(app: &mut SolveApp) -> Vec<(u32, String)> {
+    library_tools(app).into_iter().map(|t| (t.id, t.name)).collect()
+}
+
+/// The library's tools in full, read from the engine the first time they are wanted.
+pub(super) fn library_tools(app: &mut SolveApp) -> Vec<Tool> {
     if app.machining.tools.report.is_none()
         && let Ok(reply) = app.session.execute("machining.tools.list", &json!({}))
     {
         app.machining.tools.report = Some(reply.get("library").cloned().unwrap_or(reply));
     }
-    app.machining.tools.report.as_ref().map(tools).unwrap_or_default().into_iter().map(|t| (t.id, t.name)).collect()
+    app.machining.tools.report.as_ref().map(tools).unwrap_or_default()
 }
 
 /// The ribbon's Tool Library: opens the card.

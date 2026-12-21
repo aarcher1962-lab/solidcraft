@@ -1,0 +1,622 @@
+//! Machining's two dialogs: the Setup dialog (modal) and the Operation dialog. Each edits a copy;
+//! OK sends it to the engine in one go and Cancel drops it, so nothing changes until OK.
+//!
+//! The Operation dialog is not modal: faces are picked in the design while it is open.
+
+use serde_json::{Map, Value, json};
+use solidcraft_feature_machining::tools::Tool;
+use solidcraft_feature_machining::{Adaptive, Bounds, Contour, Direction, Drill, FaceRef, Kind, Pocket, Side, StepMode, Stock, WorkOrigin};
+
+use super::{
+    CORNERS, DIRECTIONS, EDITOR_TABS, HEIGHTS, Numbers, SIDES, STEP_MODES, SetupView, TAB_GEOMETRY, TAB_HEIGHTS, TAB_PASSES, TAB_TOOL, Texts, chosen,
+    chosen_operation, length_row, mm, plain_error, refresh, settings, setups, tools,
+};
+use crate::{SolveApp, ui_kit};
+
+/// The Setup dialog's copy of a setup.
+pub(super) struct SetupDialog {
+    /// The setup it edits; `None` makes a new one.
+    setup: Option<u32>,
+    name: String,
+    /// What a blank name becomes.
+    placeholder: String,
+    stock: Stock,
+    origin: WorkOrigin,
+    /// Why OK was refused, shown until the next OK.
+    error: Option<String>,
+    /// The operation kind to open once the new setup is made (the ribbon asked for an operation
+    /// before there was a setup).
+    then: Option<&'static str>,
+}
+
+/// The Operation dialog's copy of an operation.
+pub(super) struct OpDialog {
+    /// The operation it edits; `None` adds a new one.
+    op: Option<u32>,
+    setup: u32,
+    setup_name: String,
+    /// The kind with its face or holes, side and direction; the lengths are in `numbers`.
+    kind: Kind,
+    tool: Option<u32>,
+    /// The tool the operation had when the dialog opened (an edit sends a tool only when changed).
+    original_tool: Option<u32>,
+    /// The operation's own copy of its tool, for one the library no longer has.
+    own_tool: Option<Tool>,
+    name: String,
+    side: Option<Side>,
+    direction: Direction,
+    numbers: Numbers,
+    /// The toolpath's pass count when the dialog opened, to start a pass count from.
+    passes: Option<u64>,
+    tab: usize,
+    error: Option<String>,
+}
+
+/// The kind as `machining.operation.add` names it.
+fn kind_id(kind: &Kind) -> &'static str {
+    match kind {
+        Kind::Contour(_) => "contour",
+        Kind::Pocket(_) => "pocket",
+        Kind::Drill(_) => "drill",
+        Kind::Adaptive(_) => "adaptive",
+    }
+}
+
+/// Runs `id`; on success the card shows the project it reports and its new setup or operation.
+fn try_run(app: &mut SolveApp, id: &str, params: &Value) -> Result<Value, String> {
+    let reply = app.session.execute(id, params).map_err(|e| plain_error(&e))?;
+    if let Some(setup) = reply.get("setup").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()) {
+        app.machining.selected = Some(setup);
+    }
+    if let Some(op) = reply.get("operation").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()) {
+        app.machining.operation = Some(op);
+    }
+    app.machining.error = None;
+    app.machining.path = None;
+    app.machining.posted = None;
+    app.machining.sim = None;
+    app.machining.report = Some(reply.get("project").cloned().unwrap_or_else(|| reply.clone()));
+    app.machining.reported_for = Some((app.session.uid, app.session.revision));
+    Ok(reply)
+}
+
+/// The faces picked in the design, with their names, in the order picked.
+fn picked_faces(app: &mut SolveApp) -> Vec<FaceRef> {
+    let Ok(reply) = app.session.execute("selection.get", &json!({})) else { return Vec::new() };
+    reply
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| item.get("kind").and_then(Value::as_str) == Some("face"))
+                .filter_map(|item| {
+                    let body = item.get("body")?.as_str()?.to_string();
+                    let index = usize::try_from(item.get("index")?.as_u64()?).ok()?;
+                    let name = item.get("name").and_then(Value::as_str).map(str::to_string);
+                    Some(FaceRef { body, index, name })
+                })
+                .take(solidcraft_feature_machining::operation::MAX_HOLES)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Gives the kind the faces picked: every hole wall for drilling, else the first face.
+fn take_faces(kind: &mut Kind, faces: Vec<FaceRef>) {
+    match kind {
+        Kind::Drill(d) => d.faces = faces,
+        Kind::Contour(Contour { face, .. }) | Kind::Pocket(Pocket { face, .. }) | Kind::Adaptive(Adaptive { face, .. }) => {
+            if let Some(first) = faces.into_iter().next() {
+                *face = first;
+            }
+        }
+    }
+}
+
+/// Whether the kind has what it cuts: a face, or at least one hole.
+fn has_geometry(kind: &Kind) -> bool {
+    match kind {
+        Kind::Drill(d) => !d.faces.is_empty(),
+        Kind::Contour(Contour { face, .. }) | Kind::Pocket(Pocket { face, .. }) | Kind::Adaptive(Adaptive { face, .. }) => !face.body.is_empty(),
+    }
+}
+
+/// The model's box from a project report.
+fn model_box(report: &Value) -> Option<Bounds> {
+    let corner = |k: &str| -> Option<[f64; 3]> { serde_json::from_value(report.get("model_box")?.get(k)?.clone()).ok() };
+    Bounds::new(corner("min")?, corner("max")?)
+}
+
+/// Opens the Setup dialog: on the setup `id`, or on a new setup. `then` opens that operation's
+/// dialog once a new setup is made.
+pub(super) fn open_setup(app: &mut SolveApp, id: Option<u32>, then: Option<&'static str>) {
+    refresh(app);
+    let report = app.machining.report.clone().unwrap_or(Value::Null);
+    let all = setups(&report);
+    let existing = id.and_then(|id| all.iter().find(|s| s.id == id).cloned());
+    let placeholder = existing.as_ref().map_or_else(|| format!("Setup {}", all.len() + 1), |s| s.name.clone());
+    let dialog = match existing {
+        Some(s) => SetupDialog { setup: Some(s.id), name: s.name, placeholder, stock: s.stock, origin: s.origin, error: None, then: None },
+        None => SetupDialog {
+            setup: None,
+            name: String::new(),
+            placeholder,
+            stock: Stock::default(),
+            origin: WorkOrigin::default(),
+            error: then.map(|_| tr!(app, "ui.machining.setup_first").to_string()),
+            then,
+        },
+    };
+    app.machining.op_dialog = None;
+    app.machining.setup_dialog = Some(dialog);
+    app.machining.open = true;
+}
+
+/// Opens the Operation dialog for a new operation of `kind` in the card's setup, with the faces
+/// picked in the design. Without a setup, the Setup dialog comes first.
+pub(super) fn open_new_operation(app: &mut SolveApp, kind: &'static str) {
+    refresh(app);
+    let report = app.machining.report.clone().unwrap_or(Value::Null);
+    let Some(setup) = chosen(app, &setups(&report)) else {
+        open_setup(app, None, Some(kind));
+        return;
+    };
+    let mut new_kind = match kind {
+        "pocket" => Kind::Pocket(Pocket::default()),
+        "adaptive" => Kind::Adaptive(Adaptive::default()),
+        "drill" => Kind::Drill(Drill::default()),
+        _ => Kind::Contour(Contour::default()),
+    };
+    let faces = picked_faces(app);
+    take_faces(&mut new_kind, faces);
+    // A new operation cuts with the chosen operation's tool, else the library's first.
+    let library = tools::library(app);
+    let tool = chosen_operation(app, &setup)
+        .map(|o| o.tool.id)
+        .filter(|id| library.iter().any(|(t, _)| t == id))
+        .or_else(|| library.first().map(|(t, _)| *t));
+    let (side, direction, numbers) = settings(&new_kind);
+    app.machining.setup_dialog = None;
+    app.machining.op_dialog = Some(OpDialog {
+        op: None,
+        setup: setup.id,
+        setup_name: setup.name,
+        kind: new_kind,
+        tool,
+        original_tool: None,
+        own_tool: None,
+        name: String::new(),
+        side,
+        direction,
+        numbers,
+        passes: None,
+        tab: TAB_TOOL,
+        error: None,
+    });
+    app.machining.open = true;
+}
+
+/// Opens the Operation dialog on the operation `id` of `setup`.
+pub(super) fn open_operation(app: &mut SolveApp, setup: &SetupView, id: u32) {
+    let Some(op) = setup.operations.iter().find(|o| o.id == id).cloned() else { return };
+    let (side, direction, numbers) = settings(&op.kind);
+    let passes = app.machining.path.as_ref().filter(|p| p.key.0 == id).and_then(|p| p.summary.as_ref().ok().map(|(n, _, _)| *n));
+    app.machining.setup_dialog = None;
+    app.machining.op_dialog = Some(OpDialog {
+        op: Some(op.id),
+        setup: setup.id,
+        setup_name: setup.name.clone(),
+        kind: op.kind,
+        tool: Some(op.tool.id),
+        original_tool: Some(op.tool.id),
+        own_tool: Some(op.tool),
+        name: op.name,
+        side,
+        direction,
+        numbers,
+        passes,
+        tab: TAB_TOOL,
+        error: None,
+    });
+    app.machining.open = true;
+}
+
+/// A modal card with the kit's header and OK/Cancel footer. Returns whether it was closed (its
+/// close button, Esc or a click outside) and the footer's action.
+fn modal(
+    ctx: &egui::Context,
+    id: egui::Id,
+    title: &str,
+    ok: &str,
+    cancel: &str,
+    valid: bool,
+    body: impl FnOnce(&mut egui::Ui),
+) -> (bool, ui_kit::Action) {
+    let t = solidcraft_theme::Tokens::get();
+    let window = ui_kit::Window::new(id, "list", title).fields().actions(ok, cancel, None);
+    let frame = ui_kit::Container::new(ctx, ui_kit::Surface::Window).frame(ctx, t.dialog_body, crate::frame::Side::Right).inner_margin(0.0);
+    let width = (t.form_card_width * 1.5).min(ctx.content_rect().width()) - frame.total_margin().sum().x;
+    let shown = ui_kit::Container::new(ctx, ui_kit::Surface::Window)
+        .modal(id)
+        .backdrop_color(t.tab_on_fill_dark.gamma_multiply(0.35))
+        .frame(frame)
+        .show(ctx, |ui| {
+            ui.set_width(width.max(0.0));
+            let result = window.content(ui, valid, body, |_| {});
+            ui_kit::Container::finish_content(ui, frame);
+            result
+        });
+    crate::scenario::publish_rect("dialog:window", shown.response.rect);
+    let (close, action) = shown.inner;
+    (close || shown.should_close(), action)
+}
+
+/// Draws whichever dialog is open.
+pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context) {
+    show_setup(app, ctx);
+    show_operation(app, ctx);
+}
+
+fn show_setup(app: &mut SolveApp, ctx: &egui::Context) {
+    let Some(mut d) = app.machining.setup_dialog.take() else { return };
+    let text = Texts::new(app);
+    let report = app.machining.report.clone().unwrap_or(Value::Null);
+    let placed = d.stock.place(model_box(&report)).ok();
+    let title = if d.setup.is_some() { text.edit_setup.clone() } else { text.new_setup.clone() };
+    let invalid = d.stock.validate().err().map(|e| e.to_string());
+    let (close, action) = modal(ctx, egui::Id::unique("sc_machining_setup_dialog"), &title, &text.ok, &text.cancel, invalid.is_none(), |ui| {
+        ui_kit::row(ui, &text.setup_name, |ui| ui_kit::text_field_reserving(ui, &mut d.name, &d.placeholder, 0.0));
+        ui_kit::text(ui, &text.stock, ui_kit::Text::Heading("machining_stock"));
+        let modes = [text.from_model.as_str(), text.fixed.as_str()];
+        let mut mode = usize::from(matches!(d.stock, Stock::Fixed { .. }));
+        if ui_kit::choice_row(ui, &text.stock_mode, "machining_stock_mode", &mut mode, &modes).changed() {
+            // A fixed block starts at the size the stock has now, so nothing jumps.
+            d.stock = match (mode, placed) {
+                (1, Some(b)) => {
+                    let [x, y, z] = b.size();
+                    Stock::Fixed { x, y, z }
+                }
+                (1, None) => Stock::Fixed { x: 100.0, y: 100.0, z: 20.0 },
+                _ => Stock::default(),
+            };
+        }
+        match &mut d.stock {
+            Stock::FromModel { side, top, bottom } => {
+                let margin = 0.0..=solidcraft_feature_machining::setup::MAX_MARGIN;
+                length_row(ui, &text.side, side, margin.clone());
+                length_row(ui, &text.top, top, margin.clone());
+                length_row(ui, &text.bottom, bottom, margin);
+            }
+            Stock::Fixed { x, y, z } => {
+                let size = solidcraft_feature_machining::setup::MIN_STOCK..=solidcraft_feature_machining::setup::MAX_STOCK;
+                length_row(ui, &text.size_x, x, size.clone());
+                length_row(ui, &text.size_y, y, size.clone());
+                length_row(ui, &text.size_z, z, size);
+            }
+        }
+        if let Some(b) = placed {
+            let [x, y, z] = b.size();
+            let line = text.stock_size.replace("{x}", &mm(x)).replace("{y}", &mm(y)).replace("{z}", &mm(z));
+            ui_kit::text(ui, &line, ui_kit::Text::Note("machining_stock_size"));
+        }
+        if let Some(why) = &invalid {
+            ui_kit::text(ui, why, ui_kit::Text::Error("machining_stock_problem"));
+        }
+        ui_kit::text(ui, &text.origin, ui_kit::Text::Heading("machining_origin"));
+        let corners: Vec<&str> = text.corners.iter().map(String::as_str).collect();
+        let mut corner = CORNERS.iter().position(|c| *c == d.origin.corner).unwrap_or(0);
+        if ui_kit::choice_row(ui, &text.corner, "machining_origin_corner", &mut corner, &corners).changed() {
+            d.origin.corner = CORNERS.get(corner).copied().unwrap_or_default();
+        }
+        let heights: Vec<&str> = text.heights.iter().map(String::as_str).collect();
+        let mut height = HEIGHTS.iter().position(|h| *h == d.origin.height).unwrap_or(0);
+        if ui_kit::choice_row(ui, &text.height, "machining_origin_height", &mut height, &heights).changed() {
+            d.origin.height = HEIGHTS.get(height).copied().unwrap_or_default();
+        }
+        if let Some(b) = placed {
+            let [x, y, z] = d.origin.point(&b);
+            let line = text.origin_at.replace("{x}", &mm(x)).replace("{y}", &mm(y)).replace("{z}", &mm(z));
+            ui_kit::text(ui, &line, ui_kit::Text::Note("machining_origin_at"));
+        }
+        if let Some(error) = &d.error {
+            ui_kit::text(ui, error, ui_kit::Text::Error("machining_setup_error"));
+        }
+    });
+    match action {
+        ui_kit::Action::Ok if invalid.is_none() => match apply_setup(app, &d) {
+            Ok(()) => {
+                if let Some(kind) = d.then {
+                    open_new_operation(app, kind);
+                }
+            }
+            Err(e) => {
+                d.error = Some(e);
+                app.machining.setup_dialog = Some(d);
+            }
+        },
+        ui_kit::Action::Cancel => {}
+        _ if close => {}
+        _ => app.machining.setup_dialog = Some(d),
+    }
+}
+
+/// Sends the Setup dialog's copy: a new setup is added, then given its name, stock and origin.
+/// When the new setup can't take them, it is removed again, so Cancel leaves nothing behind.
+fn apply_setup(app: &mut SolveApp, d: &SetupDialog) -> Result<(), String> {
+    let mut changes = json!({"stock": d.stock, "origin": d.origin});
+    let name = d.name.trim();
+    if !name.is_empty()
+        && let Value::Object(map) = &mut changes
+    {
+        map.insert("name".into(), json!(name));
+    }
+    let (id, added) = match d.setup {
+        Some(id) => (id, false),
+        None => {
+            let reply = try_run(app, "machining.setup.add", &json!({}))?;
+            let id = reply.get("setup").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).ok_or_else(|| "no setup was made".to_string())?;
+            (id, true)
+        }
+    };
+    if let Value::Object(map) = &mut changes {
+        map.insert("setup".into(), json!(id));
+    }
+    match try_run(app, "machining.setup.edit", &changes) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            if added {
+                let _ = try_run(app, "machining.setup.remove", &json!({"setup": id}));
+            }
+            Err(e)
+        }
+    }
+}
+
+fn show_operation(app: &mut SolveApp, ctx: &egui::Context) {
+    let Some(mut d) = app.machining.op_dialog.take() else { return };
+    let text = Texts::new(app);
+    let library = tools::library_tools(app);
+    let tool: Option<Tool> =
+        d.tool.and_then(|id| library.iter().find(|t| t.id == id).cloned().or_else(|| d.own_tool.clone().filter(|own| own.id == id)));
+    let kind_label = match &d.kind {
+        Kind::Contour(_) => &text.kind_contour,
+        Kind::Pocket(_) => &text.kind_pocket,
+        Kind::Drill(_) => &text.kind_drill,
+        Kind::Adaptive(_) => &text.kind_adaptive,
+    };
+    let title = if d.op.is_some() { d.name.clone() } else { text.new_operation.replace("{kind}", kind_label) };
+    let valid = tool.is_some() && has_geometry(&d.kind);
+    let mut use_picked = false;
+    let (close, action) = ui_kit::Window::new(egui::Id::unique("sc_machining_op_dialog"), "list", &title)
+        .fields()
+        .actions(&text.ok, &text.cancel, None)
+        .show(ctx, valid, |ui| {
+            ui_kit::text(ui, &text.in_setup.replace("{setup}", &d.setup_name), ui_kit::Text::Note("machining_op_setup"));
+            ui_kit::row(ui, &text.operation_name, |ui| ui_kit::text_field_reserving(ui, &mut d.name, kind_label, 0.0));
+            let tab_names: Vec<&str> = text.editor_tabs.iter().map(String::as_str).collect();
+            let mut tab = d.tab.min(EDITOR_TABS - 1);
+            if ui_kit::segmented(ui, &mut tab, &tab_names, ui_kit::Segments::default()) {
+                d.tab = tab;
+            }
+            match tab {
+                TAB_TOOL => tool_tab(ui, &text, &mut d, &library, tool.as_ref()),
+                TAB_GEOMETRY => use_picked = geometry_tab(ui, &text, &mut d),
+                TAB_HEIGHTS => {
+                    length_row(ui, &text.clearance, &mut d.numbers.clearance, 0.5..=500.0);
+                    length_row(ui, &text.bottom_offset, &mut d.numbers.bottom_offset, -1000.0..=1000.0);
+                    ui_kit::text(ui, &text.heights_note, ui_kit::Text::Note("machining_heights_note"));
+                }
+                TAB_PASSES => passes_tab(ui, &text, &mut d, tool.as_ref()),
+                _ => {
+                    ui_kit::text(ui, &text.linking_note, ui_kit::Text::Note("machining_linking_note"));
+                }
+            }
+            if !has_geometry(&d.kind) {
+                let need = if matches!(d.kind, Kind::Drill(_)) { &text.need_holes } else { &text.need_face };
+                ui_kit::text(ui, need, ui_kit::Text::Note("machining_need_geometry"));
+            }
+            if let Some(error) = &d.error {
+                ui_kit::text(ui, error, ui_kit::Text::Error("machining_op_error"));
+            }
+        });
+    if use_picked {
+        let faces = picked_faces(app);
+        if !faces.is_empty() {
+            take_faces(&mut d.kind, faces);
+        }
+    }
+    match action {
+        ui_kit::Action::Ok if valid => match apply_operation(app, &d) {
+            Ok(()) => {}
+            Err(e) => {
+                d.error = Some(e);
+                app.machining.op_dialog = Some(d);
+            }
+        },
+        ui_kit::Action::Cancel => {}
+        _ if close => {}
+        _ => app.machining.op_dialog = Some(d),
+    }
+}
+
+/// The Tool tab: the library's tools (plus the operation's own copy when the library no longer
+/// has it), and the chosen tool's sizes and feeds.
+fn tool_tab(ui: &mut egui::Ui, text: &Texts, d: &mut OpDialog, library: &[Tool], tool: Option<&Tool>) {
+    let mut ids: Vec<u32> = library.iter().map(|t| t.id).collect();
+    let mut names: Vec<&str> = library.iter().map(|t| t.name.as_str()).collect();
+    if let Some(own) = d.own_tool.as_ref().filter(|own| !ids.contains(&own.id)) {
+        ids.push(own.id);
+        names.push(own.name.as_str());
+    }
+    if names.is_empty() {
+        ui_kit::text(ui, &text.library_empty, ui_kit::Text::Note("machining_library_empty"));
+        return;
+    }
+    let mut index = d.tool.and_then(|id| ids.iter().position(|t| *t == id)).unwrap_or(0);
+    if ui_kit::choice_row(ui, &text.tool, "machining_op_tool", &mut index, &names).changed() || d.tool.is_none() {
+        d.tool = ids.get(index).copied();
+    }
+    if let Some(t) = tool {
+        let sizes =
+            text.tool_sizes.replace("{diameter}", &mm(t.diameter)).replace("{flutes}", &t.flutes.to_string()).replace("{flute}", &mm(t.flute_length));
+        ui_kit::text(ui, &sizes, ui_kit::Text::Note("machining_tool_sizes"));
+        let feeds = text
+            .tool_feeds
+            .replace("{rpm}", &format!("{:.0}", t.cutting.spindle_rpm))
+            .replace("{feed}", &format!("{:.0}", t.cutting.feed))
+            .replace("{plunge}", &format!("{:.0}", t.cutting.plunge_feed));
+        ui_kit::text(ui, &feeds, ui_kit::Text::Note("machining_tool_feeds"));
+    }
+}
+
+/// The Geometry tab: what it cuts, the side and the holding tabs. Returns whether Use Selected
+/// was clicked.
+fn geometry_tab(ui: &mut egui::Ui, text: &Texts, d: &mut OpDialog) -> bool {
+    match &d.kind {
+        Kind::Drill(drill) => {
+            ui_kit::text(ui, &text.holes.replace("{count}", &drill.faces.len().to_string()), ui_kit::Text::Note("machining_holes"));
+        }
+        Kind::Contour(Contour { face, .. }) | Kind::Pocket(Pocket { face, .. }) | Kind::Adaptive(Adaptive { face, .. }) => {
+            if !face.body.is_empty() {
+                let which = face.name.clone().unwrap_or_else(|| (face.index + 1).to_string());
+                ui_kit::text(ui, &text.face_cut.replace("{face}", &which).replace("{body}", &face.body), ui_kit::Text::Note("machining_face"));
+            }
+        }
+    }
+    let picked = ui_kit::button(ui, text.use_selected.as_str(), ui_kit::Button::Small).clicked();
+    if let Some(saved) = d.side {
+        let sides: Vec<&str> = text.sides.iter().map(String::as_str).collect();
+        let mut side = SIDES.iter().position(|s| *s == saved).unwrap_or(0);
+        if ui_kit::choice_row(ui, &text.cut_side, "machining_op_side", &mut side, &sides).changed() {
+            d.side = SIDES.get(side).copied();
+        }
+    }
+    if let Some(tabs) = &mut d.numbers.tabs {
+        ui_kit::row(ui, &text.tabs, |ui| ui_kit::number_field(ui, &mut tabs.count, 0..=solidcraft_feature_machining::operation::MAX_TABS, 0.05, ""));
+        if tabs.count > 0 {
+            length_row(ui, &text.tab_width, &mut tabs.width, 0.5..=100.0);
+            length_row(ui, &text.tab_height, &mut tabs.height, 0.1..=100.0);
+        }
+    }
+    picked
+}
+
+/// The Passes tab: direction, stock to leave, stepdown, peck and load.
+fn passes_tab(ui: &mut egui::Ui, text: &Texts, d: &mut OpDialog, tool: Option<&Tool>) {
+    let directions: Vec<&str> = text.directions.iter().map(String::as_str).collect();
+    let mut direction = DIRECTIONS.iter().position(|x| *x == d.direction).unwrap_or(0);
+    if ui_kit::choice_row(ui, &text.direction, "machining_op_direction", &mut direction, &directions).changed() {
+        d.direction = DIRECTIONS.get(direction).copied().unwrap_or_default();
+    }
+    if let Some(leave) = &mut d.numbers.stock_to_leave {
+        length_row(ui, &text.stock_to_leave, leave, 0.0..=100.0);
+    }
+    // The stepdown: automatic, a number of passes or a pass depth.
+    let auto_depth = match (&d.kind, tool) {
+        (Kind::Adaptive(_), Some(t)) => (2.0 * t.diameter).min(t.flute_length),
+        (_, Some(t)) => t.cutting.stepdown,
+        (_, None) => 1.0,
+    };
+    let mut mode = STEP_MODES.iter().position(|m| *m == d.numbers.stepdown.mode).unwrap_or(0);
+    let modes: Vec<&str> = text.step_modes.iter().map(String::as_str).collect();
+    let picked = ui_kit::row(ui, &text.stepdown, |ui| ui_kit::segmented(ui, &mut mode, &modes, ui_kit::Segments::default()));
+    if picked && let Some(next) = STEP_MODES.get(mode) {
+        // A count or depth not typed yet starts at what the operation cuts now.
+        let step = &mut d.numbers.stepdown;
+        step.mode = *next;
+        if step.passes == 0 {
+            step.passes = d.passes.and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0).unwrap_or(1);
+        }
+        if step.depth == 0.0 {
+            step.depth = auto_depth;
+        }
+    }
+    match d.numbers.stepdown.mode {
+        StepMode::Auto => {
+            let note = match &d.kind {
+                Kind::Adaptive(_) => &text.step_auto_adaptive,
+                Kind::Drill(_) => &text.step_auto_drill,
+                _ => &text.step_auto,
+            };
+            ui_kit::text(ui, &note.replace("{depth}", &format!("{auto_depth:.2}")), ui_kit::Text::Note("machining_step_auto"));
+            if let Some(peck) = &mut d.numbers.peck {
+                length_row(ui, &text.peck, peck, 0.0..=100.0);
+            }
+        }
+        StepMode::Passes => {
+            ui_kit::row(ui, &text.pass_count, |ui| {
+                ui_kit::number_field(ui, &mut d.numbers.stepdown.passes, 1..=solidcraft_feature_machining::operation::MAX_STEP_PASSES, 0.05, "")
+            });
+        }
+        StepMode::Depth => {
+            length_row(ui, &text.pass_depth, &mut d.numbers.stepdown.depth, 0.01..=500.0);
+        }
+    }
+    if let Some(load) = &mut d.numbers.load {
+        length_row(ui, &text.load, load, 0.0..=100.0);
+        ui_kit::text(ui, &text.automatic, ui_kit::Text::Note("machining_automatic"));
+    }
+}
+
+/// Sends the Operation dialog's copy: `machining.operation.add` for a new operation, else
+/// `machining.operation.edit`, with every setting at once.
+fn apply_operation(app: &mut SolveApp, d: &OpDialog) -> Result<(), String> {
+    let mut p = Map::new();
+    let tool = d.tool.ok_or_else(|| tr!(app, "ui.machining.library_empty").to_string())?;
+    match d.op {
+        None => {
+            p.insert("setup".into(), json!(d.setup));
+            p.insert("kind".into(), json!(kind_id(&d.kind)));
+            p.insert("tool".into(), json!(tool));
+        }
+        Some(id) => {
+            p.insert("operation".into(), json!(id));
+            if d.original_tool != Some(tool) {
+                p.insert("tool".into(), json!(tool));
+            }
+        }
+    }
+    let name = d.name.trim();
+    if !name.is_empty() {
+        p.insert("name".into(), json!(name));
+    }
+    match &d.kind {
+        Kind::Drill(drill) => {
+            p.insert("faces".into(), json!(drill.faces));
+        }
+        Kind::Contour(Contour { face, .. }) | Kind::Pocket(Pocket { face, .. }) | Kind::Adaptive(Adaptive { face, .. }) => {
+            p.insert("face".into(), json!(face));
+        }
+    }
+    if let Some(side) = d.side {
+        p.insert("side".into(), json!(side));
+    }
+    p.insert("direction".into(), json!(d.direction));
+    let n = &d.numbers;
+    p.insert("bottom_offset".into(), json!(n.bottom_offset));
+    p.insert("clearance".into(), json!(n.clearance));
+    if let Some(leave) = n.stock_to_leave {
+        p.insert("stock_to_leave".into(), json!(leave));
+    }
+    if let Some(tabs) = n.tabs {
+        p.insert("tabs".into(), json!(tabs));
+    }
+    if let Some(peck) = n.peck {
+        p.insert("peck".into(), json!(peck));
+    }
+    if let Some(load) = n.load {
+        p.insert("load".into(), json!(load));
+    }
+    p.insert("stepdown".into(), json!(n.stepdown));
+    let id = if d.op.is_some() { "machining.operation.edit" } else { "machining.operation.add" };
+    try_run(app, id, &Value::Object(p)).map(|_| ())
+}
+
+/// While the Setup dialog is open: the stock and work zero it would make, for the viewport.
+pub(super) fn setup_preview(app: &SolveApp) -> Option<(Bounds, [f64; 3])> {
+    let d = app.machining.setup_dialog.as_ref()?;
+    let report = app.machining.report.as_ref()?;
+    let stock = d.stock.place(model_box(report)).ok()?;
+    Some((stock, d.origin.point(&stock)))
+}

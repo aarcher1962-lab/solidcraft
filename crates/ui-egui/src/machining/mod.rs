@@ -1,19 +1,21 @@
-//! Machining (fork-only): the CAM workspace's ribbon tab, its card and its viewport overlay.
+//! Machining (fork-only): the CAM workspace's ribbon tab, its card, its dialogs and its viewport
+//! overlay.
 //!
-//! The card lists the design's machining project and edits the chosen setup's stock and work
-//! origin through `machining.*` commands; the engine keeps the project and its sidecar file
-//! (`crates/engine-machining`). While the card is open the viewport shows the setup's stock box
-//! and its work zero. Upstream files only name this module, its state field, the tab, the
+//! The card lists the design's machining project: its setups and each setup's operations. The
+//! Setup dialog (modal) and the Operation dialog ([`dialogs`]) edit them, sending nothing until
+//! OK; the engine keeps the project and its sidecar file (`crates/engine-machining`). While the
+//! card is open the viewport shows the setup's stock box and its work zero. Upstream files only name this module, its state field, the tab, the
 //! overlay call and the commands that open the card, so syncing with SolidCraft stays easy.
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 use solidcraft_feature_machining::{
-    Adaptive, Bounds, Contour, Direction, Kind, Operation, OriginCorner, OriginHeight, Pocket, Side, StepMode, Stepdown, Stock, Tabs, WorkOrigin,
+    Bounds, Direction, Kind, Operation, OriginCorner, OriginHeight, Side, StepMode, Stepdown, Stock, Tabs, WorkOrigin,
 };
 
 use crate::{SolveApp, ui_kit};
 
+mod dialogs;
 mod sim;
 mod tools;
 
@@ -86,9 +88,8 @@ pub(crate) fn leave_workspace(app: &mut SolveApp) {
 fn close_card(app: &mut SolveApp) {
     app.machining.open = false;
     app.machining.sim = None;
-    app.machining.draft = None;
-    app.machining.setup_name = None;
-    app.machining.op_draft = None;
+    app.machining.setup_dialog = None;
+    app.machining.op_dialog = None;
 }
 
 /// Fork-only messages kept in English alone: the translation checks skip them (other languages
@@ -120,18 +121,12 @@ pub struct Machining {
     error: Option<String>,
     /// The setup the card edits.
     selected: Option<u32>,
-    /// A setup name being typed, not yet sent: the setup and the name.
-    setup_name: Option<(u32, String)>,
-    /// A stock being dragged, not yet sent: the setup and its stock.
-    draft: Option<(u32, Stock)>,
     /// The tool library card.
     tools: tools::ToolsCard,
     /// The design (session and file) last seen, so a first save or Save As writes the project too.
     seen_file: Option<(u64, Option<String>)>,
     /// The operation the card edits.
     operation: Option<u32>,
-    /// An operation's numbers being dragged, not yet sent.
-    op_draft: Option<(u32, Numbers)>,
     /// The chosen operation's toolpath, for the summary line and the drawing.
     path: Option<PathView>,
     /// What the last post wrote, worded for the card.
@@ -140,8 +135,10 @@ pub struct Machining {
     sim: Option<sim::SimView>,
     /// While the Machining workspace is chosen: the design tab to go back to on leaving it.
     workspace: Option<String>,
-    /// The operation editor's tab ([`TAB_TOOL`] and the rest).
-    editor_tab: usize,
+    /// The Setup dialog, while it is open.
+    setup_dialog: Option<dialogs::SetupDialog>,
+    /// The Operation dialog, while it is open.
+    op_dialog: Option<dialogs::OpDialog>,
 }
 
 /// A toolpath as the card keeps it: what it was made for, its strokes and its summary.
@@ -211,41 +208,18 @@ pub(crate) fn start(app: &mut SolveApp, id: &str) {
             }
             return;
         }
+        // The ribbon's Setup: a new setup, in the Setup dialog.
+        "machining.project" => {
+            dialogs::open_setup(app, None, None);
+            return;
+        }
         _ => {
             run(app, id, &json!({}));
             return;
         }
     };
-    new_operation(app, kind);
-}
-
-/// Adds an operation of `kind` to the card's setup (a new setup when there is none), cutting with
-/// the chosen operation's tool, else the library's first; its face is the one picked in the design.
-fn new_operation(app: &mut SolveApp, kind: &str) {
-    refresh(app);
-    let report = app.machining.report.clone().unwrap_or(Value::Null);
-    let setup = match chosen(app, &setups(&report)) {
-        Some(setup) => setup,
-        None => {
-            run(app, "machining.setup.add", &json!({}));
-            let report = app.machining.report.clone().unwrap_or(Value::Null);
-            let Some(setup) = chosen(app, &setups(&report)) else { return };
-            setup
-        }
-    };
-    let library = tools::library(app);
-    let tool = chosen_operation(app, &setup)
-        .map(|o| o.tool.id)
-        .filter(|id| library.iter().any(|(t, _)| t == id))
-        .or_else(|| library.first().map(|(t, _)| *t));
-    let Some(tool) = tool else {
-        app.machining.error = Some(tr!(app, "ui.machining.library_empty").to_string());
-        return;
-    };
     app.machining.sim = None;
-    app.machining.op_draft = None;
-    app.machining.editor_tab = TAB_GEOMETRY;
-    run(app, "machining.operation.add", &json!({"setup": setup.id, "tool": tool, "kind": kind}));
+    dialogs::open_new_operation(app, kind);
 }
 
 /// Runs `id` and refreshes the card from the project it reports.
@@ -360,8 +334,10 @@ enum Action {
     SelectOperation(u32),
     /// Posts the setup for GRBL.
     Post(u32),
-    /// Shows another tab of the operation editor.
-    EditorTab(usize),
+    /// Opens the Setup dialog: on a setup, or on a new one.
+    EditSetup(Option<u32>),
+    /// Opens the Operation dialog on an operation.
+    EditOperation(u32),
 }
 
 /// `mm` with two decimals, trailing zeros dropped.
@@ -370,7 +346,7 @@ fn mm(v: f64) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-/// Draws the Machining card while it is open.
+/// Draws the Machining card (the project's setups and operations) and its dialogs while it is open.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     save_with_design(app);
     tools::show(app, ctx);
@@ -396,15 +372,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // The chosen setup's size and zero, worded with their values.
     let stock_line = setup.as_ref().and_then(|s| s.stock_box).map(|b| {
         let [x, y, z] = b.size();
-        tr!(app, "ui.machining.stock_size", x = &mm(x), y = &mm(y), z = &mm(z)).to_string()
+        text.stock_size.replace("{x}", &mm(x)).replace("{y}", &mm(y)).replace("{z}", &mm(z))
     });
     let origin_line = setup
         .as_ref()
         .and_then(|s| s.origin_point)
-        .map(|[x, y, z]| tr!(app, "ui.machining.origin_at", x = &mm(x), y = &mm(y), z = &mm(z)).to_string());
-    let lines = (stock_line, origin_line);
+        .map(|[x, y, z]| text.origin_at.replace("{x}", &mm(x)).replace("{y}", &mm(y)).replace("{z}", &mm(z)));
     let op = setup.as_ref().and_then(|s| chosen_operation(app, s));
-    let library = if setup.is_some() { tools::library(app) } else { Vec::new() };
     if let Some(op) = &op {
         ensure_path(app, op.id);
     }
@@ -415,28 +389,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
         Err(e) => Err(e.clone()),
     });
-    let op_draft = app.machining.op_draft;
-    let passes = app.machining.path.as_ref().and_then(|p| p.summary.as_ref().ok().map(|(n, _, _)| *n));
     let posted = app.machining.posted.clone();
-    let editor_tab = app.machining.editor_tab;
-    let mut new_op_draft = op_draft;
     let error = app.machining.error.clone();
-    let draft = app.machining.draft;
     let mut actions: Vec<Action> = Vec::new();
     let mut sim_actions: Vec<sim::SimAction> = Vec::new();
     let sim_text = sim::SimTexts::new(app);
     let sim_view = app.machining.sim.as_ref();
-    let mut new_draft = draft;
-    // The name field shows what is being typed, else the setup's own name (Setup N to start).
-    let mut name_edit = app
-        .machining
-        .setup_name
-        .clone()
-        .filter(|(id, _)| setup.as_ref().is_some_and(|s| s.id == *id))
-        .map(|(_, n)| n)
-        .or_else(|| setup.as_ref().map(|s| s.name.clone()))
-        .unwrap_or_default();
-    let mut name_typed = false;
     let closed = ui_kit::Window::new(egui::Id::unique("sc_machining"), "list", TAB_LABEL).show_body(ctx, |ui| {
         scrolling(ui, "machining_card", |ui| {
             ui_kit::text(ui, &text.setups, ui_kit::Text::Heading("machining_setups"));
@@ -451,39 +409,64 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 {
                     actions.push(Action::Select(s.id));
                 }
-                // Enter or leaving the field renames the setup; a blank name is refused and reverts.
-                let (enter, field) = ui_kit::row(ui, &text.setup_name, |ui| ui_kit::text_field_reserving(ui, &mut name_edit, &setup.name, 0.0));
-                name_typed = field.changed();
-                if (enter || field.lost_focus()) && name_edit.trim() != setup.name {
-                    actions.push(Action::Run("machining.setup.edit", json!({"setup": setup.id, "name": name_edit})));
+                for line in [&stock_line, &origin_line].into_iter().flatten() {
+                    ui_kit::text(ui, line, ui_kit::Text::Note("machining_setup_line"));
+                }
+                if let Some(problem) = &setup.problem {
+                    ui_kit::text(ui, problem, ui_kit::Text::Error("machining_stock_problem"));
                 }
             }
             ui.horizontal(|ui| {
                 if ui_kit::button(ui, text.new_setup.as_str(), ui_kit::Button::Small).clicked() {
-                    actions.push(Action::Run("machining.setup.add", json!({})));
+                    actions.push(Action::EditSetup(None));
                 }
-                if let Some(setup) = &setup
-                    && ui_kit::button(ui, text.remove_setup.as_str(), ui_kit::Button::Small).clicked()
-                {
-                    actions.push(Action::Run("machining.setup.remove", json!({"setup": setup.id})));
+                if let Some(setup) = &setup {
+                    if ui_kit::button(ui, text.edit_setup.as_str(), ui_kit::Button::Small).clicked() {
+                        actions.push(Action::EditSetup(Some(setup.id)));
+                    }
+                    if ui_kit::button(ui, text.remove_setup.as_str(), ui_kit::Button::Small).clicked() {
+                        actions.push(Action::Run("machining.setup.remove", json!({"setup": setup.id})));
+                    }
                 }
             });
             if let Some(setup) = &setup {
-                setup_fields(ui, &text, setup, &lines, draft, &mut new_draft, &mut actions);
-            }
-            if let Some(setup) = &setup {
-                let view = OpsView {
-                    setup,
-                    op: op.as_ref(),
-                    library: &library,
-                    summary: summary.as_ref(),
-                    draft: op_draft.as_ref(),
-                    posted: posted.as_deref(),
-                    passes,
-                    editor_tab,
-                };
-                operation_fields(ui, &text, &view, &mut new_op_draft, &mut actions);
+                ui_kit::text(ui, &text.operations, ui_kit::Text::Heading("machining_operations"));
+                if let Some(op) = &op {
+                    let names: Vec<&str> = setup.operations.iter().map(|o| o.name.as_str()).collect();
+                    let mut index = setup.operations.iter().position(|o| o.id == op.id).unwrap_or(0);
+                    if ui_kit::choice_row(ui, &text.operation, "machining_operation", &mut index, &names).changed()
+                        && let Some(o) = setup.operations.get(index)
+                    {
+                        actions.push(Action::SelectOperation(o.id));
+                    }
+                    match &summary {
+                        Some(Ok(line)) => {
+                            ui_kit::text(ui, line, ui_kit::Text::Note("machining_path_summary"));
+                        }
+                        Some(Err(why)) => {
+                            ui_kit::text(ui, why, ui_kit::Text::Error("machining_path_problem"));
+                        }
+                        None => {}
+                    }
+                    ui.horizontal(|ui| {
+                        if ui_kit::button(ui, text.edit_operation.as_str(), ui_kit::Button::Small).clicked() {
+                            actions.push(Action::EditOperation(op.id));
+                        }
+                        if ui_kit::button(ui, text.remove_operation.as_str(), ui_kit::Button::Small).clicked() {
+                            actions.push(Action::Run("machining.operation.remove", json!({"operation": op.id})));
+                        }
+                    });
+                } else {
+                    ui_kit::text(ui, &text.no_operations, ui_kit::Text::Note("machining_no_operations"));
+                    ui_kit::text(ui, &text.pick_face, ui_kit::Text::Note("machining_pick_face"));
+                }
                 if !setup.operations.is_empty() {
+                    if ui_kit::button(ui, text.post.as_str(), ui_kit::Button::Small).clicked() {
+                        actions.push(Action::Post(setup.id));
+                    }
+                    if let Some(posted) = &posted {
+                        ui_kit::text(ui, posted, ui_kit::Text::Note("machining_posted"));
+                    }
                     sim::fields(ui, &sim_text, setup.id, sim_view, &mut sim_actions);
                 }
             }
@@ -493,37 +476,32 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             ui_kit::text(ui, &kept, ui_kit::Text::Note("machining_kept"));
         });
     });
-    app.machining.draft = new_draft;
-    app.machining.op_draft = new_op_draft;
     sim::apply(app, sim_actions);
-    if name_typed && let Some(setup) = &setup {
-        app.machining.setup_name = Some((setup.id, name_edit));
-    }
     for action in actions {
         match action {
             Action::Select(id) => {
                 app.machining.selected = Some(id);
-                app.machining.draft = None;
-                app.machining.setup_name = None;
+                app.machining.sim = None;
             }
-            Action::SelectOperation(id) => {
-                app.machining.operation = Some(id);
-                app.machining.op_draft = None;
-            }
+            Action::SelectOperation(id) => app.machining.operation = Some(id),
             Action::Run(id, params) => {
                 app.machining.sim = None;
-                app.machining.draft = None;
-                app.machining.setup_name = None;
-                app.machining.op_draft = None;
                 run(app, id, &params);
             }
-            Action::EditorTab(tab) => app.machining.editor_tab = tab,
             Action::Post(setup) => post(app, setup),
+            Action::EditSetup(id) => dialogs::open_setup(app, id, None),
+            Action::EditOperation(id) => {
+                if let Some(setup) = &setup {
+                    dialogs::open_operation(app, setup, id);
+                }
+            }
         }
     }
     if closed {
         close_card(app);
+        return;
     }
+    dialogs::show(app, ctx);
 }
 
 /// A card's rows, scrolling when they would run past the window's bottom edge. The card's own
@@ -536,6 +514,23 @@ pub(super) fn scrolling(ui: &mut egui::Ui, id: &str, body: impl FnOnce(&mut egui
 
 /// The card's words, read once a frame.
 struct Texts {
+    ok: String,
+    cancel: String,
+    edit_setup: String,
+    edit_operation: String,
+    new_operation: String,
+    kind_contour: String,
+    kind_pocket: String,
+    kind_adaptive: String,
+    kind_drill: String,
+    in_setup: String,
+    operation_name: String,
+    use_selected: String,
+    need_face: String,
+    need_holes: String,
+    library_empty: String,
+    stock_size: String,
+    origin_at: String,
     editor_tabs: [String; EDITOR_TABS],
     tool_sizes: String,
     tool_feeds: String,
@@ -596,6 +591,23 @@ struct Texts {
 impl Texts {
     fn new(app: &SolveApp) -> Self {
         Texts {
+            ok: tr!(app, "ui.heading_ok").to_string(),
+            cancel: tr!(app, "ui.cancel").to_string(),
+            edit_setup: tr!(app, "cmd.machining.setup.edit").to_string(),
+            edit_operation: tr!(app, "cmd.machining.operation.edit").to_string(),
+            new_operation: tr!(app, "ui.machining.new_operation", kind = "{kind}").to_string(),
+            kind_contour: tr!(app, "cmd.machining.contour").to_string(),
+            kind_pocket: tr!(app, "cmd.machining.pocket").to_string(),
+            kind_adaptive: tr!(app, "cmd.machining.adaptive").to_string(),
+            kind_drill: tr!(app, "cmd.machining.drill").to_string(),
+            in_setup: tr!(app, "ui.machining.in_setup", setup = "{setup}").to_string(),
+            operation_name: tr!(app, "ui.machining.operation_name").to_string(),
+            use_selected: tr!(app, "ui.machining.use_selected").to_string(),
+            need_face: tr!(app, "ui.machining.need_face").to_string(),
+            need_holes: tr!(app, "ui.machining.need_holes").to_string(),
+            library_empty: tr!(app, "ui.machining.library_empty").to_string(),
+            stock_size: tr!(app, "ui.machining.stock_size", x = "{x}", y = "{y}", z = "{z}").to_string(),
+            origin_at: tr!(app, "ui.machining.origin_at", x = "{x}", y = "{y}", z = "{z}").to_string(),
             setups: tr!(app, "ui.machining.setups").to_string(),
             setup: tr!(app, "ui.machining.setup").to_string(),
             setup_name: tr!(app, "ui.machining.setup_name").to_string(),
@@ -681,82 +693,6 @@ fn length_row(ui: &mut egui::Ui, label: &str, value: &mut f64, range: std::ops::
         let r = ui_kit::bounded_length_field(ui, value, "mm", 2, range, 0.1);
         (r.changed(), r.drag_stopped() || (r.changed() && !r.dragged()))
     })
-}
-
-/// The chosen setup's stock and origin rows.
-fn setup_fields(
-    ui: &mut egui::Ui,
-    text: &Texts,
-    setup: &SetupView,
-    (stock_line, origin_line): &(Option<String>, Option<String>),
-    draft: Option<(u32, Stock)>,
-    new_draft: &mut Option<(u32, Stock)>,
-    actions: &mut Vec<Action>,
-) {
-    let mut stock = draft.filter(|(id, _)| *id == setup.id).map_or(setup.stock, |(_, s)| s);
-    ui_kit::text(ui, &text.stock, ui_kit::Text::Heading("machining_stock"));
-    let modes = [text.from_model.as_str(), text.fixed.as_str()];
-    let mut mode = usize::from(matches!(stock, Stock::Fixed { .. }));
-    if ui_kit::choice_row(ui, &text.stock_mode, "machining_stock_mode", &mut mode, &modes).changed() {
-        // A fixed block starts at the size the stock has now, so nothing jumps.
-        let next = match (mode, setup.stock_box) {
-            (1, Some(b)) => {
-                let [x, y, z] = b.size();
-                Stock::Fixed { x, y, z }
-            }
-            (1, None) => Stock::Fixed { x: 100.0, y: 100.0, z: 20.0 },
-            _ => Stock::default(),
-        };
-        actions.push(Action::Run("machining.setup.edit", json!({"setup": setup.id, "stock": next})));
-        return;
-    }
-    let (mut changed, mut send) = (false, false);
-    let mut track = |(c, s): (bool, bool)| {
-        changed |= c;
-        send |= s;
-    };
-    match &mut stock {
-        Stock::FromModel { side, top, bottom } => {
-            let margin = 0.0..=solidcraft_feature_machining::setup::MAX_MARGIN;
-            track(length_row(ui, &text.side, side, margin.clone()));
-            track(length_row(ui, &text.top, top, margin.clone()));
-            track(length_row(ui, &text.bottom, bottom, margin));
-        }
-        Stock::Fixed { x, y, z } => {
-            let size = solidcraft_feature_machining::setup::MIN_STOCK..=solidcraft_feature_machining::setup::MAX_STOCK;
-            track(length_row(ui, &text.size_x, x, size.clone()));
-            track(length_row(ui, &text.size_y, y, size.clone()));
-            track(length_row(ui, &text.size_z, z, size));
-        }
-    }
-    if changed {
-        *new_draft = Some((setup.id, stock));
-    }
-    if send {
-        actions.push(Action::Run("machining.setup.edit", json!({"setup": setup.id, "stock": stock})));
-    }
-    if let Some(line) = stock_line {
-        ui_kit::text(ui, line, ui_kit::Text::Note("machining_stock_size"));
-    }
-    if let Some(problem) = &setup.problem {
-        ui_kit::text(ui, problem, ui_kit::Text::Error("machining_stock_problem"));
-    }
-
-    ui_kit::text(ui, &text.origin, ui_kit::Text::Heading("machining_origin"));
-    let corners: Vec<&str> = text.corners.iter().map(String::as_str).collect();
-    let mut corner = CORNERS.iter().position(|c| *c == setup.origin.corner).unwrap_or(0);
-    let heights: Vec<&str> = text.heights.iter().map(String::as_str).collect();
-    let mut height = HEIGHTS.iter().position(|h| *h == setup.origin.height).unwrap_or(0);
-    let corner_changed = ui_kit::choice_row(ui, &text.corner, "machining_origin_corner", &mut corner, &corners).changed();
-    let height_changed = ui_kit::choice_row(ui, &text.height, "machining_origin_height", &mut height, &heights).changed();
-    if corner_changed || height_changed {
-        let origin =
-            WorkOrigin { corner: CORNERS.get(corner).copied().unwrap_or_default(), height: HEIGHTS.get(height).copied().unwrap_or_default() };
-        actions.push(Action::Run("machining.setup.edit", json!({"setup": setup.id, "origin": origin})));
-    }
-    if let Some(line) = origin_line {
-        ui_kit::text(ui, line, ui_kit::Text::Note("machining_origin_at"));
-    }
 }
 
 /// The sides and directions in the order the card lists them.
@@ -873,239 +809,15 @@ fn settings(kind: &Kind) -> (Option<Side>, Direction, Numbers) {
     }
 }
 
-/// What the operations section shows.
-struct OpsView<'a> {
-    setup: &'a SetupView,
-    op: Option<&'a Operation>,
-    /// The library's tools: id and name.
-    library: &'a [(u32, String)],
-    /// The toolpath's summary line, or why there is none.
-    summary: Option<&'a Result<String, String>>,
-    draft: Option<&'a (u32, Numbers)>,
-    /// What the last post wrote.
-    posted: Option<&'a str>,
-    /// The toolpath's pass count, when it has one.
-    passes: Option<u64>,
-    /// The operation editor's tab.
-    editor_tab: usize,
-}
-
-/// The setup's operations: the list, the New buttons, and the chosen operation's settings.
-fn operation_fields(ui: &mut egui::Ui, text: &Texts, view: &OpsView, new_draft: &mut Option<(u32, Numbers)>, actions: &mut Vec<Action>) {
-    let setup = view.setup;
-    ui_kit::text(ui, &text.operations, ui_kit::Text::Heading("machining_operations"));
-    if let Some(op) = view.op {
-        let names: Vec<&str> = setup.operations.iter().map(|o| o.name.as_str()).collect();
-        let mut index = setup.operations.iter().position(|o| o.id == op.id).unwrap_or(0);
-        if ui_kit::choice_row(ui, &text.operation, "machining_operation", &mut index, &names).changed()
-            && let Some(o) = setup.operations.get(index)
-        {
-            actions.push(Action::SelectOperation(o.id));
-        }
-    } else {
-        ui_kit::text(ui, &text.no_operations, ui_kit::Text::Note("machining_no_operations"));
-        ui_kit::text(ui, &text.pick_face, ui_kit::Text::Note("machining_pick_face"));
-    }
-    // New operations come from the ribbon's 2D panel, cutting the face picked in the design.
-    ui.horizontal(|ui| {
-        if let Some(op) = view.op
-            && ui_kit::button(ui, text.remove_operation.as_str(), ui_kit::Button::Small).clicked()
-        {
-            actions.push(Action::Run("machining.operation.remove", json!({"operation": op.id})));
-        }
-    });
-    let Some(op) = view.op else {
-        return;
-    };
-    let (saved_side, saved_direction, saved) = settings(&op.kind);
-    let edit = |changes: Value| {
-        let mut params = json!({"operation": op.id});
-        if let (Value::Object(p), Value::Object(c)) = (&mut params, changes) {
-            p.extend(c);
-        }
-        Action::Run("machining.operation.edit", params)
-    };
-
-    // The editor's tabs: what it cuts with, what it cuts, how high, how deep, and how it moves between cuts.
-    let mut tab = view.editor_tab.min(EDITOR_TABS - 1);
-    let tab_names: Vec<&str> = text.editor_tabs.iter().map(String::as_str).collect();
-    if ui_kit::segmented(ui, &mut tab, &tab_names, ui_kit::Segments::default()) {
-        actions.push(Action::EditorTab(tab));
-    }
-
-    let mut c = view.draft.filter(|(id, _)| *id == op.id).map_or(saved, |(_, c)| *c);
-    let (mut changed, mut send) = (false, false);
-    let mut track = |(ch, s): (bool, bool)| {
-        changed |= ch;
-        send |= s;
-    };
-    match tab {
-        TAB_TOOL => {
-            // The library's tools, plus the operation's own copy when the library no longer has it.
-            let mut names: Vec<&str> = view.library.iter().map(|(_, n)| n.as_str()).collect();
-            let mut index = view.library.iter().position(|(id, _)| *id == op.tool.id);
-            if index.is_none() {
-                names.push(op.tool.name.as_str());
-                index = Some(names.len() - 1);
-            }
-            let mut index = index.unwrap_or(0);
-            if ui_kit::choice_row(ui, &text.tool, "machining_op_tool", &mut index, &names).changed()
-                && let Some((id, _)) = view.library.get(index)
-            {
-                actions.push(edit(json!({"tool": id})));
-            }
-            let t = &op.tool;
-            let sizes = text
-                .tool_sizes
-                .replace("{diameter}", &mm(t.diameter))
-                .replace("{flutes}", &t.flutes.to_string())
-                .replace("{flute}", &mm(t.flute_length));
-            ui_kit::text(ui, &sizes, ui_kit::Text::Note("machining_tool_sizes"));
-            let feeds = text
-                .tool_feeds
-                .replace("{rpm}", &format!("{:.0}", t.cutting.spindle_rpm))
-                .replace("{feed}", &format!("{:.0}", t.cutting.feed))
-                .replace("{plunge}", &format!("{:.0}", t.cutting.plunge_feed));
-            ui_kit::text(ui, &feeds, ui_kit::Text::Note("machining_tool_feeds"));
-        }
-        TAB_GEOMETRY => {
-            match &op.kind {
-                Kind::Drill(d) => {
-                    ui_kit::text(ui, &text.holes.replace("{count}", &d.faces.len().to_string()), ui_kit::Text::Note("machining_holes"));
-                }
-                Kind::Contour(Contour { face, .. }) | Kind::Pocket(Pocket { face, .. }) | Kind::Adaptive(Adaptive { face, .. }) => {
-                    let which = face.name.clone().unwrap_or_else(|| (face.index + 1).to_string());
-                    let line = text.face_cut.replace("{face}", &which).replace("{body}", &face.body);
-                    ui_kit::text(ui, &line, ui_kit::Text::Note("machining_face"));
-                }
-            }
-            if let Some(saved_side) = saved_side {
-                let sides: Vec<&str> = text.sides.iter().map(String::as_str).collect();
-                let mut side = SIDES.iter().position(|s| *s == saved_side).unwrap_or(0);
-                if ui_kit::choice_row(ui, &text.cut_side, "machining_op_side", &mut side, &sides).changed() {
-                    actions.push(edit(json!({"side": SIDES.get(side).copied().unwrap_or_default()})));
-                }
-            }
-            if let Some(tabs) = &mut c.tabs {
-                track(ui_kit::row(ui, &text.tabs, |ui| {
-                    let r = ui_kit::number_field(ui, &mut tabs.count, 0..=solidcraft_feature_machining::operation::MAX_TABS, 0.05, "");
-                    (r.changed(), r.drag_stopped() || (r.changed() && !r.dragged()))
-                }));
-                if tabs.count > 0 {
-                    track(length_row(ui, &text.tab_width, &mut tabs.width, 0.5..=100.0));
-                    track(length_row(ui, &text.tab_height, &mut tabs.height, 0.1..=100.0));
-                }
-            }
-        }
-        TAB_HEIGHTS => {
-            track(length_row(ui, &text.clearance, &mut c.clearance, 0.5..=500.0));
-            track(length_row(ui, &text.bottom_offset, &mut c.bottom_offset, -1000.0..=1000.0));
-            ui_kit::text(ui, &text.heights_note, ui_kit::Text::Note("machining_heights_note"));
-        }
-        TAB_PASSES => {
-            let directions: Vec<&str> = text.directions.iter().map(String::as_str).collect();
-            let mut direction = DIRECTIONS.iter().position(|d| *d == saved_direction).unwrap_or(0);
-            if ui_kit::choice_row(ui, &text.direction, "machining_op_direction", &mut direction, &directions).changed() {
-                actions.push(edit(json!({"direction": DIRECTIONS.get(direction).copied().unwrap_or_default()})));
-            }
-            if let Some(leave) = &mut c.stock_to_leave {
-                track(length_row(ui, &text.stock_to_leave, leave, 0.0..=100.0));
-            }
-            // The stepdown: automatic, a number of passes or a pass depth.
-            let auto_depth = match &op.kind {
-                Kind::Adaptive(_) => (2.0 * op.tool.diameter).min(op.tool.flute_length),
-                _ => op.tool.cutting.stepdown,
-            };
-            let mut mode = STEP_MODES.iter().position(|m| *m == c.stepdown.mode).unwrap_or(0);
-            let modes: Vec<&str> = text.step_modes.iter().map(String::as_str).collect();
-            let picked = ui_kit::row(ui, &text.stepdown, |ui| ui_kit::segmented(ui, &mut mode, &modes, ui_kit::Segments::default()));
-            if picked && let Some(next) = STEP_MODES.get(mode) {
-                // A count or depth not typed yet starts at what the operation cuts now.
-                let mut step = c.stepdown;
-                step.mode = *next;
-                if step.passes == 0 {
-                    step.passes = view.passes.and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0).unwrap_or(1);
-                }
-                if step.depth == 0.0 {
-                    step.depth = auto_depth;
-                }
-                actions.push(edit(json!({"stepdown": step})));
-            }
-            match c.stepdown.mode {
-                StepMode::Auto => {
-                    let note = match &op.kind {
-                        Kind::Adaptive(_) => &text.step_auto_adaptive,
-                        Kind::Drill(_) => &text.step_auto_drill,
-                        _ => &text.step_auto,
-                    };
-                    ui_kit::text(ui, &note.replace("{depth}", &format!("{auto_depth:.2}")), ui_kit::Text::Note("machining_step_auto"));
-                    if let Some(peck) = &mut c.peck {
-                        track(length_row(ui, &text.peck, peck, 0.0..=100.0));
-                    }
-                }
-                StepMode::Passes => {
-                    track(ui_kit::row(ui, &text.pass_count, |ui| {
-                        let r =
-                            ui_kit::number_field(ui, &mut c.stepdown.passes, 1..=solidcraft_feature_machining::operation::MAX_STEP_PASSES, 0.05, "");
-                        (r.changed(), r.drag_stopped() || (r.changed() && !r.dragged()))
-                    }));
-                }
-                StepMode::Depth => {
-                    track(length_row(ui, &text.pass_depth, &mut c.stepdown.depth, 0.01..=500.0));
-                }
-            }
-            if let Some(load) = &mut c.load {
-                track(length_row(ui, &text.load, load, 0.0..=100.0));
-                ui_kit::text(ui, &text.automatic, ui_kit::Text::Note("machining_automatic"));
-            }
-        }
-        _ => {
-            ui_kit::text(ui, &text.linking_note, ui_kit::Text::Note("machining_linking_note"));
-        }
-    }
-    if send {
-        let mut changes = json!({"bottom_offset": c.bottom_offset, "clearance": c.clearance});
-        if let Value::Object(map) = &mut changes {
-            if let Some(tabs) = c.tabs {
-                map.insert("tabs".into(), json!(tabs));
-            }
-            if let Some(leave) = c.stock_to_leave {
-                map.insert("stock_to_leave".into(), json!(leave));
-            }
-            if let Some(peck) = c.peck {
-                map.insert("peck".into(), json!(peck));
-            }
-            if let Some(load) = c.load {
-                map.insert("load".into(), json!(load));
-            }
-            if c.stepdown != saved.stepdown {
-                map.insert("stepdown".into(), json!({"passes": c.stepdown.passes, "depth": c.stepdown.depth}));
-            }
-        }
-        actions.push(edit(changes));
-    } else if changed {
-        *new_draft = Some((op.id, c));
-    }
-    match view.summary {
-        Some(Ok(line)) => {
-            ui_kit::text(ui, line, ui_kit::Text::Note("machining_path_summary"));
-        }
-        Some(Err(why)) => {
-            ui_kit::text(ui, why, ui_kit::Text::Error("machining_path_problem"));
-        }
-        None => {}
-    }
-    if ui_kit::button(ui, text.post.as_str(), ui_kit::Button::Small).clicked() {
-        actions.push(Action::Post(setup.id));
-    }
-    if let Some(posted) = view.posted {
-        ui_kit::text(ui, posted, ui_kit::Text::Note("machining_posted"));
-    }
-}
-
 /// While the card is open: the chosen setup's stock box and its work zero's axes.
 pub(crate) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj) {
     if !app.machining.open {
+        return;
+    }
+    let t = solidcraft_theme::Tokens::get();
+    // The Setup dialog's stock and zero, before OK.
+    if let Some((stock, origin)) = dialogs::setup_preview(app) {
+        draw_stock(painter, proj, &stock, origin, &t);
         return;
     }
     let Some(report) = &app.machining.report else {
@@ -1118,7 +830,6 @@ pub(crate) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
     let Some(stock) = setup.stock_box else {
         return;
     };
-    let t = solidcraft_theme::Tokens::get();
     let simulated = app.machining.sim.as_ref().filter(|s| s.setup == setup.id);
     if let Some(sim) = simulated {
         sim::paint(sim, painter, proj);
@@ -1137,15 +848,19 @@ pub(crate) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
             }
         }
     }
+    if let Some(o) = setup.origin_point {
+        draw_stock(painter, proj, &stock, o, &t);
+    }
+}
+
+/// The stock box's edges and the work zero's axes.
+fn draw_stock(painter: &egui::Painter, proj: &crate::viewport::Proj, stock: &Bounds, o: [f64; 3], t: &solidcraft_theme::Tokens) {
     let edge = egui::Stroke::new(1.25, t.accent);
     for (a, b) in stock.edges() {
         if let (Some(a), Some(b)) = (proj.on_screen_at(a), proj.on_screen_at(b)) {
             painter.line_segment([a, b], edge);
         }
     }
-    let Some(o) = setup.origin_point else {
-        return;
-    };
     let size = stock.size();
     let reach = (size[0].max(size[1]).max(size[2]) * 0.2).clamp(5.0, 100.0);
     let Some(at) = proj.on_screen_at(o) else {

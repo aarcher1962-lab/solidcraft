@@ -7,6 +7,7 @@ fn ribbon_setup_opens_the_card() {
     assert!(h.app.machining.is_open());
     let report = h.app.machining.report.clone().expect("reported");
     assert!(setup_names(&report).is_empty(), "opening the card adds nothing");
+    assert!(h.app.machining.setup_dialog.is_some(), "Setup opens the Setup dialog on a new setup");
     run(&mut h.app, "machining.setup.add", &json!({}));
     let report = h.app.machining.report.clone().expect("reported");
     assert_eq!(setup_names(&report), vec!["Setup 1".to_string()]);
@@ -14,9 +15,21 @@ fn ribbon_setup_opens_the_card() {
 }
 
 #[test]
-fn machining_tab_has_one_setup_button_and_the_library() {
+fn machining_tab_has_setup_the_library_the_operations_and_the_actions() {
     let ids: Vec<&str> = crate::workspace::SECTIONS.iter().filter(|s| s.tab == TAB).flat_map(|s| s.ids.iter().copied()).collect();
-    assert_eq!(ids, ["machining.project", "machining.tools.list"]);
+    assert_eq!(
+        ids,
+        [
+            "machining.project",
+            "machining.tools.list",
+            "machining.contour",
+            "machining.pocket",
+            "machining.adaptive",
+            "machining.drill",
+            "machining.simulate",
+            "machining.post"
+        ]
+    );
     assert_eq!(crate::workspace::tab_name(TAB), TAB_LABEL);
 }
 
