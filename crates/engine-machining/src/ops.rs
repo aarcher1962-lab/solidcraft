@@ -219,6 +219,15 @@ pub struct RemoveParams {
     pub operation: u32,
 }
 
+/// `machining.operation.move`'s parameters.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MoveParams {
+    pub operation: u32,
+    /// The new place in the setup's run order, 0 first; past the end means last.
+    pub index: u32,
+}
+
 /// `machining.toolpath`'s parameters.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -545,6 +554,16 @@ pub(crate) fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     let model = model_bounds(s);
     let ((), entry) = store::edit(s, CMD, |project: &mut Project| project.remove_operation(r.operation).map_err(|e| bad(CMD, e.to_string())))?;
     reply(CMD, OperationChanged { operation: r.operation, project: report(&entry, model) })
+}
+
+/// Moves an operation within its setup's run order.
+pub(crate) fn move_to(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "machining.operation.move";
+    let m: MoveParams = parse(CMD, p)?;
+    let model = model_bounds(s);
+    let index = usize::try_from(m.index).unwrap_or(usize::MAX);
+    let ((), entry) = store::edit(s, CMD, |project: &mut Project| project.move_operation(m.operation, index).map_err(|e| bad(CMD, e.to_string())))?;
+    reply(CMD, OperationChanged { operation: m.operation, project: report(&entry, model) })
 }
 
 /// The toolpath of an operation, worked out from the model as it is now.

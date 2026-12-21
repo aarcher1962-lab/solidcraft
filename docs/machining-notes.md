@@ -32,9 +32,18 @@ Or double-click `arlen-pull-and-run.cmd` in `C:\Dev\solidcraft` (it runs the scr
   - The 2D buttons are commands too (`machining.contour`, `.pocket`, `.adaptive`, `.drill`): `machining.operation.add` with the kind fixed and the setup (default the last) and tool (default the library's first) optional. From the ribbon they use the card's setup and tool, and add a setup when there is none.
 - **Dialogs, OK and Cancel** (`crates/ui-egui/src/machining/dialogs.rs`): nothing is sent until OK; Cancel, Esc or the close button drop the copy.
   - The Machining card is the project's browser: setups (New Setup, Edit Setup, Remove Setup) and the chosen setup's operations (Edit Operation, Remove Operation), the toolpath summary, Post for GRBL and Simulation.
-  - **Setup dialog** (modal): name, stock and work origin. The viewport shows the stock box and zero it would make while it is open. A new setup is `machining.setup.add` then `machining.setup.edit` with everything; if the edit is refused the new setup is removed again. The ribbon's Setup opens it on a new setup.
+  - **Setup dialog** (modal): name and work origin (the stock moved to the card's Stock page). A new setup starts as the model's bounding box. The viewport shows the stock box and zero it would make while it is open. A new setup is `machining.setup.add` then `machining.setup.edit` with everything; if the edit is refused the new setup is removed again. The ribbon's Setup opens it on a new setup.
   - **Operation dialog** (not modal, so faces can be picked in the design while it is open): opened by the ribbon's 2D buttons on the card's chosen setup, or by Edit Operation. Tabs: Tool (the cutter, its sizes and feeds), Geometry (the face or holes with Use Selected, cut side, holding tabs), Heights (clearance, bottom offset), Passes (direction, stock to leave, stepdown, peck, load), Linking (how the cutter moves between cuts; no settings of its own yet). A new operation starts with the faces picked in the design; OK stays off until it has a face (or holes) and a tool. OK sends one `machining.operation.add` or `machining.operation.edit` with every setting.
   - An operation asked for before any setup opens the Setup dialog first; its OK then opens the operation.
+- **Browser rows** (`machining/browser.rs`): in the Machining workspace only, a "Machining" heading at the bottom of the Browser, each setup under it and each setup's operations under the setup, numbered in run order. They read the engine's project (kept per design and in the sidecar), so leaving the workspace hides them and coming back shows them unchanged.
+  - Setup menu: Edit this setup, New Operation (the Operation dialog, starting on the last operation type chosen), Simulate this setup, Delete this setup (a warning with Delete and Cancel; Cancel is the default, so Enter cancels).
+  - Operation menu: Edit Operation, Delete Operation.
+  - Upstream hooks: two `Target` variants and three one-line calls in `context_menu.rs`, and one call in `browser.rs` after the design's rows.
+- **Card pages**: Setups and Stock.
+  - Setups: the setups with New/Edit/Remove Setup; under Operations, the New/Edit/Remove Operation buttons in a row on the left, then the setup's operations as a list in run order. Dragging one up or down sends `machining.operation.move {operation, index}`; post and simulation follow the list.
+  - Stock: Stock Size with three choices: Model bounding box; Bounding box plus offset (X-, X+, Y-, Y+, Z-, Z+, 0 to start); Stock Dimensions (X:, Y:, Z:, with Center model to stock or Model at stock lower left corner). The viewport shows the stock while values are typed or dragged; a finished edit sends `machining.setup.edit`.
+  - The user asked for radio buttons here, so these are egui radio buttons rather than the kit's segmented control.
+- **Stock modes** (sidecar format 7): `{mode: "model_box"}`, `{mode: "offset", x_minus, x_plus, y_minus, y_plus, z_minus, z_plus}`, `{mode: "fixed", x, y, z, place: centre|lower_left}` (a missing `place` is centre, as before). The older `{mode: "from_model", side, top, bottom}` still loads and works (it is the same as six offsets) and stays the engine's default for a setup made by a command, so programs calling the commands see no change. A fixed block's bottom stays on the model's bottom either way.
 - **Crate names**: `feature-machining` and `engine-machining`, so they can't collide with upstream's planned CamCraft or its `feature-cam` / `engine-cam` (lift cams).
 - **Toolpath maths in `feature-machining`, not `solidcore/`**: this deliberately breaks the upstream layering rule, to keep the fork separate.
 - **Sidecar file, not the design file**: the project is saved as `<design stem>.machining.json` beside the design.
@@ -153,6 +162,7 @@ Or double-click `arlen-pull-and-run.cmd` in `C:\Dev\solidcraft` (it runs the scr
 8. Adaptive clearing. *(done)*
 9. Simulation. *(done)*
 10. Machining as its own workspace, with the tabbed operation editor. *(done)*
+11. Browser rows with setup and operation menus, operation order by dragging, the Stock page. *(done)*
 
 ## Build notes
 - **Check the real app, not only tests.** The bite 1–3 tests read the ribbon table and passed while the real ribbon was fine, but the user's PC ran an old local `arlen` commit (6ce710c480, never pushed) because `git pull` stopped on the diverged branch. Ask for `git log -1 --oneline` when the app looks wrong.

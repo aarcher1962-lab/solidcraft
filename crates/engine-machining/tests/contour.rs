@@ -441,3 +441,33 @@ fn the_ribbons_new_operation_commands_fill_in_the_setup_and_tool() {
     assert!(none.to_string().contains("holes"), "{none}");
     s.execute("machining.contour", &json!({"kind": "pocket"})).expect_err("the kind is fixed");
 }
+
+#[test]
+fn moving_an_operation_changes_the_run_order_and_new_stock_modes_place() {
+    let mut s = session();
+    s.execute("solid.box", &json!({"length": 80, "width": 50, "height": 6, "body_name": "Plate"})).expect("box");
+    let top = flat_face(&mut s, "Plate", 1.0);
+    let bottom = flat_face(&mut s, "Plate", -1.0);
+    let face = |index: u64| json!({"body": "Plate", "index": index});
+    s.execute("machining.setup.add", &json!({})).expect("setup");
+    let a = s.execute("machining.pocket", &json!({"face": face(top), "name": "First"})).expect("pocket")["operation"].clone();
+    let b = s.execute("machining.contour", &json!({"face": face(bottom), "name": "Second"})).expect("contour")["operation"].clone();
+    let moved = s.execute("machining.operation.move", &json!({"operation": b, "index": 0})).expect("moves");
+    let ops = &moved["project"]["setups"][0]["operations"];
+    assert_eq!((ops[0]["id"].clone(), ops[1]["id"].clone()), (b.clone(), a), "{ops}");
+    s.execute("machining.operation.move", &json!({"operation": 999, "index": 0})).expect_err("no such operation");
+    s.execute("machining.operation.move", &json!({"operation": b, "index": -1})).expect_err("a negative place");
+    // Six offsets and a lower-left fixed block place as asked.
+    let offset = json!({"mode": "offset", "x_minus": 1, "x_plus": 2, "y_minus": 3, "y_plus": 4, "z_minus": 0, "z_plus": 1});
+    let edited = s.execute("machining.setup.edit", &json!({"setup": 1, "stock": offset})).expect("offsets");
+    let size = &edited["project"]["setups"][0]["stock_box"]["size"];
+    assert_eq!((size[0].as_f64(), size[1].as_f64(), size[2].as_f64()), (Some(83.0), Some(57.0), Some(7.0)), "{size}");
+    let fixed = json!({"mode": "fixed", "x": 100, "y": 60, "z": 10, "place": "lower_left"});
+    let edited = s.execute("machining.setup.edit", &json!({"setup": 1, "stock": fixed})).expect("fixed");
+    let b = &edited["project"]["setups"][0]["stock_box"];
+    let model_min = s.execute("machining.setup.edit", &json!({"setup": 1, "stock": {"mode": "model_box"}})).expect("model box")["project"]["setups"][0]
+        ["stock_box"]["min"]
+        .clone();
+    assert_eq!(b["min"][0], model_min[0], "{b}");
+    assert_eq!(b["min"][1], model_min[1], "{b}");
+}

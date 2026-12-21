@@ -10,14 +10,17 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 use solidcraft_feature_machining::{
-    Bounds, Direction, Kind, Operation, OriginCorner, OriginHeight, Side, StepMode, Stepdown, Stock, Tabs, WorkOrigin,
+    Bounds, Direction, Kind, Offsets, Operation, OriginCorner, OriginHeight, Side, StepMode, Stepdown, Stock, StockPlace, Tabs, WorkOrigin,
 };
 
 use crate::{SolveApp, ui_kit};
 
+mod browser;
 mod dialogs;
 mod sim;
 mod tools;
+
+pub(crate) use browser::{menu_items, menu_valid, run_menu, rows as browser_rows};
 
 /// The ribbon tab's registry name.
 pub const TAB: &str = "MACHINING";
@@ -90,6 +93,9 @@ fn close_card(app: &mut SolveApp) {
     app.machining.sim = None;
     app.machining.setup_dialog = None;
     app.machining.op_dialog = None;
+    app.machining.confirm_delete = None;
+    app.machining.stock_draft = None;
+    app.machining.dragging = None;
 }
 
 /// Fork-only messages kept in English alone: the translation checks skip them (other languages
@@ -139,6 +145,17 @@ pub struct Machining {
     setup_dialog: Option<dialogs::SetupDialog>,
     /// The Operation dialog, while it is open.
     op_dialog: Option<dialogs::OpDialog>,
+    /// The kind of the last new operation, which the next New Operation starts from.
+    last_kind: Option<&'static str>,
+    /// The setup whose Delete warning is showing.
+    confirm_delete: Option<u32>,
+    /// The card's page: Setups or Stock.
+    card_tab: usize,
+    /// The Stock page's stock while it is being typed or dragged, for its setup; sent when an
+    /// edit finishes.
+    stock_draft: Option<(u32, Stock)>,
+    /// The operation being dragged in the card's list, to change the order it runs in.
+    dragging: Option<u32>,
 }
 
 /// A toolpath as the card keeps it: what it was made for, its strokes and its summary.
@@ -338,7 +355,20 @@ enum Action {
     EditSetup(Option<u32>),
     /// Opens the Operation dialog on an operation.
     EditOperation(u32),
+    /// Opens the Operation dialog for a new operation in the setup.
+    NewOperation(u32),
+    /// Moves an operation to a place in its setup's run order.
+    Move(u32, usize),
+    /// The Stock page's draft changed; `true` sends it.
+    Stock(u32, Stock, bool),
+    /// Shows a page of the card.
+    Page(usize),
+    /// Starts or ends dragging an operation in the list.
+    Drag(Option<u32>),
 }
+
+/// The card's pages: Setups (0) and Stock.
+const PAGE_STOCK: usize = 1;
 
 /// `mm` with two decimals, trailing zeros dropped.
 fn mm(v: f64) -> String {
@@ -346,10 +376,12 @@ fn mm(v: f64) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-/// Draws the Machining card (the project's setups and operations) and its dialogs while it is open.
+/// Draws the Machining card (the project's setups and operations, and the setup's stock) and its
+/// dialogs while it is open.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     save_with_design(app);
     tools::show(app, ctx);
+    browser::show_confirm(app, ctx);
     if !app.machining.open {
         return;
     }
@@ -369,8 +401,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         (None, _) => tr!(app, "ui.machining.save_design_first").to_string(),
     };
     let text = Texts::new(app);
+    // The setup's stock: the Stock page's draft while one is being typed, else the saved one.
+    let model = dialogs::model_box(&report);
+    let draft = setup.as_ref().and_then(|s| app.machining.stock_draft.filter(|(id, _)| *id == s.id).map(|(_, d)| d));
+    let stock = setup.as_ref().map(|s| draft.unwrap_or(s.stock));
+    let placed = stock.map(|st| st.place(model));
     // The chosen setup's size and zero, worded with their values.
-    let stock_line = setup.as_ref().and_then(|s| s.stock_box).map(|b| {
+    let stock_line = placed.as_ref().and_then(|p| p.as_ref().ok()).map(|b| {
         let [x, y, z] = b.size();
         text.stock_size.replace("{x}", &mm(x)).replace("{y}", &mm(y)).replace("{z}", &mm(z))
     });
@@ -391,54 +428,33 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     });
     let posted = app.machining.posted.clone();
     let error = app.machining.error.clone();
+    let page = app.machining.card_tab.min(PAGE_STOCK);
+    let dragging = app.machining.dragging;
     let mut actions: Vec<Action> = Vec::new();
     let mut sim_actions: Vec<sim::SimAction> = Vec::new();
     let sim_text = sim::SimTexts::new(app);
     let sim_view = app.machining.sim.as_ref();
     let closed = ui_kit::Window::new(egui::Id::unique("sc_machining"), "list", TAB_LABEL).show_body(ctx, |ui| {
+        let pages = [text.page_setups.as_str(), text.page_stock.as_str()];
+        let mut chosen_page = page;
+        if ui_kit::segmented(ui, &mut chosen_page, &pages, ui_kit::Segments::default()) {
+            actions.push(Action::Page(chosen_page));
+        }
         scrolling(ui, "machining_card", |ui| {
-            ui_kit::text(ui, &text.setups, ui_kit::Text::Heading("machining_setups"));
-            if all.is_empty() {
-                ui_kit::text(ui, &text.no_setups, ui_kit::Text::Note("machining_no_setups"));
-            }
-            if let Some(setup) = &setup {
-                let names: Vec<&str> = all.iter().map(|s| s.name.as_str()).collect();
-                let mut index = all.iter().position(|s| s.id == setup.id).unwrap_or(0);
-                if ui_kit::choice_row(ui, &text.setup, "machining_setup", &mut index, &names).changed()
-                    && let Some(s) = all.get(index)
-                {
-                    actions.push(Action::Select(s.id));
+            if page == PAGE_STOCK {
+                match (&setup, stock) {
+                    (Some(s), Some(st)) => stock_page(ui, &text, s.id, st, placed.as_ref(), stock_line.as_deref(), model, &mut actions),
+                    _ => {
+                        ui_kit::text(ui, &text.no_setups, ui_kit::Text::Note("machining_no_setups"));
+                    }
                 }
-                for line in [&stock_line, &origin_line].into_iter().flatten() {
-                    ui_kit::text(ui, line, ui_kit::Text::Note("machining_setup_line"));
-                }
-                if let Some(problem) = &setup.problem {
-                    ui_kit::text(ui, problem, ui_kit::Text::Error("machining_stock_problem"));
-                }
-            }
-            ui.horizontal(|ui| {
-                if ui_kit::button(ui, text.new_setup.as_str(), ui_kit::Button::Small).clicked() {
-                    actions.push(Action::EditSetup(None));
-                }
+            } else {
+                setups_page(ui, &text, &all, setup.as_ref(), op.as_ref(), dragging, &mut actions, |ui| {
+                    for line in [&stock_line, &origin_line].into_iter().flatten() {
+                        ui_kit::text(ui, line, ui_kit::Text::Note("machining_setup_line"));
+                    }
+                });
                 if let Some(setup) = &setup {
-                    if ui_kit::button(ui, text.edit_setup.as_str(), ui_kit::Button::Small).clicked() {
-                        actions.push(Action::EditSetup(Some(setup.id)));
-                    }
-                    if ui_kit::button(ui, text.remove_setup.as_str(), ui_kit::Button::Small).clicked() {
-                        actions.push(Action::Run("machining.setup.remove", json!({"setup": setup.id})));
-                    }
-                }
-            });
-            if let Some(setup) = &setup {
-                ui_kit::text(ui, &text.operations, ui_kit::Text::Heading("machining_operations"));
-                if let Some(op) = &op {
-                    let names: Vec<&str> = setup.operations.iter().map(|o| o.name.as_str()).collect();
-                    let mut index = setup.operations.iter().position(|o| o.id == op.id).unwrap_or(0);
-                    if ui_kit::choice_row(ui, &text.operation, "machining_operation", &mut index, &names).changed()
-                        && let Some(o) = setup.operations.get(index)
-                    {
-                        actions.push(Action::SelectOperation(o.id));
-                    }
                     match &summary {
                         Some(Ok(line)) => {
                             ui_kit::text(ui, line, ui_kit::Text::Note("machining_path_summary"));
@@ -448,26 +464,15 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                         }
                         None => {}
                     }
-                    ui.horizontal(|ui| {
-                        if ui_kit::button(ui, text.edit_operation.as_str(), ui_kit::Button::Small).clicked() {
-                            actions.push(Action::EditOperation(op.id));
+                    if !setup.operations.is_empty() {
+                        if ui_kit::button(ui, text.post.as_str(), ui_kit::Button::Small).clicked() {
+                            actions.push(Action::Post(setup.id));
                         }
-                        if ui_kit::button(ui, text.remove_operation.as_str(), ui_kit::Button::Small).clicked() {
-                            actions.push(Action::Run("machining.operation.remove", json!({"operation": op.id})));
+                        if let Some(posted) = &posted {
+                            ui_kit::text(ui, posted, ui_kit::Text::Note("machining_posted"));
                         }
-                    });
-                } else {
-                    ui_kit::text(ui, &text.no_operations, ui_kit::Text::Note("machining_no_operations"));
-                    ui_kit::text(ui, &text.pick_face, ui_kit::Text::Note("machining_pick_face"));
-                }
-                if !setup.operations.is_empty() {
-                    if ui_kit::button(ui, text.post.as_str(), ui_kit::Button::Small).clicked() {
-                        actions.push(Action::Post(setup.id));
+                        sim::fields(ui, &sim_text, setup.id, sim_view, &mut sim_actions);
                     }
-                    if let Some(posted) = &posted {
-                        ui_kit::text(ui, posted, ui_kit::Text::Note("machining_posted"));
-                    }
-                    sim::fields(ui, &sim_text, setup.id, sim_view, &mut sim_actions);
                 }
             }
             if let Some(error) = &error {
@@ -482,6 +487,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             Action::Select(id) => {
                 app.machining.selected = Some(id);
                 app.machining.sim = None;
+                app.machining.stock_draft = None;
             }
             Action::SelectOperation(id) => app.machining.operation = Some(id),
             Action::Run(id, params) => {
@@ -495,6 +501,26 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     dialogs::open_operation(app, setup, id);
                 }
             }
+            Action::NewOperation(id) => {
+                app.machining.selected = Some(id);
+                let kind = app.machining.last_kind.unwrap_or("contour");
+                dialogs::open_new_operation(app, kind);
+            }
+            Action::Move(op, index) => {
+                app.machining.sim = None;
+                run(app, "machining.operation.move", &json!({"operation": op, "index": index}));
+            }
+            Action::Stock(id, stock, send) => {
+                if send {
+                    app.machining.stock_draft = None;
+                    app.machining.sim = None;
+                    run(app, "machining.setup.edit", &json!({"setup": id, "stock": stock}));
+                } else {
+                    app.machining.stock_draft = Some((id, stock));
+                }
+            }
+            Action::Page(page) => app.machining.card_tab = page,
+            Action::Drag(op) => app.machining.dragging = op,
         }
     }
     if closed {
@@ -502,6 +528,210 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     dialogs::show(app, ctx);
+}
+
+/// The Setups page: the setups with their buttons, then the chosen setup's operations in the
+/// order they run, each dragged up or down to change it.
+#[allow(clippy::too_many_arguments)]
+fn setups_page(
+    ui: &mut egui::Ui,
+    text: &Texts,
+    all: &[SetupView],
+    setup: Option<&SetupView>,
+    op: Option<&Operation>,
+    dragging: Option<u32>,
+    actions: &mut Vec<Action>,
+    lines: impl FnOnce(&mut egui::Ui),
+) {
+    ui_kit::text(ui, &text.setups, ui_kit::Text::Heading("machining_setups"));
+    if all.is_empty() {
+        ui_kit::text(ui, &text.no_setups, ui_kit::Text::Note("machining_no_setups"));
+    }
+    if let Some(setup) = setup {
+        let names: Vec<&str> = all.iter().map(|s| s.name.as_str()).collect();
+        let mut index = all.iter().position(|s| s.id == setup.id).unwrap_or(0);
+        if ui_kit::choice_row(ui, &text.setup, "machining_setup", &mut index, &names).changed()
+            && let Some(s) = all.get(index)
+        {
+            actions.push(Action::Select(s.id));
+        }
+        lines(ui);
+        if let Some(problem) = &setup.problem {
+            ui_kit::text(ui, problem, ui_kit::Text::Error("machining_stock_problem"));
+        }
+    }
+    ui.horizontal(|ui| {
+        if ui_kit::button(ui, text.new_setup.as_str(), ui_kit::Button::Small).clicked() {
+            actions.push(Action::EditSetup(None));
+        }
+        if let Some(setup) = setup {
+            if ui_kit::button(ui, text.edit_setup.as_str(), ui_kit::Button::Small).clicked() {
+                actions.push(Action::EditSetup(Some(setup.id)));
+            }
+            if ui_kit::button(ui, text.remove_setup.as_str(), ui_kit::Button::Small).clicked() {
+                actions.push(Action::Run("machining.setup.remove", json!({"setup": setup.id})));
+            }
+        }
+    });
+    let Some(setup) = setup else { return };
+    ui_kit::text(ui, &text.operations, ui_kit::Text::Heading("machining_operations"));
+    // The buttons side by side on the left, under the heading.
+    ui.horizontal(|ui| {
+        if ui_kit::button(ui, text.new_operation_button.as_str(), ui_kit::Button::Small).clicked() {
+            actions.push(Action::NewOperation(setup.id));
+        }
+        if let Some(op) = op {
+            if ui_kit::button(ui, text.edit_operation.as_str(), ui_kit::Button::Small).clicked() {
+                actions.push(Action::EditOperation(op.id));
+            }
+            if ui_kit::button(ui, text.remove_operation.as_str(), ui_kit::Button::Small).clicked() {
+                actions.push(Action::Run("machining.operation.remove", json!({"operation": op.id})));
+            }
+        }
+    });
+    if setup.operations.is_empty() {
+        ui_kit::text(ui, &text.no_operations, ui_kit::Text::Note("machining_no_operations"));
+        ui_kit::text(ui, &text.pick_face, ui_kit::Text::Note("machining_pick_face"));
+        return;
+    }
+    operations_list(ui, setup, op.map(|o| o.id), dragging, actions);
+    if setup.operations.len() > 1 {
+        ui_kit::text(ui, &text.drag_note, ui_kit::Text::Note("machining_drag_note"));
+    }
+}
+
+/// The setup's operations, top to bottom in the order they run on the machine and in the
+/// simulation. A click chooses one; dragging one drops it at the marked place.
+fn operations_list(ui: &mut egui::Ui, setup: &SetupView, chosen: Option<u32>, dragging: Option<u32>, actions: &mut Vec<Action>) {
+    let t = solidcraft_theme::Tokens::get();
+    let mut rects: Vec<egui::Rect> = Vec::with_capacity(setup.operations.len());
+    let mut released = None;
+    for (n, op) in setup.operations.iter().enumerate() {
+        let label = format!("{}. {}", n + 1, op.name);
+        let selected = chosen == Some(op.id) || dragging == Some(op.id);
+        let button = egui::Button::selectable(selected, label).sense(egui::Sense::click_and_drag());
+        let r = ui.add_sized(egui::vec2(ui_kit::dimension(ui.available_width()), ui_kit::row_height()), button);
+        crate::scenario::publish_rect(&format!("dialog:list:machining_op_{n}"), r.rect);
+        if r.clicked() {
+            actions.push(Action::SelectOperation(op.id));
+        }
+        if r.drag_started() {
+            actions.push(Action::SelectOperation(op.id));
+            actions.push(Action::Drag(Some(op.id)));
+        }
+        if r.drag_stopped() {
+            released = Some(op.id);
+        }
+        rects.push(r.rect);
+    }
+    let Some(moving) = dragging.or(released) else { return };
+    let Some(from) = setup.operations.iter().position(|o| o.id == moving) else {
+        actions.push(Action::Drag(None));
+        return;
+    };
+    let Some(pointer) = ui.ctx().pointer_latest_pos() else { return };
+    // The gap the pointer is nearest: before the first row whose middle is below it.
+    let gap = rects.iter().filter(|r| r.center().y < pointer.y).count();
+    let Some(edge) = rects.get(gap).map(|r| r.top()).or_else(|| rects.last().map(|r| r.bottom())) else { return };
+    if dragging.is_some() && released.is_none() {
+        let left = rects.first().map_or(0.0, |r| r.left());
+        let right = rects.first().map_or(0.0, |r| r.right());
+        ui.painter().line_segment([egui::pos2(left, edge), egui::pos2(right, edge)], egui::Stroke::new(2.0, t.accent));
+        ui.ctx().request_repaint();
+    }
+    if released.is_some() {
+        actions.push(Action::Drag(None));
+        // Its place once it is taken out of the list.
+        let to = if gap > from { gap - 1 } else { gap };
+        if to != from {
+            actions.push(Action::Move(moving, to));
+        }
+    }
+}
+
+/// The Stock page: how big the block is and where the model sits in it.
+#[allow(clippy::too_many_arguments)]
+fn stock_page(
+    ui: &mut egui::Ui,
+    text: &Texts,
+    setup: u32,
+    stock: Stock,
+    placed: Option<&solidcraft_feature_machining::Result<Bounds>>,
+    size_line: Option<&str>,
+    model: Option<Bounds>,
+    actions: &mut Vec<Action>,
+) {
+    ui_kit::text(ui, &text.stock_size_heading, ui_kit::Text::Heading("machining_stock_size"));
+    let margin = 0.0..=solidcraft_feature_machining::setup::MAX_MARGIN;
+    let size = solidcraft_feature_machining::setup::MIN_STOCK..=solidcraft_feature_machining::setup::MAX_STOCK;
+    let mut send = |next: Stock, commit: bool| actions.push(Action::Stock(setup, next, commit));
+    // Model bounding box.
+    if ui.radio(matches!(stock, Stock::ModelBox), text.stock_model_box.as_str()).clicked() && stock != Stock::ModelBox {
+        send(Stock::ModelBox, true);
+    }
+    // The model's box plus six offsets (0 each to start).
+    let offsets = stock.offsets().filter(|_| !matches!(stock, Stock::ModelBox));
+    if ui.radio(offsets.is_some(), text.stock_offset.as_str()).clicked() && offsets.is_none() {
+        send(Stock::Offset(Offsets::default()), true);
+    }
+    let mut o = offsets.unwrap_or_default();
+    let on = offsets.is_some();
+    ui.add_enabled_ui(on, |ui| {
+        let mut changed = (false, false);
+        let fields: [(&str, &mut f64); 6] = [
+            (&text.offset_names[0], &mut o.x_minus),
+            (&text.offset_names[1], &mut o.x_plus),
+            (&text.offset_names[2], &mut o.y_minus),
+            (&text.offset_names[3], &mut o.y_plus),
+            (&text.offset_names[4], &mut o.z_minus),
+            (&text.offset_names[5], &mut o.z_plus),
+        ];
+        for (label, value) in fields {
+            let (c, commit) = length_row(ui, label, value, margin.clone());
+            changed = (changed.0 || c, changed.1 || commit);
+        }
+        if on && (changed.0 || changed.1) {
+            send(Stock::Offset(o), changed.1);
+        }
+    });
+    // A block of a fixed size, with the model centred in it or at its lower-left corner.
+    let fixed = match stock {
+        Stock::Fixed { x, y, z, place } => Some(([x, y, z], place)),
+        _ => None,
+    };
+    if ui.radio(fixed.is_some(), text.stock_dimensions.as_str()).clicked() && fixed.is_none() {
+        // It starts at the size the stock has now, so nothing jumps.
+        let [x, y, z] = placed.and_then(|p| p.as_ref().ok()).or(model.as_ref()).map_or([100.0, 100.0, 20.0], |b| b.size());
+        let at_least = |v: f64| v.max(solidcraft_feature_machining::setup::MIN_STOCK);
+        send(Stock::Fixed { x: at_least(x), y: at_least(y), z: at_least(z), place: StockPlace::Centre }, true);
+    }
+    let ([mut x, mut y, mut z], place) = fixed.unwrap_or(([100.0, 100.0, 20.0], StockPlace::Centre));
+    ui.add_enabled_ui(fixed.is_some(), |ui| {
+        let mut changed = (false, false);
+        for (label, value) in [(&text.dims[0], &mut x), (&text.dims[1], &mut y), (&text.dims[2], &mut z)] {
+            let (c, commit) = length_row(ui, label, value, size.clone());
+            changed = (changed.0 || c, changed.1 || commit);
+        }
+        let mut next_place = place;
+        ui.indent("machining_stock_place", |ui| {
+            if ui.radio(place == StockPlace::Centre, text.place_centre.as_str()).clicked() {
+                next_place = StockPlace::Centre;
+            }
+            if ui.radio(place == StockPlace::LowerLeft, text.place_lower_left.as_str()).clicked() {
+                next_place = StockPlace::LowerLeft;
+            }
+        });
+        let placed_changed = next_place != place;
+        if fixed.is_some() && (changed.0 || changed.1 || placed_changed) {
+            send(Stock::Fixed { x, y, z, place: next_place }, changed.1 || placed_changed);
+        }
+    });
+    if let Some(line) = size_line {
+        ui_kit::text(ui, line, ui_kit::Text::Note("machining_stock_line"));
+    }
+    if let Some(Err(why)) = placed {
+        ui_kit::text(ui, &why.to_string(), ui_kit::Text::Error("machining_stock_problem"));
+    }
 }
 
 /// A card's rows, scrolling when they would run past the window's bottom edge. The card's own
@@ -545,22 +775,11 @@ struct Texts {
     remove_setup: String,
     operations: String,
     no_operations: String,
-    stock: String,
-    stock_mode: String,
-    from_model: String,
-    fixed: String,
-    side: String,
-    top: String,
-    bottom: String,
-    size_x: String,
-    size_y: String,
-    size_z: String,
     origin: String,
     corner: String,
     corners: [String; 5],
     height: String,
     heights: [String; 2],
-    operation: String,
     load: String,
     stepdown: String,
     step_modes: [String; 3],
@@ -586,6 +805,19 @@ struct Texts {
     tab_width: String,
     tab_height: String,
     post: String,
+    page_setups: String,
+    page_stock: String,
+    new_operation_button: String,
+    drag_note: String,
+    stock_size_heading: String,
+    stock_model_box: String,
+    stock_offset: String,
+    stock_dimensions: String,
+    offset_names: [String; 6],
+    dims: [String; 3],
+    place_centre: String,
+    place_lower_left: String,
+    operation_type: String,
 }
 
 impl Texts {
@@ -628,16 +860,6 @@ impl Texts {
             remove_setup: tr!(app, "cmd.machining.setup.remove").to_string(),
             operations: tr!(app, "ui.machining.operations").to_string(),
             no_operations: tr!(app, "ui.machining.no_operations").to_string(),
-            stock: tr!(app, "ui.machining.stock").to_string(),
-            stock_mode: tr!(app, "ui.machining.stock_mode").to_string(),
-            from_model: tr!(app, "ui.machining.from_model").to_string(),
-            fixed: tr!(app, "ui.machining.fixed_size").to_string(),
-            side: tr!(app, "ui.machining.side_margin").to_string(),
-            top: tr!(app, "ui.machining.top_margin").to_string(),
-            bottom: tr!(app, "ui.machining.bottom_margin").to_string(),
-            size_x: tr!(app, "ui.machining.size_x").to_string(),
-            size_y: tr!(app, "ui.machining.size_y").to_string(),
-            size_z: tr!(app, "ui.machining.size_z").to_string(),
             origin: tr!(app, "ui.machining.work_origin").to_string(),
             corner: tr!(app, "ui.machining.origin_corner").to_string(),
             corners: [
@@ -649,7 +871,6 @@ impl Texts {
             ],
             height: tr!(app, "ui.machining.origin_height").to_string(),
             heights: [tr!(app, "ui.machining.stock_top").to_string(), tr!(app, "ui.machining.stock_bottom").to_string()],
-            operation: tr!(app, "ui.machining.operation").to_string(),
             load: tr!(app, "ui.machining.load").to_string(),
             stepdown: tr!(app, "ui.machining.stepdown").to_string(),
             step_modes: [
@@ -683,6 +904,30 @@ impl Texts {
             tab_width: tr!(app, "ui.machining.tab_width").to_string(),
             tab_height: tr!(app, "ui.machining.tab_height").to_string(),
             post: tr!(app, "cmd.machining.post").to_string(),
+            page_setups: tr!(app, "ui.machining.page_setups").to_string(),
+            page_stock: tr!(app, "ui.machining.page_stock").to_string(),
+            new_operation_button: tr!(app, "cmd.machining.operation.add").to_string(),
+            drag_note: tr!(app, "ui.machining.drag_note").to_string(),
+            stock_size_heading: tr!(app, "ui.machining.stock_size_heading").to_string(),
+            stock_model_box: tr!(app, "ui.machining.stock_model_box").to_string(),
+            stock_offset: tr!(app, "ui.machining.stock_offset").to_string(),
+            stock_dimensions: tr!(app, "ui.machining.stock_dimensions").to_string(),
+            offset_names: [
+                tr!(app, "ui.machining.offset_x_minus").to_string(),
+                tr!(app, "ui.machining.offset_x_plus").to_string(),
+                tr!(app, "ui.machining.offset_y_minus").to_string(),
+                tr!(app, "ui.machining.offset_y_plus").to_string(),
+                tr!(app, "ui.machining.offset_z_minus").to_string(),
+                tr!(app, "ui.machining.offset_z_plus").to_string(),
+            ],
+            dims: [
+                tr!(app, "ui.machining.dim_x").to_string(),
+                tr!(app, "ui.machining.dim_y").to_string(),
+                tr!(app, "ui.machining.dim_z").to_string(),
+            ],
+            place_centre: tr!(app, "ui.machining.place_centre").to_string(),
+            place_lower_left: tr!(app, "ui.machining.place_lower_left").to_string(),
+            operation_type: tr!(app, "ui.machining.operation_type").to_string(),
         }
     }
 }
@@ -827,9 +1072,12 @@ pub(crate) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
     let Some(setup) = chosen(app, &all) else {
         return;
     };
-    let Some(stock) = setup.stock_box else {
+    // The Stock page's draft while it is being typed, else the saved stock.
+    let draft = app.machining.stock_draft.filter(|(id, _)| *id == setup.id).and_then(|(_, st)| st.place(dialogs::model_box(report)).ok());
+    let Some(stock) = draft.or(setup.stock_box) else {
         return;
     };
+    let origin = if draft.is_some() { Some(setup.origin.point(&stock)) } else { setup.origin_point };
     let simulated = app.machining.sim.as_ref().filter(|s| s.setup == setup.id);
     if let Some(sim) = simulated {
         sim::paint(sim, painter, proj);
@@ -848,7 +1096,7 @@ pub(crate) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
             }
         }
     }
-    if let Some(o) = setup.origin_point {
+    if let Some(o) = origin {
         draw_stock(painter, proj, &stock, o, &t);
     }
 }

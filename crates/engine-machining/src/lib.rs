@@ -34,6 +34,7 @@ const OPERATION_ADD_CONTRACT: TypedContract<ops::AddParams> = TypedContract::new
 const NEW_OPERATION_CONTRACT: TypedContract<ops::NewParams> = TypedContract::new();
 const OPERATION_EDIT_CONTRACT: TypedContract<ops::EditParams> = TypedContract::new();
 const OPERATION_REMOVE_CONTRACT: TypedContract<ops::RemoveParams> = TypedContract::new();
+const OPERATION_MOVE_CONTRACT: TypedContract<ops::MoveParams> = TypedContract::new();
 const TOOLPATH_CONTRACT: TypedContract<ops::ToolpathParams> = TypedContract::new();
 const POST_CONTRACT: TypedContract<post::PostParams> = TypedContract::new();
 const SIMULATE_CONTRACT: TypedContract<simulate::SimulateParams> = TypedContract::new();
@@ -71,8 +72,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SETUP_EDIT_CONTRACT)
         .output(output_schema_for::<SetupChanged>)
         .params(
-            "setup (id), name?, stock? ({mode: \"from_model\", side, top, bottom} margins in mm around the bodies' box, \
-             or {mode: \"fixed\", x, y, z} in mm, centred on the bodies with its bottom on theirs), \
+            "setup (id), name?, stock? ({mode: \"model_box\"} the bodies' box, {mode: \"offset\", x_minus?, x_plus?, y_minus?, y_plus?, z_minus?, z_plus?} \
+             mm past each side of it, {mode: \"from_model\", side, top, bottom} the older margins form, \
+             or {mode: \"fixed\", x, y, z, place?: centre|lower_left} in mm, its bottom on the bodies' bottom), \
              origin? ({corner?: front_left|front_right|back_left|back_right|centre, height?: stock_top|stock_bottom}; front is -Y, left is -X) \
              → setup, project (each setup's stock_box and origin_point in design coordinates, or problem)",
         ),
@@ -187,6 +189,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&OPERATION_REMOVE_CONTRACT)
         .output(output_schema_for::<ops::OperationChanged>)
         .params("operation (id) → operation, project"),
+    CommandSpec::new("machining.operation.move", "Move Operation", solidcraft_engine::checked!("machining.operation.move", ops::move_to))
+        .icon("list")
+        .read_only()
+        .noundo()
+        .doc_only()
+        .contract(&OPERATION_MOVE_CONTRACT)
+        .output(output_schema_for::<ops::OperationChanged>)
+        .params("operation (id), index (its new place in the setup's run order, 0 first; past the end means last) → operation, project. Operations post and simulate in this order"),
     CommandSpec::new("machining.toolpath", "Toolpath", solidcraft_engine::checked!("machining.toolpath", ops::toolpath))
         .icon("inspect")
         .read_only()
@@ -289,7 +299,7 @@ pub struct SetupRemoveParams {
 pub struct SetupReport {
     pub id: u32,
     pub name: String,
-    /// How the stock is sized: `{mode: "from_model", side, top, bottom}` or `{mode: "fixed", x, y, z}` (mm).
+    /// How the stock is sized: `{mode: "model_box"}`, `{mode: "offset", x_minus, …}`, `{mode: "from_model", side, top, bottom}` or `{mode: "fixed", x, y, z, place}` (mm).
     #[schemars(with = "Value")]
     pub stock: Stock,
     /// Where the machine is zeroed: `{corner, height}`.

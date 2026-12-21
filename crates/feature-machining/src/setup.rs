@@ -64,15 +64,63 @@ impl Bounds {
     }
 }
 
+/// Where a fixed-size stock sits around the model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StockPlace {
+    /// The model centred on the stock in X and Y, its bottom on the stock's bottom.
+    #[default]
+    Centre,
+    /// The model's front-left-bottom corner on the stock's front-left-bottom corner.
+    LowerLeft,
+}
+
+/// How far a stock reaches past the model's box on each of its six sides (mm, all 0 or more).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Offsets {
+    pub x_minus: f64,
+    pub x_plus: f64,
+    pub y_minus: f64,
+    pub y_plus: f64,
+    pub z_minus: f64,
+    pub z_plus: f64,
+}
+
+impl Offsets {
+    /// The six values with their names, X- first.
+    pub fn named(&self) -> [(&'static str, f64); 6] {
+        [
+            ("X- offset", self.x_minus),
+            ("X+ offset", self.x_plus),
+            ("Y- offset", self.y_minus),
+            ("Y+ offset", self.y_plus),
+            ("Z- offset", self.z_minus),
+            ("Z+ offset", self.z_plus),
+        ]
+    }
+}
+
 /// The block of material the part is cut from.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Stock {
+    /// Exactly the model's box.
+    ModelBox,
+    /// The model's box grown by its own amount on each of the six sides.
+    Offset(Offsets),
     /// The model's box grown by margins: `side` on all four sides, `top` above, `bottom` below.
+    /// Older projects keep this form; it is the same as [`Stock::Offset`].
     FromModel { side: f64, top: f64, bottom: f64 },
-    /// A block of a fixed size, centred on the model in X and Y with its bottom on the model's
-    /// bottom. With no model, its front-left-bottom corner is at the design origin.
-    Fixed { x: f64, y: f64, z: f64 },
+    /// A block of a fixed size placed around the model as `place` says. With no model, its
+    /// front-left-bottom corner is at the design origin.
+    Fixed {
+        x: f64,
+        y: f64,
+        z: f64,
+        #[serde(default)]
+        place: StockPlace,
+    },
 }
 
 impl Default for Stock {
@@ -83,6 +131,18 @@ impl Default for Stock {
 }
 
 impl Stock {
+    /// The six offsets around the model when the stock grows from the model's box.
+    pub fn offsets(&self) -> Option<Offsets> {
+        match *self {
+            Stock::ModelBox => Some(Offsets::default()),
+            Stock::Offset(o) => Some(o),
+            Stock::FromModel { side, top, bottom } => {
+                Some(Offsets { x_minus: side, x_plus: side, y_minus: side, y_plus: side, z_minus: bottom, z_plus: top })
+            }
+            Stock::Fixed { .. } => None,
+        }
+    }
+
     /// Refuses margins and sizes that are not finite or out of range.
     pub fn validate(&self) -> Result<()> {
         let check = |name: &str, v: f64, lo: f64, hi: f64| {
@@ -93,12 +153,14 @@ impl Stock {
             }
         };
         match *self {
+            Stock::ModelBox => Ok(()),
+            Stock::Offset(o) => o.named().into_iter().try_for_each(|(name, v)| check(name, v, 0.0, MAX_MARGIN)),
             Stock::FromModel { side, top, bottom } => {
                 check("side margin", side, 0.0, MAX_MARGIN)?;
                 check("top margin", top, 0.0, MAX_MARGIN)?;
                 check("bottom margin", bottom, 0.0, MAX_MARGIN)
             }
-            Stock::Fixed { x, y, z } => {
+            Stock::Fixed { x, y, z, .. } => {
                 check("X size", x, MIN_STOCK, MAX_STOCK)?;
                 check("Y size", y, MIN_STOCK, MAX_STOCK)?;
                 check("Z size", z, MIN_STOCK, MAX_STOCK)
@@ -109,26 +171,33 @@ impl Stock {
     /// The stock's box around `model` (the design's bodies; `None` when there are none).
     pub fn place(&self, model: Option<Bounds>) -> Result<Bounds> {
         self.validate()?;
-        match (*self, model) {
-            (Stock::FromModel { .. }, None) => Err(MachiningError::Invalid("the design has no bodies to size the stock from".into())),
-            (Stock::FromModel { side, top, bottom }, Some(m)) => {
-                let b =
-                    Bounds { min: [m.min[0] - side, m.min[1] - side, m.min[2] - bottom], max: [m.max[0] + side, m.max[1] + side, m.max[2] + top] };
-                too_big(b)
-            }
-            (Stock::Fixed { x, y, z }, None) => Ok(Bounds { min: [0.0, 0.0, 0.0], max: [x, y, z] }),
-            (Stock::Fixed { x, y, z }, Some(m)) => {
-                let size = m.size();
-                for (axis, (want, have)) in ["X", "Y", "Z"].iter().zip([x, y, z].into_iter().zip(size)) {
-                    if want + FIT_SLACK < have {
-                        return Err(MachiningError::Invalid(format!("the stock is {want} mm in {axis} but the model is {have:.3} mm")));
-                    }
-                }
-                let cx = (m.min[0] + m.max[0]) / 2.0;
-                let cy = (m.min[1] + m.max[1]) / 2.0;
-                Ok(Bounds { min: [cx - x / 2.0, cy - y / 2.0, m.min[2]], max: [cx + x / 2.0, cy + y / 2.0, m.min[2] + z] })
+        if let Some(o) = self.offsets() {
+            let Some(m) = model else {
+                return Err(MachiningError::Invalid("the design has no bodies to size the stock from".into()));
+            };
+            let b = Bounds {
+                min: [m.min[0] - o.x_minus, m.min[1] - o.y_minus, m.min[2] - o.z_minus],
+                max: [m.max[0] + o.x_plus, m.max[1] + o.y_plus, m.max[2] + o.z_plus],
+            };
+            return too_big(b);
+        }
+        let Stock::Fixed { x, y, z, place } = *self else {
+            return Err(MachiningError::Invalid("unknown stock mode".into()));
+        };
+        let Some(m) = model else {
+            return Ok(Bounds { min: [0.0, 0.0, 0.0], max: [x, y, z] });
+        };
+        let size = m.size();
+        for (axis, (want, have)) in ["X", "Y", "Z"].iter().zip([x, y, z].into_iter().zip(size)) {
+            if want + FIT_SLACK < have {
+                return Err(MachiningError::Invalid(format!("the stock is {want} mm in {axis} but the model is {have:.3} mm")));
             }
         }
+        let (x0, y0) = match place {
+            StockPlace::Centre => ((m.min[0] + m.max[0]) / 2.0 - x / 2.0, (m.min[1] + m.max[1]) / 2.0 - y / 2.0),
+            StockPlace::LowerLeft => (m.min[0], m.min[1]),
+        };
+        Ok(Bounds { min: [x0, y0, m.min[2]], max: [x0 + x, y0 + y, m.min[2] + z] })
     }
 }
 
@@ -218,23 +287,23 @@ mod tests {
 
     #[test]
     fn fixed_stock_is_centred_and_sits_on_the_model_bottom() {
-        let s = Stock::Fixed { x: 120.0, y: 70.0, z: 20.0 }.place(Some(part())).expect("placed");
+        let s = Stock::Fixed { x: 120.0, y: 70.0, z: 20.0, place: StockPlace::Centre }.place(Some(part())).expect("placed");
         assert_eq!(s.min, [0.0, 15.0, 0.0]);
         assert_eq!(s.max, [120.0, 85.0, 20.0]);
     }
 
     #[test]
     fn fixed_stock_smaller_than_the_model_is_refused() {
-        let err = Stock::Fixed { x: 120.0, y: 50.0, z: 20.0 }.place(Some(part())).expect_err("too small");
+        let err = Stock::Fixed { x: 120.0, y: 50.0, z: 20.0, place: StockPlace::Centre }.place(Some(part())).expect_err("too small");
         assert!(err.to_string().contains(" Y "), "{err}");
         // Exactly the model's size fits.
-        assert!(Stock::Fixed { x: 100.0, y: 60.0, z: 18.0 }.place(Some(part())).is_ok());
+        assert!(Stock::Fixed { x: 100.0, y: 60.0, z: 18.0, place: StockPlace::Centre }.place(Some(part())).is_ok());
     }
 
     #[test]
     fn stock_without_a_model() {
         assert!(Stock::default().place(None).is_err());
-        let s = Stock::Fixed { x: 50.0, y: 40.0, z: 12.0 }.place(None).expect("placed");
+        let s = Stock::Fixed { x: 50.0, y: 40.0, z: 12.0, place: StockPlace::Centre }.place(None).expect("placed");
         assert_eq!((s.min, s.max), ([0.0; 3], [50.0, 40.0, 12.0]));
     }
 
@@ -245,8 +314,8 @@ mod tests {
             Stock::FromModel { side: f64::NAN, top: 0.0, bottom: 0.0 },
             Stock::FromModel { side: 0.0, top: f64::INFINITY, bottom: 0.0 },
             Stock::FromModel { side: 0.0, top: 0.0, bottom: 501.0 },
-            Stock::Fixed { x: 0.0, y: 1.0, z: 1.0 },
-            Stock::Fixed { x: 1.0, y: 1e300, z: 1.0 },
+            Stock::Fixed { x: 0.0, y: 1.0, z: 1.0, place: StockPlace::Centre },
+            Stock::Fixed { x: 1.0, y: 1e300, z: 1.0, place: StockPlace::LowerLeft },
         ] {
             assert!(stock.place(Some(part())).is_err(), "{stock:?}");
         }
@@ -286,10 +355,46 @@ mod tests {
     #[test]
     fn stock_and_origin_read_from_json() {
         let s: Stock = serde_json::from_str(r#"{"mode": "fixed", "x": 1, "y": 2, "z": 3}"#).expect("reads");
-        assert_eq!(s, Stock::Fixed { x: 1.0, y: 2.0, z: 3.0 });
+        assert_eq!(s, Stock::Fixed { x: 1.0, y: 2.0, z: 3.0, place: StockPlace::Centre });
         let o: WorkOrigin = serde_json::from_str(r#"{"corner": "centre"}"#).expect("reads");
         assert_eq!(o, WorkOrigin { corner: OriginCorner::Centre, height: OriginHeight::StockTop });
         assert!(serde_json::from_str::<Stock>(r#"{"mode": "sphere"}"#).is_err());
         assert!(serde_json::from_str::<WorkOrigin>(r#"{"corner": "middle"}"#).is_err());
+    }
+
+    #[test]
+    fn the_model_box_and_six_offsets_grow_the_stock_side_by_side() {
+        assert_eq!(Stock::ModelBox.place(Some(part())).expect("placed"), part());
+        let o = Offsets { x_minus: 1.0, x_plus: 2.0, y_minus: 3.0, y_plus: 4.0, z_minus: 5.0, z_plus: 6.0 };
+        let s = Stock::Offset(o).place(Some(part())).expect("placed");
+        assert_eq!(s.min, [9.0, 17.0, -5.0]);
+        assert_eq!(s.max, [112.0, 84.0, 24.0]);
+        assert!(Stock::Offset(Offsets { z_plus: -1.0, ..o }).validate().is_err());
+        assert!(Stock::Offset(Offsets { x_minus: f64::NAN, ..o }).validate().is_err());
+        assert!(Stock::ModelBox.place(None).is_err());
+        // The older side/top/bottom form is the same as six offsets.
+        let legacy = Stock::FromModel { side: 2.0, top: 1.0, bottom: 0.5 };
+        let same = Offsets { x_minus: 2.0, x_plus: 2.0, y_minus: 2.0, y_plus: 2.0, z_minus: 0.5, z_plus: 1.0 };
+        assert_eq!(legacy.place(Some(part())).ok(), Stock::Offset(same).place(Some(part())).ok());
+    }
+
+    #[test]
+    fn a_fixed_stock_can_sit_at_the_models_lower_left_corner() {
+        let s = Stock::Fixed { x: 120.0, y: 70.0, z: 20.0, place: StockPlace::LowerLeft }.place(Some(part())).expect("placed");
+        assert_eq!(s.min, [10.0, 20.0, 0.0]);
+        assert_eq!(s.max, [130.0, 90.0, 20.0]);
+    }
+
+    #[test]
+    fn new_stock_modes_read_from_json() {
+        let s: Stock = serde_json::from_str(r#"{"mode": "model_box"}"#).expect("reads");
+        assert_eq!(s, Stock::ModelBox);
+        let s: Stock = serde_json::from_str(r#"{"mode": "offset", "x_plus": 3}"#).expect("reads");
+        assert_eq!(s, Stock::Offset(Offsets { x_plus: 3.0, ..Offsets::default() }));
+        let s: Stock = serde_json::from_str(r#"{"mode": "fixed", "x": 1, "y": 2, "z": 3, "place": "lower_left"}"#).expect("reads");
+        assert_eq!(s, Stock::Fixed { x: 1.0, y: 2.0, z: 3.0, place: StockPlace::LowerLeft });
+        assert!(serde_json::from_str::<Stock>(r#"{"mode": "offset", "w": 3}"#).is_err());
+        let back: Stock = serde_json::from_str(&serde_json::to_string(&s).expect("writes")).expect("reads");
+        assert_eq!(back, s);
     }
 }

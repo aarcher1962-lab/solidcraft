@@ -148,6 +148,13 @@ pub enum Target {
     WorkspaceOptions,
     /// The view gizmo (axes or a custom body) at the viewport's corner.
     ViewGizmo,
+    /// Machining (fork-only): a setup, and an operation, in the Browser's Machining rows.
+    MachiningSetup {
+        id: u32,
+    },
+    MachiningOperation {
+        id: u32,
+    },
     /// The Named Views folder, and one view (saved or standard) in it.
     NamedViews,
     NamedView {
@@ -893,6 +900,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::FrameTubes => crate::dialogs_frame::menu_items(app),
         Target::LoftOutline => crate::loft_handles::menu_items(app),
         Target::TsplineCage => crate::tspline_edit::menu_items(app),
+        Target::MachiningSetup { .. } | Target::MachiningOperation { .. } => crate::machining::menu_items(app, target),
         Target::Joint { id } => joint_items(app, *id),
         Target::JointOrigin { name } => joint_origin_items(app, name),
         Target::Link { index } => link_items(app, *index),
@@ -3263,6 +3271,7 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         || crate::context_menu_browser::run(app, item, p, &bodies, at)
         || crate::context_menu_history::run(app, item, p, &bodies, at)
         || crate::context_menu_selection::run(app, item, p, &bodies, at)
+        || crate::machining::run_menu(app, item, p)
     {
         return;
     }
@@ -4105,6 +4114,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         Target::ViewToSheet { .. } => crate::drawing_sheet_page::selected_drawing_view(app).is_some(),
         Target::LoftOutline => crate::loft_handles::menu_valid(app),
         Target::TsplineCage => crate::tspline_edit::active(app),
+        Target::MachiningSetup { .. } | Target::MachiningOperation { .. } => crate::machining::menu_valid(app, target),
     };
     if found {
         return Ok(());

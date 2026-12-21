@@ -123,7 +123,7 @@ fn has_geometry(kind: &Kind) -> bool {
 }
 
 /// The model's box from a project report.
-fn model_box(report: &Value) -> Option<Bounds> {
+pub(super) fn model_box(report: &Value) -> Option<Bounds> {
     let corner = |k: &str| -> Option<[f64; 3]> { serde_json::from_value(report.get("model_box")?.get(k)?.clone()).ok() };
     Bounds::new(corner("min")?, corner("max")?)
 }
@@ -142,7 +142,7 @@ pub(super) fn open_setup(app: &mut SolveApp, id: Option<u32>, then: Option<&'sta
             setup: None,
             name: String::new(),
             placeholder,
-            stock: Stock::default(),
+            stock: Stock::ModelBox,
             origin: WorkOrigin::default(),
             error: then.map(|_| tr!(app, "ui.machining.setup_first").to_string()),
             then,
@@ -162,12 +162,8 @@ pub(super) fn open_new_operation(app: &mut SolveApp, kind: &'static str) {
         open_setup(app, None, Some(kind));
         return;
     };
-    let mut new_kind = match kind {
-        "pocket" => Kind::Pocket(Pocket::default()),
-        "adaptive" => Kind::Adaptive(Adaptive::default()),
-        "drill" => Kind::Drill(Drill::default()),
-        _ => Kind::Contour(Contour::default()),
-    };
+    app.machining.last_kind = Some(kind);
+    let mut new_kind = new_kind_of(kind);
     let faces = picked_faces(app);
     take_faces(&mut new_kind, faces);
     // A new operation cuts with the chosen operation's tool, else the library's first.
@@ -195,6 +191,29 @@ pub(super) fn open_new_operation(app: &mut SolveApp, kind: &'static str) {
         error: None,
     });
     app.machining.open = true;
+}
+
+/// The operation kinds a new operation can be, in the order the dialog offers them.
+const KINDS: [&str; 4] = ["contour", "pocket", "adaptive", "drill"];
+
+/// A new operation of `kind`, with its kind's starting settings.
+fn new_kind_of(kind: &str) -> Kind {
+    match kind {
+        "pocket" => Kind::Pocket(Pocket::default()),
+        "adaptive" => Kind::Adaptive(Adaptive::default()),
+        "drill" => Kind::Drill(Drill::default()),
+        _ => Kind::Contour(Contour::default()),
+    }
+}
+
+/// The faces a kind cuts, to carry over when a new operation's kind is changed.
+fn faces_of(kind: &Kind) -> Vec<FaceRef> {
+    match kind {
+        Kind::Drill(d) => d.faces.clone(),
+        Kind::Contour(Contour { face, .. }) | Kind::Pocket(Pocket { face, .. }) | Kind::Adaptive(Adaptive { face, .. }) => {
+            if face.body.is_empty() { Vec::new() } else { vec![face.clone()] }
+        }
+    }
 }
 
 /// Opens the Operation dialog on the operation `id` of `setup`.
@@ -267,34 +286,6 @@ fn show_setup(app: &mut SolveApp, ctx: &egui::Context) {
     let invalid = d.stock.validate().err().map(|e| e.to_string());
     let (close, action) = modal(ctx, egui::Id::unique("sc_machining_setup_dialog"), &title, &text.ok, &text.cancel, invalid.is_none(), |ui| {
         ui_kit::row(ui, &text.setup_name, |ui| ui_kit::text_field_reserving(ui, &mut d.name, &d.placeholder, 0.0));
-        ui_kit::text(ui, &text.stock, ui_kit::Text::Heading("machining_stock"));
-        let modes = [text.from_model.as_str(), text.fixed.as_str()];
-        let mut mode = usize::from(matches!(d.stock, Stock::Fixed { .. }));
-        if ui_kit::choice_row(ui, &text.stock_mode, "machining_stock_mode", &mut mode, &modes).changed() {
-            // A fixed block starts at the size the stock has now, so nothing jumps.
-            d.stock = match (mode, placed) {
-                (1, Some(b)) => {
-                    let [x, y, z] = b.size();
-                    Stock::Fixed { x, y, z }
-                }
-                (1, None) => Stock::Fixed { x: 100.0, y: 100.0, z: 20.0 },
-                _ => Stock::default(),
-            };
-        }
-        match &mut d.stock {
-            Stock::FromModel { side, top, bottom } => {
-                let margin = 0.0..=solidcraft_feature_machining::setup::MAX_MARGIN;
-                length_row(ui, &text.side, side, margin.clone());
-                length_row(ui, &text.top, top, margin.clone());
-                length_row(ui, &text.bottom, bottom, margin);
-            }
-            Stock::Fixed { x, y, z } => {
-                let size = solidcraft_feature_machining::setup::MIN_STOCK..=solidcraft_feature_machining::setup::MAX_STOCK;
-                length_row(ui, &text.size_x, x, size.clone());
-                length_row(ui, &text.size_y, y, size.clone());
-                length_row(ui, &text.size_z, z, size);
-            }
-        }
         if let Some(b) = placed {
             let [x, y, z] = b.size();
             let line = text.stock_size.replace("{x}", &mm(x)).replace("{y}", &mm(y)).replace("{z}", &mm(z));
@@ -388,11 +379,20 @@ fn show_operation(app: &mut SolveApp, ctx: &egui::Context) {
     let title = if d.op.is_some() { d.name.clone() } else { text.new_operation.replace("{kind}", kind_label) };
     let valid = tool.is_some() && has_geometry(&d.kind);
     let mut use_picked = false;
+    let mut new_kind: Option<&'static str> = None;
     let (close, action) = ui_kit::Window::new(egui::Id::unique("sc_machining_op_dialog"), "list", &title)
         .fields()
         .actions(&text.ok, &text.cancel, None)
         .show(ctx, valid, |ui| {
             ui_kit::text(ui, &text.in_setup.replace("{setup}", &d.setup_name), ui_kit::Text::Note("machining_op_setup"));
+            if d.op.is_none() {
+                // A new operation's type: the last one chosen to start with.
+                let names = [text.kind_contour.as_str(), text.kind_pocket.as_str(), text.kind_adaptive.as_str(), text.kind_drill.as_str()];
+                let mut index = KINDS.iter().position(|k| *k == kind_id(&d.kind)).unwrap_or(0);
+                if ui_kit::choice_row(ui, &text.operation_type, "machining_op_kind", &mut index, &names).changed() {
+                    new_kind = KINDS.get(index).copied();
+                }
+            }
             ui_kit::row(ui, &text.operation_name, |ui| ui_kit::text_field_reserving(ui, &mut d.name, kind_label, 0.0));
             let tab_names: Vec<&str> = text.editor_tabs.iter().map(String::as_str).collect();
             let mut tab = d.tab.min(EDITOR_TABS - 1);
@@ -420,6 +420,13 @@ fn show_operation(app: &mut SolveApp, ctx: &egui::Context) {
                 ui_kit::text(ui, error, ui_kit::Text::Error("machining_op_error"));
             }
         });
+    if let Some(kind) = new_kind {
+        let faces = faces_of(&d.kind);
+        d.kind = new_kind_of(kind);
+        take_faces(&mut d.kind, faces);
+        (d.side, d.direction, d.numbers) = settings(&d.kind);
+        app.machining.last_kind = Some(kind);
+    }
     if use_picked {
         let faces = picked_faces(app);
         if !faces.is_empty() {

@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::operation::{Kind, MAX_OPERATIONS, Operation};
 use crate::setup::{Stock, WorkOrigin};
+#[cfg(test)]
+use crate::setup::StockPlace;
 use crate::tools::Tool;
 use crate::{MachiningError, Result};
 
@@ -14,7 +16,9 @@ use crate::{MachiningError, Result};
 /// 1: setups with names. 2: setups gain stock and a work origin. 3: setups gain operations.
 /// 4: pockets, drilling and holding tabs. 5: adaptive clearing. 6: every operation's stepdown
 /// (automatic, a number of passes or a pass depth); adaptive clearing's level depth moves into it.
-pub const FORMAT: u32 = 6;
+/// 7: stock as the model's box, the box plus six offsets, or a fixed size centred or at the
+/// model's lower-left corner.
+pub const FORMAT: u32 = 7;
 
 /// The largest sidecar read (bytes). Projects are small; anything bigger is not ours.
 pub const MAX_SIDECAR_BYTES: usize = 8 * 1024 * 1024;
@@ -234,6 +238,20 @@ impl Project {
     }
 
     /// Operation `id` and the setup it belongs to.
+    /// Moves an operation to `index` within its setup's run order (clamped to the last place).
+    /// Operations run, post and simulate in that order.
+    pub fn move_operation(&mut self, id: u32, index: usize) -> Result<()> {
+        for setup in &mut self.setups {
+            if let Some(from) = setup.operations.iter().position(|o| o.id == id) {
+                let op = setup.operations.remove(from);
+                let to = index.min(setup.operations.len());
+                setup.operations.insert(to, op);
+                return Ok(());
+            }
+        }
+        Err(MachiningError::Invalid(format!("no operation {id}")))
+    }
+
     pub fn operation(&self, id: u32) -> Option<(&Setup, &Operation)> {
         self.setups.iter().find_map(|s| s.operations.iter().find(|o| o.id == id).map(|o| (s, o)))
     }
@@ -292,7 +310,7 @@ mod tests {
         let tool = crate::Library::starter().tools.into_iter().next().expect("a starter tool");
         let kind = crate::Kind::Adaptive(crate::Adaptive { level_depth: 4.0, ..crate::Adaptive::default() });
         p.add_operation(setup, None, tool, kind).expect("added");
-        let old = p.to_json().expect("writes").replace("\"format\": 6", "\"format\": 5");
+        let old = p.to_json().expect("writes").replace("\"format\": 7", "\"format\": 5");
         assert!(old.contains("level_depth"));
         let read = Project::from_json(&old).expect("reads");
         let crate::Kind::Adaptive(a) = &read.setups[0].operations[0].kind else { panic!("adaptive") };
@@ -358,11 +376,11 @@ mod tests {
         let mut p = Project::default();
         let id = p.add_setup(None).expect("room");
         let origin = WorkOrigin { corner: OriginCorner::Centre, height: OriginHeight::StockBottom };
-        p.edit_setup(id, Some("Back"), Some(Stock::Fixed { x: 10.0, y: 10.0, z: 5.0 }), Some(origin)).expect("edits");
+        p.edit_setup(id, Some("Back"), Some(Stock::Fixed { x: 10.0, y: 10.0, z: 5.0, place: StockPlace::Centre }), Some(origin)).expect("edits");
         let s = p.setup(id).expect("there");
-        assert_eq!((s.name.as_str(), s.stock, s.origin), ("Back", Stock::Fixed { x: 10.0, y: 10.0, z: 5.0 }, origin));
+        assert_eq!((s.name.as_str(), s.stock, s.origin), ("Back", Stock::Fixed { x: 10.0, y: 10.0, z: 5.0, place: StockPlace::Centre }, origin));
         // A bad stock changes nothing, not even the name given with it.
-        assert!(p.edit_setup(id, Some("Other"), Some(Stock::Fixed { x: f64::NAN, y: 1.0, z: 1.0 }), None).is_err());
+        assert!(p.edit_setup(id, Some("Other"), Some(Stock::Fixed { x: f64::NAN, y: 1.0, z: 1.0, place: StockPlace::Centre }), None).is_err());
         assert_eq!(p.setup(id).map(|s| s.name.as_str()), Some("Back"));
         assert!(p.edit_setup(id, Some("   "), None, None).is_err());
         assert!(p.edit_setup(99, None, None, None).is_err());
@@ -397,6 +415,15 @@ mod tests {
         assert_eq!(p.operation(a).map(|(_, o)| o.tool.diameter), Some(tool.diameter));
         let back = Project::from_json(&p.to_json().expect("writes")).expect("reads");
         assert_eq!(back, p);
+        // Moving an operation changes the run order; a far index means last.
+        let c = p.add_operation(s, Some("Last"), tool.clone(), Kind::Contour(Contour::default())).expect("adds");
+        let order = |p: &Project| p.setup(s).map(|s| s.operations.iter().map(|o| o.id).collect::<Vec<_>>());
+        p.move_operation(c, 0).expect("moves");
+        assert_eq!(order(&p), Some(vec![c, a, b]));
+        p.move_operation(c, usize::MAX).expect("moves");
+        assert_eq!(order(&p), Some(vec![a, b, c]));
+        assert!(p.move_operation(999, 0).is_err());
+        p.remove_operation(c).expect("removes");
         p.remove_operation(a).expect("removes");
         assert!(p.operation(a).is_none());
         assert!(p.remove_operation(a).is_err());
