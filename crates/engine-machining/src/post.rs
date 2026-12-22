@@ -8,7 +8,7 @@ use serde_json::Value;
 use solidcraft_engine::params::bad;
 use solidcraft_engine::{Result, Session};
 use solidcraft_feature_machining::post::{self, PostInput, PostOperation, Program};
-use solidcraft_feature_machining::{Layout, Move, Operation, OriginCorner, OriginHeight, Setup, Toolpath, WorkOrigin};
+use solidcraft_feature_machining::{Layout, Move, Operation, OriginCorner, OriginFrom, OriginHeight, Setup, Toolpath, Turn, WorkOrigin};
 
 use crate::{ops, parts, reply, store};
 
@@ -68,21 +68,65 @@ pub fn default_file(design: &Path, setup: &str) -> Option<PathBuf> {
 
 /// The work zero in the operator's words.
 fn zero_notes(origin: &WorkOrigin, at: [f64; 3]) -> Vec<String> {
+    let what = if origin.from == OriginFrom::Part { "part" } else { "stock" };
     let corner = match origin.corner {
         OriginCorner::FrontLeft => "front left corner",
         OriginCorner::FrontRight => "front right corner",
         OriginCorner::BackLeft => "back left corner",
         OriginCorner::BackRight => "back right corner",
         OriginCorner::Centre => "centre",
+        OriginCorner::FrontCentre => "middle of the front",
+        OriginCorner::BackCentre => "middle of the back",
+        OriginCorner::LeftCentre => "middle of the left side",
+        OriginCorner::RightCentre => "middle of the right side",
     };
     let height = match origin.height {
         OriginHeight::StockTop => "top",
         OriginHeight::StockBottom => "bottom",
+        OriginHeight::Middle => "half way up",
     };
-    vec![
-        format!("Zero X Y: stock {corner}. Zero Z: stock {height}"),
+    let mut notes = vec![
+        match origin.from {
+            OriginFrom::Stock | OriginFrom::Part => format!("Zero X Y: {what} {corner}. Zero Z: {what} {height}"),
+            OriginFrom::Design => "Zero X Y Z: the design's origin".into(),
+            OriginFrom::Point => "Zero X Y Z: a point chosen in the design".into(),
+        },
         format!("Design point {} {} {}", post::number(at[0]), post::number(at[1]), post::number(at[2])),
-    ]
+    ];
+    match origin.turn {
+        Turn::XPlus => {}
+        Turn::YPlus => notes.push("Machine X runs along the design's Y+".into()),
+        Turn::XMinus => notes.push("Machine X runs along the design's X-".into()),
+        Turn::YMinus => notes.push("Machine X runs along the design's Y-".into()),
+    }
+    notes
+}
+
+/// A comment in lines short enough for GRBL, broken between words.
+fn comment_lines(text: &str) -> Vec<String> {
+    const LINE: usize = 68;
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let mut now = String::new();
+        for word in line.split_whitespace() {
+            if !now.is_empty() && now.chars().count() + word.chars().count() >= LINE {
+                out.push(std::mem::take(&mut now));
+            }
+            if !now.is_empty() {
+                now.push(' ');
+            }
+            now.push_str(word);
+        }
+        if !now.is_empty() {
+            out.push(now);
+        }
+    }
+    out
+}
+
+/// What the program is called: its own name, else the setup's.
+fn program_name(setup: &Setup) -> &str {
+    if setup.program.name.is_empty() { &setup.name } else { &setup.program.name }
 }
 
 /// A setup's program as the post writes it, with what it was made from.
@@ -133,7 +177,7 @@ pub(crate) fn program(s: &mut Session, cmd: &str, setup: u32, every_part: bool) 
     }
     let layout = parts(s).layout(&setup).map_err(|e| bad(cmd, format!("the setup's stock can't be placed: {e}")))?;
     let stock = layout.stock;
-    let origin = setup.origin.point(&stock);
+    let origin = setup.origin.point(&stock, layout.part);
     let mut paths = Vec::with_capacity(setup.operations.len());
     let mut safe_z = stock.max[2];
     for op in &setup.operations {
@@ -163,15 +207,24 @@ pub(crate) fn program(s: &mut Session, cmd: &str, setup: u32, every_part: bool) 
     let operations: Vec<PostOperation> =
         copies.iter().filter_map(|(i, name, path)| Some(PostOperation { name, tool: &setup.operations.get(*i)?.tool, path })).collect();
     let design = s.path.as_deref().and_then(|d| Path::new(d).file_stem()).and_then(|n| n.to_str()).unwrap_or("unsaved design").to_string();
-    let title = format!("{design}, {}", setup.name);
+    let title = format!("{design}, {}", program_name(&setup));
     let mut notes = zero_notes(&setup.origin, origin);
+    notes.extend(comment_lines(&setup.program.comment));
     if offsets.len() > 1 {
         let [x, y, z] = stock.size();
         notes.push(format!("Stock X{} Y{} Z{}", post::number(x), post::number(y), post::number(z)));
         notes.push(format!("{} parts: {} columns in X, {} rows in Y", layout.parts(), layout.columns, layout.rows));
     }
-    let program =
-        post::grbl(&PostInput { title: &title, zero_notes: &notes, origin, safe_z, operations: &operations }).map_err(|e| bad(cmd, e.to_string()))?;
+    let input = PostInput {
+        title: &title,
+        zero_notes: &notes,
+        origin,
+        turn: setup.origin.turn,
+        work_offset: setup.program.work_offset,
+        safe_z,
+        operations: &operations,
+    };
+    let program = post::grbl(&input).map_err(|e| bad(cmd, e.to_string()))?;
     Ok(Posted { setup, layout, too_close, paths, program })
 }
 
@@ -181,7 +234,9 @@ pub(crate) fn post(s: &mut Session, p: &Value) -> Result<Value> {
     let Posted { setup, layout, too_close, paths, program } = program(s, CMD, params.setup, true)?;
     let file = match (&params.path, s.path.as_deref()) {
         (Some(path), _) if !path.trim().is_empty() => PathBuf::from(path),
-        (_, Some(design)) => default_file(Path::new(design), &setup.name).ok_or_else(|| bad(CMD, "the design's file name can't name a program"))?,
+        (_, Some(design)) => {
+            default_file(Path::new(design), program_name(&setup)).ok_or_else(|| bad(CMD, "the design's file name can't name a program"))?
+        }
         _ => return Err(bad(CMD, "save the design first: the program is written beside it (or give `path`)")),
     };
     if program.text.len() > MAX_PROGRAM_BYTES {
@@ -228,9 +283,12 @@ mod tests {
 
     #[test]
     fn zero_notes_fit_a_grbl_comment_whole() {
-        for corner in [OriginCorner::FrontLeft, OriginCorner::FrontRight, OriginCorner::BackLeft, OriginCorner::BackRight, OriginCorner::Centre] {
-            for height in [OriginHeight::StockTop, OriginHeight::StockBottom] {
-                for note in zero_notes(&WorkOrigin { corner, height }, [-12345.678, -12345.678, -12345.678]) {
+        for corner in [OriginCorner::FrontLeft, OriginCorner::FrontRight, OriginCorner::BackLeft, OriginCorner::BackRight, OriginCorner::RightCentre]
+        {
+            for height in [OriginHeight::StockTop, OriginHeight::Middle] {
+                for note in
+                    zero_notes(&WorkOrigin { corner, height, turn: Turn::YMinus, ..WorkOrigin::default() }, [-12345.678, -12345.678, -12345.678])
+                {
                     assert_eq!(post::comment(&note), format!("({note})"), "cut short: {note}");
                 }
             }

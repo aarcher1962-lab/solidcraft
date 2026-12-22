@@ -32,7 +32,7 @@ Or double-click `arlen-pull-and-run.cmd` in `C:\Dev\solidcraft` (it runs the scr
   - The 2D buttons are commands too (`machining.contour`, `.pocket`, `.adaptive`, `.drill`): `machining.operation.add` with the kind fixed and the setup (default the last) and tool (default the library's first) optional. From the ribbon they use the card's setup and tool, and add a setup when there is none.
 - **Dialogs, OK and Cancel** (`crates/ui-egui/src/machining/dialogs.rs`): nothing is sent until OK; Cancel, Esc or the close button drop the copy.
   - The Machining card is the project's browser: setups (New Setup, Edit Setup, Remove Setup) and the chosen setup's operations (Edit Operation, Remove Operation), the toolpath summary, Post for GRBL and Simulation.
-  - **Setup dialog** (modal): name and work origin (the stock moved to the card's Stock page). A new setup starts as the model's bounding box. The viewport shows the stock box and zero it would make while it is open. A new setup is `machining.setup.add` then `machining.setup.edit` with everything; if the edit is refused the new setup is removed again. The ribbon's Setup opens it on a new setup.
+  - **Setup dialog** (modal; tabs Setup, Stock and Post Process, see bite 14's entry). A new setup starts as the model's bounding box. The viewport shows the stock box and zero it would make while it is open. A new setup is `machining.setup.add` then `machining.setup.edit` with everything; if the edit is refused the new setup is removed again. The ribbon's Setup opens it on a new setup.
   - **Operation dialog** (not modal, so faces can be picked in the design while it is open): opened by the ribbon's 2D buttons on the card's chosen setup, or by Edit Operation. Tabs: Tool (the cutter, its sizes and feeds), Geometry (the face or holes with Use Selected, cut side, holding tabs), Heights (clearance, bottom offset), Passes (direction, stock to leave, stepdown, peck, load), Linking (how the cutter moves between cuts; no settings of its own yet). A new operation starts with the faces picked in the design; OK stays off until it has a face (or holes) and a tool. OK sends one `machining.operation.add` or `machining.operation.edit` with every setting.
   - An operation asked for before any setup opens the Setup dialog first; its OK then opens the operation.
 - **Browser rows** (`machining/browser.rs`): in the Machining workspace only, a "Machining" heading at the bottom of the Browser, each setup under it and each setup's operations under the setup, numbered in run order. They read the engine's project (kept per design and in the sidecar), so leaving the workspace hides them and coming back shows them unchanged.
@@ -65,7 +65,7 @@ Or double-click `arlen-pull-and-run.cmd` in `C:\Dev\solidcraft` (it runs the scr
   - The model box is the union of the `bbox` of every body from `inspect.measure` (exact geometry).
   - A fixed block smaller than the model is refused.
 - **Work origin** (bite 2): a stock corner or the centre, at the stock top or bottom. Default is front-left (-X, -Y) at the stock top.
-  - Axes are the design's axes, with Z up. There's no rotated setup yet, and no picked-point origin yet.
+  - Bite 14 added turned axes and a chosen point. Z is always the design's Z: there is no flipped setup.
 - **Sidecar format 2** adds `stock` and `origin` per setup. Format 1 files load with the defaults.
 - **Card edits**: dragging a length only updates a draft, which is sent on release. Each send writes the sidecar.
 - **Viewport overlay**: while the card is open, the chosen setup's stock box (accent colour) and its work-zero axes (theme axis colours) are drawn. The hook is one line in `viewport.rs`.
@@ -164,6 +164,22 @@ Or double-click `arlen-pull-and-run.cmd` in `C:\Dev\solidcraft` (it runs the scr
   - The toolpath and the simulation are the first part's alone; the simulated stock is the part of the block up to its neighbours. The posted program cuts every part, one operation on all of them before the next, so the cutter is changed no more than for one.
   - `too_close` (toolpath, post and simulation) says when a cut round one part would run into the next.
   - Sidecar format 8 adds `body` and `array` to a setup.
+- **Number fields** (bite 14, `machining/numeric.rs`): every number in Machining goes through `numeric::length` or `numeric::number`, never the kit's fields directly.
+  - Nothing outside the field hears of a number while it is typed; it counts once, on leaving the field (Enter, Tab, a click elsewhere). Escape leaves the old value. Dragging still updates live.
+  - In the card a refused size goes back to the last good one, and the reason shows under the card's tabs. In a dialog it stays as typed, with the reason, and OK is off.
+  - Every tab's rows have ids of their own (`tab_page`), so a field never takes over the one in its place on another tab.
+  - Why: each key used to send an edit; a stock too small for the part (the "1" of "150") was refused, the old value came back and the text was rewritten under the cursor.
+  - Enter is noted before the card is drawn (`numeric::note_enter`): the card's window takes the key before the dialogs see it.
+  - Only digits, one decimal point (`.`) and, where a value may be negative, a leading `-` get in. A comma is dropped, so "1,200" is 1200. Pasted text is taken only when all of it is a number. No unit or sum can be typed here, unlike the rest of SolidCraft.
+- **Setup dialog tabs** (bite 14, `machining/form.rs`), from public CAM documentation and general conventions, with our own words. No commercial CAD program was opened or driven for it (project rule).
+  - Setup: name; work zero from the stock's box, the part's box, the design origin or a chosen point (typed, or picked on the part: the dialog steps aside until a corner is clicked); nine positions and three heights; which design direction the machine's X runs along (quarter turns). Positions are as seen from the machine's front, so they turn with the axes.
+  - Stock: the card's Stock page itself, working on the dialog's copy. The same/each and rounding rows show only while the offsets are chosen. The array section is the same code as before.
+  - Post Process: program name (also the file's name), comment, work offset G54 to G59.
+  - OK sends it all as one `machining.setup.edit`; it stays off while the part doesn't fit the stock.
+- **Stock additions** (bite 14): one offset for all four sides or one each; sizes rounded up to a multiple (shared by both sides in X and Y, on top in Z); a fixed block placed from its sides axis by axis; another body's box (`stock_body`; reported as a fixed size, and turned into one by any other stock or array edit).
+- **Turned axes**: only the post turns. `Program::moves` stays in design coordinates, so the simulation and preview need nothing.
+- **Sidecar format 9** adds all of the above to a setup. Older files load with the defaults and post the same program.
+- **Left out**: round and tube stock (the simulation's stock is a box), turning, and setups tilted or flipped over.
 - **Amber "stock left" text** shows only once the simulation is at the end, like the amber drawing.
 - **Sidecar format 3** adds `operations` per setup. Setups and operations share one id sequence. Format 2 files load with no operations.
 
@@ -181,6 +197,7 @@ Or double-click `arlen-pull-and-run.cmd` in `C:\Dev\solidcraft` (it runs the scr
 11. Browser rows with setup and operation menus, operation order by dragging, the Stock page. *(done)*
 12. Browser reordering, shuttle buttons, speeds, problem ticks, green stock with Show/Translucent. *(done)*
 13. A body for each setup, shown alone; Multipart Array on the Stock page. *(done)*
+14. Numbers taken whole and digits only; the Setup dialog's three tabs. *(done)*
 
 ## Build notes
 - **Check the real app, not only tests.** The bite 1–3 tests read the ribbon table and passed while the real ribbon was fine, but the user's PC ran an old local `arlen` commit (6ce710c480, never pushed) because `git pull` stopped on the diverged branch. Ask for `git log -1 --oneline` when the app looks wrong.

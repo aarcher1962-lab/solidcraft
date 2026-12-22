@@ -58,7 +58,7 @@ pub(crate) fn on_visibility(app: &mut SolveApp, id: &str, p: &Value) {
 }
 
 /// Every body's name.
-fn bodies(app: &SolveApp) -> Vec<String> {
+pub(super) fn bodies(app: &SolveApp) -> Vec<String> {
     app.session.world_state().map(|w| w.bodies.iter().map(|b| b.name.clone()).collect()).unwrap_or_default()
 }
 

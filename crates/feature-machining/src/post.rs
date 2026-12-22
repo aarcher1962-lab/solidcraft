@@ -15,7 +15,7 @@
 
 use cad_geom::det::hypot;
 
-use crate::setup::to_work;
+use crate::setup::{Turn, to_design, to_work};
 use crate::toolpath::{Move, Toolpath};
 use crate::tools::Tool;
 use crate::{MachiningError, Result};
@@ -50,6 +50,10 @@ pub struct PostInput<'a> {
     pub zero_notes: &'a [String],
     /// The work zero in design coordinates.
     pub origin: [f64; 3],
+    /// The way the machine's X axis runs.
+    pub turn: Turn,
+    /// The work offset the zero is kept in: 54 to 59, for G54 to G59.
+    pub work_offset: u8,
     /// The height every rapid sideways move between operations is made at (design Z).
     pub safe_z: f64,
     pub operations: &'a [PostOperation<'a>],
@@ -95,6 +99,7 @@ fn same_cutter(a: &Tool, b: &Tool) -> bool {
 struct Writer {
     out: Vec<String>,
     origin: [f64; 3],
+    turn: Turn,
     /// The tip's position in work coordinates, once known.
     at: Option<[f64; 3]>,
     feed: Option<f64>,
@@ -133,7 +138,7 @@ impl Writer {
 
     /// A work-coordinate point back in design coordinates.
     fn to_design(&self, p: [f64; 3]) -> [f64; 3] {
-        [p[0] + self.origin[0], p[1] + self.origin[1], p[2] + self.origin[2]]
+        to_design(p, self.origin, self.turn)
     }
 
     fn add_feed(&mut self, words: &mut Vec<String>, feed: Option<f64>) {
@@ -165,7 +170,9 @@ impl Writer {
     /// `G2`/`G3` about `centre` (design XY), or a straight cut when the arc is doubtful.
     fn arc(&mut self, to: [f64; 3], centre: [f64; 2], anticlockwise: bool, feed: f64) {
         let design_centre = centre;
-        let centre = [centre[0] - self.origin[0], centre[1] - self.origin[1]];
+        // A quarter turn keeps the arc's sense.
+        let [x, y, _] = to_work([centre[0], centre[1], 0.0], self.origin, self.turn);
+        let centre = [x, y];
         let Some(from) = self.at else {
             self.straight("G1", to, Some(feed));
             return;
@@ -203,6 +210,9 @@ pub fn grbl(input: &PostInput) -> Result<Program> {
     if !finite(input.origin) || !(input.safe_z.is_finite() && input.safe_z.abs() <= 100_000.0) {
         return Err(MachiningError::Invalid("the work zero or safe height is not a usable number".into()));
     }
+    if !(54..=59).contains(&input.work_offset) {
+        return Err(MachiningError::Invalid("GRBL's work offsets are G54 to G59".into()));
+    }
     for op in input.operations {
         if op.path.moves.is_empty() {
             return Err(MachiningError::Invalid(format!("{} has no moves", op.name)));
@@ -216,16 +226,16 @@ pub fn grbl(input: &PostInput) -> Result<Program> {
         }
     }
 
-    let origin = input.origin;
+    let (origin, turn) = (input.origin, input.turn);
     let safe = input.safe_z - origin[2];
-    let mut w = Writer { out: Vec::new(), origin, at: None, feed: None, operation: 0, moves: Vec::new() };
+    let mut w = Writer { out: Vec::new(), origin, turn, at: None, feed: None, operation: 0, moves: Vec::new() };
     w.line(comment(&format!("SolidCraft for GRBL 1.1f: {}", input.title)));
     for note in input.zero_notes {
         w.line(comment(note));
     }
     w.line(comment("Units mm. Check the work zero and the clamps before running."));
     w.line("G21 G90 G17 G94".into());
-    w.line("G54".into());
+    w.line(format!("G{}", input.work_offset));
     w.line(format!("G0 Z{}", number(safe)));
     // Z is known from here; X and Y are wherever the operator left them (NaN never equals a
     // written value, so the first sideways move writes both, at the safe height).
@@ -257,9 +267,9 @@ pub fn grbl(input: &PostInput) -> Result<Program> {
         }
         for m in &op.path.moves {
             match *m {
-                Move::Rapid { to } => w.rapid(to_work(to, origin)),
-                Move::Line { to, feed } => w.straight("G1", to_work(to, origin), Some(feed)),
-                Move::Arc { to, centre, anticlockwise, feed } => w.arc(to_work(to, origin), centre, anticlockwise, feed),
+                Move::Rapid { to } => w.rapid(to_work(to, origin, turn)),
+                Move::Line { to, feed } => w.straight("G1", to_work(to, origin, turn), Some(feed)),
+                Move::Arc { to, centre, anticlockwise, feed } => w.arc(to_work(to, origin, turn), centre, anticlockwise, feed),
             }
         }
         w.rapid_up_to(safe);
@@ -305,7 +315,15 @@ mod tests {
 
     fn post(ops: &[PostOperation]) -> Program {
         let notes = vec!["Zero: front left corner, stock top".to_string()];
-        let input = PostInput { title: "plate (Setup 1)", zero_notes: &notes, origin: [8.0, 8.0, 5.0], safe_z: 10.0, operations: ops };
+        let input = PostInput {
+            title: "plate (Setup 1)",
+            zero_notes: &notes,
+            origin: [8.0, 8.0, 5.0],
+            turn: Turn::XPlus,
+            work_offset: 54,
+            safe_z: 10.0,
+            operations: ops,
+        };
         grbl(&input).expect("posts")
     }
 
@@ -429,7 +447,7 @@ mod tests {
     #[test]
     fn nothing_to_post_or_bad_numbers_are_refused() {
         let notes: Vec<String> = Vec::new();
-        let input = PostInput { title: "x", zero_notes: &notes, origin: [0.0; 3], safe_z: 5.0, operations: &[] };
+        let input = PostInput { title: "x", zero_notes: &notes, origin: [0.0; 3], turn: Turn::XPlus, work_offset: 54, safe_z: 5.0, operations: &[] };
         assert!(grbl(&input).is_err());
         let t = tool(0);
         let path = Toolpath { moves: vec![Move::Line { to: [f64::NAN, 0.0, 0.0], feed: 100.0 }], ..Toolpath::default() };
@@ -458,8 +476,35 @@ mod tests {
         };
         let notes: Vec<String> = Vec::new();
         let ops = [PostOperation { name: "Odd", tool: &t, path: &path }];
-        let program = grbl(&PostInput { title: "x", zero_notes: &notes, origin: [0.0; 3], safe_z: 5.0, operations: &ops }).expect("posts");
+        let program =
+            grbl(&PostInput { title: "x", zero_notes: &notes, origin: [0.0; 3], turn: Turn::XPlus, work_offset: 54, safe_z: 5.0, operations: &ops })
+                .expect("posts");
         assert!(!words_in(&program.text).iter().any(|w| *w == "G2" || *w == "G3"), "{}", program.text);
         assert!(program.text.contains("G1 X0 Y10.1 F500"), "{}", program.text);
+    }
+
+    #[test]
+    fn a_turned_setup_posts_the_same_cut_along_the_machines_axes() {
+        let t = tool(0);
+        let path = Toolpath {
+            moves: vec![
+                Move::Rapid { to: [30.0, 0.0, 5.0] },
+                Move::Line { to: [30.0, 0.0, -1.0], feed: 100.0 },
+                Move::Line { to: [30.0, 10.0, -1.0], feed: 500.0 },
+                Move::Arc { to: [20.0, 20.0, -1.0], centre: [20.0, 10.0], anticlockwise: true, feed: 500.0 },
+            ],
+            ..Toolpath::default()
+        };
+        let ops = [PostOperation { name: "cut", tool: &t, path: &path }];
+        let input =
+            PostInput { title: "x", zero_notes: &[], origin: [30.0, 0.0, 0.0], turn: Turn::YPlus, work_offset: 56, safe_z: 5.0, operations: &ops };
+        let program = grbl(&input).expect("posts");
+        assert!(program.text.contains("\nG56\n"), "{}", program.text);
+        assert!(program.text.contains("G1 X10 F500\nG3 X20 Y10 I0 J10\n"), "{}", program.text);
+        // What the simulation replays is still where the design is.
+        assert!(
+            matches!(program.moves.iter().rev().find(|(_, m)| matches!(m, Move::Arc { .. })), Some((_, Move::Arc { to, centre, .. })) if *to == [20.0, 20.0, -1.0] && *centre == [20.0, 10.0])
+        );
+        assert!(grbl(&PostInput { work_offset: 60, ..input }).is_err());
     }
 }

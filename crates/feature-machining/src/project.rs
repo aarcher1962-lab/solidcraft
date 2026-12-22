@@ -18,8 +18,10 @@ use crate::{MachiningError, Result};
 /// 4: pockets, drilling and holding tabs. 5: adaptive clearing. 6: every operation's stepdown
 /// (automatic, a number of passes or a pass depth); adaptive clearing's level depth moves into it.
 /// 7: stock as the model's box, the box plus six offsets, or a fixed size centred or at the
-/// model's lower-left corner. 8: setups name the body they cut, and lay out copies of it.
-pub const FORMAT: u32 = 8;
+/// model's lower-left corner. 8: setups name the body they cut, and lay out copies of it. 9: stock
+/// placed from its sides, rounded up or taken from a body; work zero anywhere, X along any side;
+/// program name, comment and work offset.
+pub const FORMAT: u32 = 9;
 
 /// The largest sidecar read (bytes). Projects are small; anything bigger is not ours.
 pub const MAX_SIDECAR_BYTES: usize = 8 * 1024 * 1024;
@@ -29,6 +31,46 @@ pub const MAX_SETUPS: usize = 256;
 
 /// Longest setup name, in characters.
 pub const MAX_NAME_CHARS: usize = 120;
+
+/// Longest program comment, in characters.
+pub const MAX_COMMENT_CHARS: usize = 500;
+
+/// What the posted program says of itself, and the work offset it runs in.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProgramOptions {
+    /// The program's name, and its file's; blank for the setup's.
+    pub name: String,
+    /// A note for the operator, written at the top.
+    pub comment: String,
+    /// 54 to 59, for G54 to G59.
+    pub work_offset: u8,
+}
+
+impl Default for ProgramOptions {
+    fn default() -> Self {
+        Self { name: String::new(), comment: String::new(), work_offset: 54 }
+    }
+}
+
+impl ProgramOptions {
+    /// Refuses a work offset GRBL doesn't have.
+    pub fn validate(&self) -> Result<()> {
+        if (54..=59).contains(&self.work_offset) {
+            Ok(())
+        } else {
+            Err(MachiningError::Invalid(format!("GRBL's work offsets are G54 to G59 (got G{})", self.work_offset)))
+        }
+    }
+
+    /// The texts without control characters, trimmed and within their limits.
+    fn clean(mut self) -> Self {
+        self.name = clean_name(&self.name);
+        let kept = |c: &char| !c.is_control() || *c == '\n';
+        self.comment = self.comment.chars().filter(kept).take(MAX_COMMENT_CHARS).collect::<String>().trim().to_string();
+        self
+    }
+}
 
 /// One machining project: everything machined from one design.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -60,10 +102,15 @@ pub struct Setup {
     pub body: Option<String>,
     /// The material it is cut from.
     pub stock: Stock,
+    /// The body whose box is the stock, by name, instead of `stock`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stock_body: Option<String>,
     /// How many copies of the part are cut from the stock.
     pub array: Array,
     /// Where the machine is zeroed.
     pub origin: WorkOrigin,
+    /// What the posted program is called and where it runs.
+    pub program: ProgramOptions,
     /// Its operations, in cutting order.
     pub operations: Vec<Operation>,
 }
@@ -85,7 +132,12 @@ impl Project {
             return Err(MachiningError::BadProject(format!("{} setups, over the limit of {MAX_SETUPS}", project.setups.len())));
         }
         for setup in &project.setups {
-            let valid = setup.stock.validate().and_then(|()| setup.array.validate());
+            let valid = setup
+                .stock
+                .validate()
+                .and_then(|()| setup.array.validate())
+                .and_then(|()| setup.origin.validate())
+                .and_then(|()| setup.program.validate());
             valid.map_err(|e| MachiningError::BadProject(format!("setup \"{}\": {e}", setup.name)))?;
             if setup.operations.len() > MAX_OPERATIONS {
                 return Err(MachiningError::BadProject(format!("setup \"{}\" has over {MAX_OPERATIONS} operations", setup.name)));
@@ -130,6 +182,7 @@ impl Project {
         for setup in &mut self.setups {
             fresh(&mut setup.id);
             setup.name = clean_name(&setup.name);
+            setup.program = std::mem::take(&mut setup.program).clean();
             for op in &mut setup.operations {
                 fresh(&mut op.id);
                 op.name = clean_name(&op.name);
@@ -171,6 +224,9 @@ impl Project {
         if let Some(array) = &array {
             array.validate()?;
         }
+        if let Some(origin) = &origin {
+            origin.validate()?;
+        }
         let name = match name.map(clean_name) {
             Some(n) if n.is_empty() => return Err(MachiningError::Invalid("a setup needs a name".into())),
             other => other,
@@ -181,6 +237,7 @@ impl Project {
         }
         if let Some(stock) = stock {
             setup.stock = stock;
+            setup.stock_body = None;
         }
         if let Some(array) = array {
             setup.array = array;
@@ -189,6 +246,23 @@ impl Project {
             setup.origin = origin;
         }
         Ok(())
+    }
+
+    /// Takes a setup's stock from the box of body `body`, or from its own stock again (`None`).
+    pub fn set_stock_body(&mut self, id: u32, body: Option<String>) -> Result<()> {
+        self.setup_mut(id)?.stock_body = body;
+        Ok(())
+    }
+
+    /// Changes what a setup's program is called, says and runs in.
+    pub fn set_program(&mut self, id: u32, program: ProgramOptions) -> Result<()> {
+        program.validate()?;
+        self.setup_mut(id)?.program = program.clean();
+        Ok(())
+    }
+
+    fn setup_mut(&mut self, id: u32) -> Result<&mut Setup> {
+        self.setups.iter_mut().find(|s| s.id == id).ok_or_else(|| MachiningError::Invalid(format!("no setup {id}")))
     }
 
     /// Removes a setup.
@@ -421,7 +495,7 @@ mod tests {
         use crate::setup::{OriginCorner, OriginHeight};
         let mut p = Project::default();
         let id = p.add_setup(None, None).expect("room");
-        let origin = WorkOrigin { corner: OriginCorner::Centre, height: OriginHeight::StockBottom };
+        let origin = WorkOrigin { corner: OriginCorner::Centre, height: OriginHeight::StockBottom, ..WorkOrigin::default() };
         p.edit_setup(id, Some("Back"), Some(Stock::Fixed { x: 10.0, y: 10.0, z: 5.0, place: StockPlace::Centre }), None, Some(origin))
             .expect("edits");
         let s = p.setup(id).expect("there");
@@ -488,5 +562,21 @@ mod tests {
         assert_eq!(sidecar_path(Path::new("bracket")), Some(PathBuf::from("bracket.machining.json")));
         assert_eq!(legacy_sidecar_path(Path::new("/w/bracket.solidcraft")), Some(PathBuf::from("/w/bracket.camcraft.json")));
         assert_eq!(sidecar_path(Path::new("/")), None);
+    }
+
+    #[test]
+    fn a_setup_keeps_its_program_options_and_stock_body() {
+        let mut p = Project::default();
+        let id = p.add_setup(None, None).expect("room");
+        p.set_program(id, ProgramOptions { name: " Lid\u{7} ".into(), comment: "Clamp\nfirst\r".into(), work_offset: 55 }).expect("kept");
+        p.set_stock_body(id, Some("Blank".into())).expect("kept");
+        let back = Project::from_json(&p.to_json().expect("writes")).expect("reads");
+        assert_eq!(back, p);
+        let s = &back.setups[0];
+        assert_eq!((s.program.name.as_str(), s.program.comment.as_str(), s.stock_body.as_deref()), ("Lid", "Clamp\nfirst", Some("Blank")));
+        assert!(p.set_program(id, ProgramOptions { work_offset: 60, ..ProgramOptions::default() }).is_err());
+        // A stock of its own takes the body's place.
+        p.edit_setup(id, None, Some(Stock::ModelBox), None, None).expect("edits");
+        assert_eq!(p.setups[0].stock_body, None);
     }
 }

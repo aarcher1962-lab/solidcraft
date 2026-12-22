@@ -1,7 +1,7 @@
 //! A setup's stock and work origin, and the maths that places them.
 //!
 //! Coordinates are the design's, in millimetres, with Z up: the machine's Z is the design's Z.
-//! The work origin only moves the zero; its axes stay the design's axes.
+//! The work origin moves the zero, and may turn X and Y a quarter turn at a time; Z stays up.
 
 use serde::{Deserialize, Serialize};
 
@@ -15,6 +15,10 @@ pub const MIN_STOCK: f64 = 0.1;
 pub const MAX_STOCK: f64 = 5000.0;
 /// How far a fixed stock may be smaller than the model before it is refused (mm): rounding.
 pub(crate) const FIT_SLACK: f64 = 1e-6;
+/// Largest step a stock's size is rounded up to (mm).
+pub const MAX_ROUND: f64 = 100.0;
+/// Furthest a chosen work zero may be from the design's origin (mm).
+pub const MAX_POINT: f64 = 100_000.0;
 
 /// An axis-aligned box (mm).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -64,8 +68,36 @@ impl Bounds {
     }
 }
 
-/// Where a fixed-size stock sits around the model.
+/// The side of the stock a model is placed from, along one axis: low is left, front or bottom.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Side3 {
+    Low,
+    #[default]
+    Centre,
+    High,
+}
+
+/// Where the model sits in a fixed-size stock along one axis: `offset` mm in from a side, or in
+/// the middle.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AxisPlace {
+    pub side: Side3,
+    pub offset: f64,
+}
+
+/// Where the model sits in a fixed-size stock along X, Y and Z.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Position {
+    pub x: AxisPlace,
+    pub y: AxisPlace,
+    pub z: AxisPlace,
+}
+
+/// Where a fixed-size stock sits around the model.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StockPlace {
     /// The model centred on the stock in X and Y, its bottom on the stock's bottom.
@@ -73,6 +105,20 @@ pub enum StockPlace {
     Centre,
     /// The model's front-left-bottom corner on the stock's front-left-bottom corner.
     LowerLeft,
+    /// So far in from the stock's sides.
+    At(Position),
+}
+
+impl StockPlace {
+    /// The place as a position along each axis.
+    pub fn position(&self) -> Position {
+        let low = AxisPlace { side: Side3::Low, offset: 0.0 };
+        match *self {
+            StockPlace::Centre => Position { z: low, ..Position::default() },
+            StockPlace::LowerLeft => Position { x: low, y: low, z: low },
+            StockPlace::At(p) => p,
+        }
+    }
 }
 
 /// How far a stock reaches past the model's box on each of its six sides (mm, all 0 or more).
@@ -85,6 +131,9 @@ pub struct Offsets {
     pub y_plus: f64,
     pub z_minus: f64,
     pub z_plus: f64,
+    /// The stock's sizes are rounded up to a multiple of this (0: not rounded). The extra is
+    /// shared by both sides in X and Y, and goes on top in Z.
+    pub round: f64,
 }
 
 impl Offsets {
@@ -111,7 +160,14 @@ pub enum Stock {
     Offset(Offsets),
     /// The model's box grown by margins: `side` on all four sides, `top` above, `bottom` below.
     /// Older projects keep this form; it is the same as [`Stock::Offset`].
-    FromModel { side: f64, top: f64, bottom: f64 },
+    FromModel {
+        side: f64,
+        top: f64,
+        bottom: f64,
+        /// As [`Offsets::round`].
+        #[serde(default)]
+        round: f64,
+    },
     /// A block of a fixed size placed around the model as `place` says. With no model, its
     /// front-left-bottom corner is at the design origin.
     Fixed {
@@ -126,7 +182,7 @@ pub enum Stock {
 impl Default for Stock {
     /// The model's box, 2 mm bigger on each side and 1 mm above it, flat on the bottom.
     fn default() -> Self {
-        Stock::FromModel { side: 2.0, top: 1.0, bottom: 0.0 }
+        Stock::FromModel { side: 2.0, top: 1.0, bottom: 0.0, round: 0.0 }
     }
 }
 
@@ -136,8 +192,8 @@ impl Stock {
         match *self {
             Stock::ModelBox => Some(Offsets::default()),
             Stock::Offset(o) => Some(o),
-            Stock::FromModel { side, top, bottom } => {
-                Some(Offsets { x_minus: side, x_plus: side, y_minus: side, y_plus: side, z_minus: bottom, z_plus: top })
+            Stock::FromModel { side, top, bottom, round } => {
+                Some(Offsets { x_minus: side, x_plus: side, y_minus: side, y_plus: side, z_minus: bottom, z_plus: top, round })
             }
             Stock::Fixed { .. } => None,
         }
@@ -154,18 +210,37 @@ impl Stock {
         };
         match *self {
             Stock::ModelBox => Ok(()),
-            Stock::Offset(o) => o.named().into_iter().try_for_each(|(name, v)| check(name, v, 0.0, MAX_MARGIN)),
-            Stock::FromModel { side, top, bottom } => {
+            Stock::Offset(o) => {
+                check("rounding", o.round, 0.0, MAX_ROUND)?;
+                o.named().into_iter().try_for_each(|(name, v)| check(name, v, 0.0, MAX_MARGIN))
+            }
+            Stock::FromModel { side, top, bottom, round } => {
+                check("rounding", round, 0.0, MAX_ROUND)?;
                 check("side margin", side, 0.0, MAX_MARGIN)?;
                 check("top margin", top, 0.0, MAX_MARGIN)?;
                 check("bottom margin", bottom, 0.0, MAX_MARGIN)
             }
-            Stock::Fixed { x, y, z, .. } => {
+            Stock::Fixed { x, y, z, place } => {
+                let at = place.position();
+                for (name, p) in [("X position", at.x), ("Y position", at.y), ("Z position", at.z)] {
+                    check(name, p.offset, 0.0, MAX_STOCK)?;
+                }
                 check("X size", x, MIN_STOCK, MAX_STOCK)?;
                 check("Y size", y, MIN_STOCK, MAX_STOCK)?;
                 check("Z size", z, MIN_STOCK, MAX_STOCK)
             }
         }
+    }
+
+    /// The block `blank` as a stock of a fixed size, with `part` where it is in it. Refused when the
+    /// part sticks out of it.
+    pub fn around(part: &Bounds, blank: &Bounds) -> Result<Self> {
+        if (0..3).any(|i| part.min[i] < blank.min[i] - FIT_SLACK || part.max[i] > blank.max[i] + FIT_SLACK) {
+            return Err(MachiningError::Invalid("the part sticks out of the body chosen as its stock".into()));
+        }
+        let [x, y, z] = blank.size();
+        let at = |i: usize| AxisPlace { side: Side3::Low, offset: (part.min[i] - blank.min[i]).max(0.0) };
+        Ok(Stock::Fixed { x, y, z, place: StockPlace::At(Position { x: at(0), y: at(1), z: at(2) }) })
     }
 
     /// The stock's box around `model` (the design's bodies; `None` when there are none).
@@ -175,10 +250,15 @@ impl Stock {
             let Some(m) = model else {
                 return Err(MachiningError::Invalid("the design has no bodies to size the stock from".into()));
             };
-            let b = Bounds {
+            let mut b = Bounds {
                 min: [m.min[0] - o.x_minus, m.min[1] - o.y_minus, m.min[2] - o.z_minus],
                 max: [m.max[0] + o.x_plus, m.max[1] + o.y_plus, m.max[2] + o.z_plus],
             };
+            if o.round > 0.0 {
+                let [x, y, z] = b.size().map(|v| ((v - FIT_SLACK) / o.round).ceil().max(1.0) * o.round - v);
+                b.min = [b.min[0] - x / 2.0, b.min[1] - y / 2.0, b.min[2]];
+                b.max = [b.max[0] + x / 2.0, b.max[1] + y / 2.0, b.max[2] + z];
+            }
             return too_big(b);
         }
         let Stock::Fixed { x, y, z, place } = *self else {
@@ -193,11 +273,21 @@ impl Stock {
                 return Err(MachiningError::Invalid(format!("the stock is {want} mm in {axis} but needs at least {have:.3} mm")));
             }
         }
-        let (x0, y0) = match place {
-            StockPlace::Centre => ((m.min[0] + m.max[0]) / 2.0 - x / 2.0, (m.min[1] + m.max[1]) / 2.0 - y / 2.0),
-            StockPlace::LowerLeft => (m.min[0], m.min[1]),
-        };
-        Ok(Bounds { min: [x0, y0, m.min[2]], max: [x0 + x, y0 + y, m.min[2] + z] })
+        let at = place.position();
+        let mut b = Bounds { min: [0.0; 3], max: [x, y, z] };
+        for (i, (axis, p)) in [("X", at.x), ("Y", at.y), ("Z", at.z)].into_iter().enumerate() {
+            let size = b.max[i];
+            let low = match p.side {
+                Side3::Low => m.min[i] - p.offset,
+                Side3::Centre => (m.min[i] + m.max[i]) / 2.0 - size / 2.0,
+                Side3::High => m.max[i] + p.offset - size,
+            };
+            (b.min[i], b.max[i]) = (low, low + size);
+            if b.min[i] > m.min[i] + FIT_SLACK || b.max[i] < m.max[i] - FIT_SLACK {
+                return Err(MachiningError::Invalid(format!("placed there, the part sticks out of the stock in {axis}")));
+            }
+        }
+        Ok(b)
     }
 }
 
@@ -220,6 +310,10 @@ pub enum OriginCorner {
     BackLeft,
     BackRight,
     Centre,
+    FrontCentre,
+    BackCentre,
+    LeftCentre,
+    RightCentre,
 }
 
 /// The height of the work zero.
@@ -231,38 +325,127 @@ pub enum OriginHeight {
     StockTop,
     /// Zero on the stock's underside: touch off on the spoilboard.
     StockBottom,
+    /// Zero half way up.
+    Middle,
 }
 
-/// The work origin (G54 zero) of a setup.
+/// What the work zero is measured from.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct WorkOrigin {
-    pub corner: OriginCorner,
-    pub height: OriginHeight,
+#[serde(rename_all = "snake_case")]
+pub enum OriginFrom {
+    /// A point on the stock's box.
+    #[default]
+    Stock,
+    /// A point on the part's box (its heights are then the part's top and bottom).
+    Part,
+    /// The design's own origin.
+    Design,
+    /// A chosen point.
+    Point,
 }
 
-impl WorkOrigin {
-    /// The work zero on `stock`, in design coordinates.
-    pub fn point(&self, stock: &Bounds) -> [f64; 3] {
-        let (a, b) = (stock.min, stock.max);
-        let (x, y) = match self.corner {
-            OriginCorner::FrontLeft => (a[0], a[1]),
-            OriginCorner::FrontRight => (b[0], a[1]),
-            OriginCorner::BackLeft => (a[0], b[1]),
-            OriginCorner::BackRight => (b[0], b[1]),
-            OriginCorner::Centre => ((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0),
-        };
-        let z = match self.height {
-            OriginHeight::StockTop => b[2],
-            OriginHeight::StockBottom => a[2],
-        };
-        [x, y, z]
+/// The design direction the machine's X axis runs along; Y is a quarter turn anticlockwise of it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Turn {
+    #[default]
+    XPlus,
+    YPlus,
+    XMinus,
+    YMinus,
+}
+
+impl Turn {
+    /// The machine's X and Y axes in design coordinates.
+    pub fn axes(self) -> [[f64; 2]; 2] {
+        match self {
+            Turn::XPlus => [[1.0, 0.0], [0.0, 1.0]],
+            Turn::YPlus => [[0.0, 1.0], [-1.0, 0.0]],
+            Turn::XMinus => [[-1.0, 0.0], [0.0, -1.0]],
+            Turn::YMinus => [[0.0, -1.0], [1.0, 0.0]],
+        }
+    }
+
+    /// A design direction along the machine's axes.
+    fn to_machine(self, d: [f64; 2]) -> [f64; 2] {
+        self.axes().map(|a| a[0] * d[0] + a[1] * d[1])
+    }
+
+    /// A direction along the machine's axes in the design.
+    fn to_design(self, d: [f64; 2]) -> [f64; 2] {
+        let [x, y] = self.axes();
+        [x[0] * d[0] + y[0] * d[1], x[1] * d[0] + y[1] * d[1]]
     }
 }
 
-/// A design point in work coordinates: what the machine reads once zeroed at `origin`.
-pub fn to_work(p: [f64; 3], origin: [f64; 3]) -> [f64; 3] {
-    [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]]
+/// The work origin of a setup: the machine's zero and the way its X axis runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkOrigin {
+    pub from: OriginFrom,
+    pub corner: OriginCorner,
+    pub height: OriginHeight,
+    /// The zero, in design coordinates, when it is a chosen point.
+    pub point: [f64; 3],
+    pub turn: Turn,
+}
+
+impl WorkOrigin {
+    /// Refuses a chosen point that is not a usable number.
+    pub fn validate(&self) -> Result<()> {
+        if self.point.iter().all(|v| v.is_finite() && v.abs() <= MAX_POINT) {
+            Ok(())
+        } else {
+            Err(MachiningError::Invalid(format!("the work zero must be within {MAX_POINT} mm of the design's origin")))
+        }
+    }
+
+    /// The work zero, in design coordinates, for a part in `stock`. Corners are as seen standing at
+    /// the machine's front, so they turn with its axes.
+    pub fn point(&self, stock: &Bounds, part: Option<Bounds>) -> [f64; 3] {
+        let b = match self.from {
+            OriginFrom::Stock => *stock,
+            OriginFrom::Part => part.unwrap_or(*stock),
+            OriginFrom::Design => return [0.0; 3],
+            OriginFrom::Point => return self.point,
+        };
+        let (x, y) = match self.corner {
+            OriginCorner::FrontLeft => (-0.5, -0.5),
+            OriginCorner::FrontRight => (0.5, -0.5),
+            OriginCorner::BackLeft => (-0.5, 0.5),
+            OriginCorner::BackRight => (0.5, 0.5),
+            OriginCorner::Centre => (0.0, 0.0),
+            OriginCorner::FrontCentre => (0.0, -0.5),
+            OriginCorner::BackCentre => (0.0, 0.5),
+            OriginCorner::LeftCentre => (-0.5, 0.0),
+            OriginCorner::RightCentre => (0.5, 0.0),
+        };
+        let [x, y] = self.turn.to_design([x, y]);
+        let across = |i: usize, k: f64| match k {
+            k if k < -0.25 => b.min[i],
+            k if k > 0.25 => b.max[i],
+            _ => (b.min[i] + b.max[i]) / 2.0,
+        };
+        let z = match self.height {
+            OriginHeight::StockTop => b.max[2],
+            OriginHeight::StockBottom => b.min[2],
+            OriginHeight::Middle => (b.min[2] + b.max[2]) / 2.0,
+        };
+        [across(0, x), across(1, y), z]
+    }
+}
+
+/// A design point in work coordinates: what the machine reads once zeroed at `origin`, its X axis
+/// running along `turn`.
+pub fn to_work(p: [f64; 3], origin: [f64; 3], turn: Turn) -> [f64; 3] {
+    let [x, y] = turn.to_machine([p[0] - origin[0], p[1] - origin[1]]);
+    [x, y, p[2] - origin[2]]
+}
+
+/// A point in work coordinates back in design coordinates.
+pub fn to_design(p: [f64; 3], origin: [f64; 3], turn: Turn) -> [f64; 3] {
+    let [x, y] = turn.to_design([p[0], p[1]]);
+    [x + origin[0], y + origin[1], p[2] + origin[2]]
 }
 
 #[cfg(test)]
@@ -279,7 +462,7 @@ mod tests {
 
     #[test]
     fn stock_from_model_adds_its_margins() {
-        let s = Stock::FromModel { side: 2.0, top: 1.0, bottom: 0.5 }.place(Some(part())).expect("placed");
+        let s = Stock::FromModel { side: 2.0, top: 1.0, bottom: 0.5, round: 0.0 }.place(Some(part())).expect("placed");
         assert_eq!(s.min, [8.0, 18.0, -0.5]);
         assert_eq!(s.max, [112.0, 82.0, 19.0]);
         assert_eq!(s.size(), [104.0, 64.0, 19.5]);
@@ -310,10 +493,10 @@ mod tests {
     #[test]
     fn bad_numbers_are_refused() {
         for stock in [
-            Stock::FromModel { side: -1.0, top: 0.0, bottom: 0.0 },
-            Stock::FromModel { side: f64::NAN, top: 0.0, bottom: 0.0 },
-            Stock::FromModel { side: 0.0, top: f64::INFINITY, bottom: 0.0 },
-            Stock::FromModel { side: 0.0, top: 0.0, bottom: 501.0 },
+            Stock::FromModel { side: -1.0, top: 0.0, bottom: 0.0, round: 0.0 },
+            Stock::FromModel { side: f64::NAN, top: 0.0, bottom: 0.0, round: 0.0 },
+            Stock::FromModel { side: 0.0, top: f64::INFINITY, bottom: 0.0, round: 0.0 },
+            Stock::FromModel { side: 0.0, top: 0.0, bottom: 501.0, round: 0.0 },
             Stock::Fixed { x: 0.0, y: 1.0, z: 1.0, place: StockPlace::Centre },
             Stock::Fixed { x: 1.0, y: 1e300, z: 1.0, place: StockPlace::LowerLeft },
         ] {
@@ -327,7 +510,7 @@ mod tests {
     #[test]
     fn origin_corners_and_heights() {
         let s = Bounds::new([0.0, 0.0, -5.0], [100.0, 60.0, 20.0]).expect("valid");
-        let at = |corner, height| WorkOrigin { corner, height }.point(&s);
+        let at = |corner, height| WorkOrigin { corner, height, ..WorkOrigin::default() }.point(&s, None);
         assert_eq!(at(OriginCorner::FrontLeft, OriginHeight::StockTop), [0.0, 0.0, 20.0]);
         assert_eq!(at(OriginCorner::FrontRight, OriginHeight::StockTop), [100.0, 0.0, 20.0]);
         assert_eq!(at(OriginCorner::BackLeft, OriginHeight::StockBottom), [0.0, 60.0, -5.0]);
@@ -338,9 +521,9 @@ mod tests {
     #[test]
     fn work_coordinates_put_the_stock_top_at_zero() {
         let s = Stock::default().place(Some(part())).expect("placed");
-        let o = WorkOrigin::default().point(&s);
+        let o = WorkOrigin::default().point(&s, None);
         // The part's top is 1 mm below the stock top; its front-left corner 2 mm in from the stock's.
-        assert_eq!(to_work([10.0, 20.0, 18.0], o), [2.0, 2.0, -1.0]);
+        assert_eq!(to_work([10.0, 20.0, 18.0], o, Turn::XPlus), [2.0, 2.0, -1.0]);
     }
 
     #[test]
@@ -357,7 +540,7 @@ mod tests {
         let s: Stock = serde_json::from_str(r#"{"mode": "fixed", "x": 1, "y": 2, "z": 3}"#).expect("reads");
         assert_eq!(s, Stock::Fixed { x: 1.0, y: 2.0, z: 3.0, place: StockPlace::Centre });
         let o: WorkOrigin = serde_json::from_str(r#"{"corner": "centre"}"#).expect("reads");
-        assert_eq!(o, WorkOrigin { corner: OriginCorner::Centre, height: OriginHeight::StockTop });
+        assert_eq!(o, WorkOrigin { corner: OriginCorner::Centre, ..WorkOrigin::default() });
         assert!(serde_json::from_str::<Stock>(r#"{"mode": "sphere"}"#).is_err());
         assert!(serde_json::from_str::<WorkOrigin>(r#"{"corner": "middle"}"#).is_err());
     }
@@ -365,7 +548,7 @@ mod tests {
     #[test]
     fn the_model_box_and_six_offsets_grow_the_stock_side_by_side() {
         assert_eq!(Stock::ModelBox.place(Some(part())).expect("placed"), part());
-        let o = Offsets { x_minus: 1.0, x_plus: 2.0, y_minus: 3.0, y_plus: 4.0, z_minus: 5.0, z_plus: 6.0 };
+        let o = Offsets { x_minus: 1.0, x_plus: 2.0, y_minus: 3.0, y_plus: 4.0, z_minus: 5.0, z_plus: 6.0, round: 0.0 };
         let s = Stock::Offset(o).place(Some(part())).expect("placed");
         assert_eq!(s.min, [9.0, 17.0, -5.0]);
         assert_eq!(s.max, [112.0, 84.0, 24.0]);
@@ -373,8 +556,8 @@ mod tests {
         assert!(Stock::Offset(Offsets { x_minus: f64::NAN, ..o }).validate().is_err());
         assert!(Stock::ModelBox.place(None).is_err());
         // The older side/top/bottom form is the same as six offsets.
-        let legacy = Stock::FromModel { side: 2.0, top: 1.0, bottom: 0.5 };
-        let same = Offsets { x_minus: 2.0, x_plus: 2.0, y_minus: 2.0, y_plus: 2.0, z_minus: 0.5, z_plus: 1.0 };
+        let legacy = Stock::FromModel { side: 2.0, top: 1.0, bottom: 0.5, round: 0.0 };
+        let same = Offsets { x_minus: 2.0, x_plus: 2.0, y_minus: 2.0, y_plus: 2.0, z_minus: 0.5, z_plus: 1.0, round: 0.0 };
         assert_eq!(legacy.place(Some(part())).ok(), Stock::Offset(same).place(Some(part())).ok());
     }
 
@@ -396,5 +579,55 @@ mod tests {
         assert!(serde_json::from_str::<Stock>(r#"{"mode": "offset", "w": 3}"#).is_err());
         let back: Stock = serde_json::from_str(&serde_json::to_string(&s).expect("writes")).expect("reads");
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn a_fixed_stock_is_placed_from_its_sides() {
+        let stock = |x, y, z| Stock::Fixed { x: 120.0, y: 80.0, z: 25.0, place: StockPlace::At(Position { x, y, z }) };
+        let at = |side, offset| AxisPlace { side, offset };
+        let s = stock(at(Side3::Low, 3.0), at(Side3::High, 4.0), at(Side3::High, 2.0)).place(Some(part())).expect("placed");
+        assert_eq!((s.min, s.max), ([7.0, 4.0, -5.0], [127.0, 84.0, 20.0]));
+        let s = stock(at(Side3::Centre, 9.0), at(Side3::Centre, 0.0), at(Side3::Centre, 0.0)).place(Some(part())).expect("placed");
+        assert_eq!((s.min, s.max), ([0.0, 10.0, -3.5], [120.0, 90.0, 21.5]), "an offset means nothing in the middle");
+        let err = stock(at(Side3::Low, 21.0), at(Side3::Centre, 0.0), at(Side3::Low, 0.0)).place(Some(part())).expect_err("out");
+        assert!(err.to_string().ends_with("in X"), "{err}");
+        assert!(stock(at(Side3::Low, f64::NAN), at(Side3::Low, 0.0), at(Side3::Low, 0.0)).place(Some(part())).is_err());
+        let back: Stock = serde_json::from_str(r#"{"mode": "fixed", "x": 9, "y": 9, "z": 9, "place": {"at": {"z": {"side": "high", "offset": 1}}}}"#)
+            .expect("reads");
+        assert_eq!(back, Stock::Fixed { x: 9.0, y: 9.0, z: 9.0, place: StockPlace::At(Position { z: at(Side3::High, 1.0), ..Position::default() }) });
+    }
+
+    #[test]
+    fn a_grown_stock_rounds_its_sizes_up() {
+        let s = Stock::FromModel { side: 2.0, top: 1.0, bottom: 0.0, round: 10.0 }.place(Some(part())).expect("placed");
+        assert_eq!(s.size(), [110.0, 70.0, 20.0]);
+        assert_eq!((s.min, s.max), ([5.0, 15.0, 0.0], [115.0, 85.0, 20.0]));
+        // Already a multiple: left alone.
+        let s = Stock::Offset(Offsets { round: 2.0, ..Offsets::default() }).place(Some(part())).expect("placed");
+        assert_eq!(s, part());
+        for round in [-1.0, f64::NAN, 1e9] {
+            assert!(Stock::Offset(Offsets { round, ..Offsets::default() }).validate().is_err());
+        }
+    }
+
+    #[test]
+    fn the_work_zero_and_axes_can_be_chosen() {
+        let stock = Bounds::new([0.0, 0.0, 0.0], [100.0, 60.0, 20.0]).expect("valid");
+        let part = Bounds::new([10.0, 5.0, 2.0], [90.0, 55.0, 18.0]);
+        let o = WorkOrigin { from: OriginFrom::Part, corner: OriginCorner::BackCentre, height: OriginHeight::Middle, ..WorkOrigin::default() };
+        assert_eq!(o.point(&stock, part), [50.0, 55.0, 10.0]);
+        assert_eq!(WorkOrigin { from: OriginFrom::Design, ..o }.point(&stock, part), [0.0; 3]);
+        assert_eq!(WorkOrigin { from: OriginFrom::Point, point: [1.0, 2.0, 3.0], ..o }.point(&stock, part), [1.0, 2.0, 3.0]);
+        assert!(WorkOrigin { point: [f64::NAN, 0.0, 0.0], ..o }.validate().is_err());
+        // From the front left corner the whole stock reads positive, whichever way X runs.
+        for turn in [Turn::XPlus, Turn::YPlus, Turn::XMinus, Turn::YMinus] {
+            let zero = WorkOrigin { turn, ..WorkOrigin::default() }.point(&stock, None);
+            for p in [[0.0, 0.0, 20.0], [100.0, 0.0, 20.0], [0.0, 60.0, 20.0], [100.0, 60.0, 0.0]] {
+                let w = to_work(p, zero, turn);
+                assert!(w[0] >= 0.0 && w[1] >= 0.0 && w[2] <= 0.0, "{turn:?} {w:?}");
+                assert_eq!(to_design(w, zero, turn), p);
+            }
+        }
+        assert_eq!(to_work([100.0, 60.0, 0.0], [100.0, 0.0, 0.0], Turn::YPlus), [60.0, 0.0, 0.0]);
     }
 }

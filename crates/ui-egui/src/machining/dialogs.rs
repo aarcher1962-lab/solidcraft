@@ -4,16 +4,21 @@
 //! The Operation dialog is not modal: faces are picked in the design while it is open.
 
 use serde_json::{Map, Value, json};
+use solidcraft_engine::Sel;
 use solidcraft_feature_machining::project::default_setup_name;
 use solidcraft_feature_machining::tools::Tool;
 use solidcraft_feature_machining::{Adaptive, Bounds, Contour, Direction, Drill, FaceRef, Kind, Pocket, Side, StepMode, Stock, WorkOrigin};
-use solidcraft_feature_machining::{Array, Layout};
+use solidcraft_feature_machining::{Array, Layout, OriginFrom, ProgramOptions, Turn};
 
 use super::{
-    CORNERS, DIRECTIONS, EDITOR_TABS, HEIGHTS, Numbers, SIDES, STEP_MODES, SetupView, TAB_GEOMETRY, TAB_HEIGHTS, TAB_PASSES, TAB_TOOL, Texts, chosen,
-    chosen_operation, length_row, mm, plain_error, refresh, settings, setups, tools,
+    Action, BodyStock, DIRECTIONS, EDITOR_TABS, Numbers, SIDES, STEP_MODES, SetupView, TAB_GEOMETRY, TAB_HEIGHTS, TAB_PASSES, TAB_TOOL, Texts,
+    chosen, chosen_operation, form, length_row, mm, numeric, plain_error, refresh, settings, setups, stock_page, tools,
 };
 use crate::{SolveApp, ui_kit};
+
+/// The Setup dialog's tabs; the third is Post Process.
+const TAB_SETUP: usize = 0;
+const TAB_STOCK: usize = 1;
 
 /// The Setup dialog's copy of a setup.
 pub(super) struct SetupDialog {
@@ -22,13 +27,22 @@ pub(super) struct SetupDialog {
     /// The body it cuts, and its box.
     pub(super) body: Option<String>,
     model: Option<Bounds>,
-    /// The copies laid out in the stock (changed on the Stock page).
+    /// The copies laid out in the stock.
     array: Array,
     name: String,
     /// What a blank name becomes.
     placeholder: String,
     stock: Stock,
+    /// The body whose box `stock` is, if it is one's.
+    stock_body: Option<String>,
+    /// Every body with its box, to take a stock from.
+    bodies: Vec<(String, Option<Bounds>)>,
     origin: WorkOrigin,
+    program: ProgramOptions,
+    /// The tab showing: Setup, Stock or Post Process.
+    tab: usize,
+    /// Put aside while a point is picked in the design for the work zero.
+    pub(super) picking: bool,
     /// Why OK was refused, shown until the next OK.
     error: Option<String>,
     /// The operation kind to open once the new setup is made (the ribbon asked for an operation
@@ -134,6 +148,7 @@ pub(super) fn open_setup(app: &mut SolveApp, id: u32) {
     refresh(app);
     let all = setups(app.machining.report.as_ref().unwrap_or(&Value::Null));
     let Some(s) = all.into_iter().find(|s| s.id == id) else { return };
+    let bodies = measured(app);
     show_setup_dialog(
         app,
         SetupDialog {
@@ -144,7 +159,12 @@ pub(super) fn open_setup(app: &mut SolveApp, id: u32) {
             placeholder: s.name.clone(),
             name: s.name,
             stock: s.stock,
+            stock_body: s.stock_body,
+            bodies,
             origin: s.origin,
+            program: s.program,
+            tab: 0,
+            picking: false,
             error: None,
             then: None,
         },
@@ -161,6 +181,7 @@ pub(super) fn open_new_setup(app: &mut SolveApp, body: String, then: Option<&'st
     };
     let count = setups(app.machining.report.as_ref().unwrap_or(&Value::Null)).len();
     let name = default_setup_name(count + 1, Some(&body));
+    let bodies = measured(app);
     show_setup_dialog(
         app,
         SetupDialog {
@@ -171,11 +192,21 @@ pub(super) fn open_new_setup(app: &mut SolveApp, body: String, then: Option<&'st
             placeholder: name.clone(),
             name,
             stock: Stock::ModelBox,
+            stock_body: None,
+            bodies,
             origin: WorkOrigin::default(),
+            program: ProgramOptions::default(),
+            tab: 0,
+            picking: false,
             error: then.map(|_| tr!(app, "ui.machining.setup_first").to_string()),
             then,
         },
     );
+}
+
+/// Every body with its box.
+fn measured(app: &mut SolveApp) -> Vec<(String, Option<Bounds>)> {
+    super::body::bodies(app).into_iter().map(|b| (b.clone(), super::body::measure(app, &b))).collect()
 }
 
 fn show_setup_dialog(app: &mut SolveApp, dialog: SetupDialog) {
@@ -321,42 +352,100 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context) {
 fn show_setup(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(mut d) = app.machining.setup_dialog.take() else { return };
     let text = Texts::new(app);
-    let placed = d.array.layout(&d.stock, d.model).ok().map(|l| l.stock);
+    if d.picking {
+        // The card says what to click meanwhile; the dialog comes back with the point.
+        if let Some(point) = app.session.selection.iter().find_map(|sel| match sel {
+            Sel::Vertex { point, .. } => Some([point.x, point.y, point.z]),
+            _ => None,
+        }) {
+            d.origin.point = point;
+            d.picking = false;
+            app.session.selection.clear();
+            ctx.request_repaint();
+        }
+        app.machining.setup_dialog = Some(d);
+        return;
+    }
+    let placed = d.array.layout(&d.stock, d.model);
     let title = if d.setup.is_some() { text.edit_setup.clone() } else { text.new_setup.clone() };
-    let invalid = d.stock.validate().err().map(|e| e.to_string());
+    // A design with no body to measure can still take a stock of any size.
+    let invalid = match &placed {
+        Err(e) if d.model.is_some() => Some(e.to_string()),
+        _ => d.stock.validate().err().map(|e| e.to_string()),
+    };
+    let size_line = placed.as_ref().ok().map(|l| {
+        let [x, y, z] = l.stock.size();
+        text.stock_size.replace("{x}", &mm(x)).replace("{y}", &mm(y)).replace("{z}", &mm(z))
+    });
+    let zero = placed.as_ref().ok().map(|l| d.origin.point(&l.stock, l.part));
+    let names: Vec<String> = d.bodies.iter().map(|(name, _)| name.clone()).collect();
+    let mut actions: Vec<Action> = Vec::new();
+    let mut pick = false;
     let (close, action) = modal(ctx, egui::Id::unique("sc_machining_setup_dialog"), &title, &text.ok, &text.cancel, invalid.is_none(), |ui| {
-        if d.body.is_some() {
-            super::body_row(ui, &text, d.body.as_deref());
+        let tabs: Vec<&str> = text.form.tabs.iter().map(String::as_str).collect();
+        let mut tab = d.tab.min(tabs.len() - 1);
+        let turned = ui_kit::segmented(ui, &mut tab, &tabs, ui_kit::Segments::default());
+        d.tab = tab;
+        // One height for every tab, so the tabs stay under the pointer; never past the window.
+        let room = (solidcraft_theme::Tokens::get().control_height * 14.0).min(ui.ctx().content_rect().height() * 0.65);
+        let mut rows = egui::ScrollArea::vertical().id_salt(("machining_setup_tab", tab)).max_height(room).auto_shrink([false, false]);
+        if turned {
+            // A page starts at its top, not where it was left in another setup.
+            rows = rows.vertical_scroll_offset(0.0);
         }
-        ui_kit::row(ui, &text.setup_name, |ui| ui_kit::text_field_reserving(ui, &mut d.name, &d.placeholder, 0.0));
-        if let Some(b) = placed {
-            let [x, y, z] = b.size();
-            let line = text.stock_size.replace("{x}", &mm(x)).replace("{y}", &mm(y)).replace("{z}", &mm(z));
-            ui_kit::text(ui, &line, ui_kit::Text::Note("machining_stock_size"));
-        }
-        if let Some(why) = &invalid {
-            ui_kit::text(ui, why, ui_kit::Text::Error("machining_stock_problem"));
-        }
-        ui_kit::text(ui, &text.origin, ui_kit::Text::Heading("machining_origin"));
-        let corners: Vec<&str> = text.corners.iter().map(String::as_str).collect();
-        let mut corner = CORNERS.iter().position(|c| *c == d.origin.corner).unwrap_or(0);
-        if ui_kit::choice_row(ui, &text.corner, "machining_origin_corner", &mut corner, &corners).changed() {
-            d.origin.corner = CORNERS.get(corner).copied().unwrap_or_default();
-        }
-        let heights: Vec<&str> = text.heights.iter().map(String::as_str).collect();
-        let mut height = HEIGHTS.iter().position(|h| *h == d.origin.height).unwrap_or(0);
-        if ui_kit::choice_row(ui, &text.height, "machining_origin_height", &mut height, &heights).changed() {
-            d.origin.height = HEIGHTS.get(height).copied().unwrap_or_default();
-        }
-        if let Some(b) = placed {
-            let [x, y, z] = d.origin.point(&b);
-            let line = text.origin_at.replace("{x}", &mm(x)).replace("{y}", &mm(y)).replace("{z}", &mm(z));
-            ui_kit::text(ui, &line, ui_kit::Text::Note("machining_origin_at"));
+        rows.show(ui, |ui| {
+            super::tab_page(ui, tab, |ui| match tab {
+                TAB_SETUP => {
+                    if d.body.is_some() {
+                        super::body_row(ui, &text, d.body.as_deref());
+                    }
+                    ui_kit::row(ui, &text.setup_name, |ui| ui_kit::text_field_reserving(ui, &mut d.name, &d.placeholder, 0.0));
+                    if let Some(line) = &size_line {
+                        ui_kit::text(ui, line, ui_kit::Text::Note("machining_stock_size"));
+                    }
+                    ui_kit::text(ui, &text.origin, ui_kit::Text::Heading("machining_origin"));
+                    pick = form::origin_fields(ui, &text.form, &mut d.origin, zero);
+                    if let Some([x, y, z]) = zero {
+                        let line = text.origin_at.replace("{x}", &mm(x)).replace("{y}", &mm(y)).replace("{z}", &mm(z));
+                        ui_kit::text(ui, &line, ui_kit::Text::Note("machining_origin_at"));
+                    }
+                }
+                TAB_STOCK => {
+                    let from = BodyStock { of: d.body.as_deref(), body: d.stock_body.as_deref(), all: &names };
+                    stock_page(ui, &text, 0, d.stock, from, d.array, placed.as_ref(), size_line.as_deref(), d.model, &mut actions);
+                }
+                _ => form::program_fields(ui, &text.form, &mut d.program, if d.name.trim().is_empty() { &d.placeholder } else { d.name.trim() }),
+            })
+        });
+        // The Stock tab says what is wrong beside the sizes.
+        if let Some(why) = invalid.as_ref().filter(|_| tab != TAB_STOCK) {
+            ui_kit::text(ui, why, ui_kit::Text::Error("machining_setup_problem"));
         }
         if let Some(error) = &d.error {
             ui_kit::text(ui, error, ui_kit::Text::Error("machining_setup_error"));
         }
     });
+    for action in actions {
+        match action {
+            Action::Stock(_, stock, array, _) => {
+                (d.stock, d.array, d.stock_body, d.error) = (stock, array, None, None);
+            }
+            Action::StockBody(_, name) => {
+                let blank = d.bodies.iter().find(|(b, _)| *b == name).and_then(|(_, b)| *b);
+                match blank.zip(d.model).map(|(blank, part)| Stock::around(&part, &blank)) {
+                    Some(Ok(stock)) => (d.stock, d.stock_body, d.error) = (stock, Some(name), None),
+                    Some(Err(e)) => d.error = Some(e.to_string()),
+                    None => d.error = Some(tr!(app, "ui.machining.body_unmeasured", body = &name).to_string()),
+                }
+            }
+            _ => {}
+        }
+    }
+    if pick && action == ui_kit::Action::None {
+        d.origin.from = OriginFrom::Point;
+        d.picking = true;
+        app.session.selection.clear();
+    }
     match action {
         ui_kit::Action::Ok if invalid.is_none() => match apply_setup(app, &d) {
             Ok(()) => {
@@ -369,8 +458,8 @@ fn show_setup(app: &mut SolveApp, ctx: &egui::Context) {
                 app.machining.setup_dialog = Some(d);
             }
         },
-        ui_kit::Action::Cancel => {}
-        _ if close => {}
+        ui_kit::Action::Cancel if !numeric::took_escape(ctx) => {}
+        _ if close && !numeric::took_escape(ctx) => {}
         _ => app.machining.setup_dialog = Some(d),
     }
 }
@@ -378,12 +467,15 @@ fn show_setup(app: &mut SolveApp, ctx: &egui::Context) {
 /// Sends the Setup dialog's copy: a new setup is added, then given its name, stock and origin.
 /// When the new setup can't take them, it is removed again, so Cancel leaves nothing behind.
 fn apply_setup(app: &mut SolveApp, d: &SetupDialog) -> Result<(), String> {
-    let mut changes = json!({"stock": d.stock, "origin": d.origin});
+    let mut changes = json!({"stock": d.stock, "array": d.array, "origin": d.origin, "program": d.program});
     let name = d.name.trim();
     if !name.is_empty()
         && let Value::Object(map) = &mut changes
     {
         map.insert("name".into(), json!(name));
+    }
+    if let (Some(body), Value::Object(map)) = (&d.stock_body, &mut changes) {
+        map.insert("stock_body".into(), json!(body));
     }
     let (id, added) = match d.setup {
         Some(id) => (id, false),
@@ -442,7 +534,7 @@ fn show_operation(app: &mut SolveApp, ctx: &egui::Context) {
             if ui_kit::segmented(ui, &mut tab, &tab_names, ui_kit::Segments::default()) {
                 d.tab = tab;
             }
-            match tab {
+            super::tab_page(ui, tab, |ui| match tab {
                 TAB_TOOL => tool_tab(ui, &text, &mut d, &library, tool.as_ref()),
                 TAB_GEOMETRY => use_picked = geometry_tab(ui, &text, &mut d),
                 TAB_HEIGHTS => {
@@ -454,7 +546,7 @@ fn show_operation(app: &mut SolveApp, ctx: &egui::Context) {
                 _ => {
                     ui_kit::text(ui, &text.linking_note, ui_kit::Text::Note("machining_linking_note"));
                 }
-            }
+            });
             if !has_geometry(&d.kind) {
                 let need = if matches!(d.kind, Kind::Drill(_)) { &text.need_holes } else { &text.need_face };
                 ui_kit::text(ui, need, ui_kit::Text::Note("machining_need_geometry"));
@@ -484,8 +576,8 @@ fn show_operation(app: &mut SolveApp, ctx: &egui::Context) {
                 app.machining.op_dialog = Some(d);
             }
         },
-        ui_kit::Action::Cancel => {}
-        _ if close => {}
+        ui_kit::Action::Cancel if !numeric::took_escape(ctx) => {}
+        _ if close && !numeric::took_escape(ctx) => {}
         _ => app.machining.op_dialog = Some(d),
     }
 }
@@ -543,7 +635,7 @@ fn geometry_tab(ui: &mut egui::Ui, text: &Texts, d: &mut OpDialog) -> bool {
         }
     }
     if let Some(tabs) = &mut d.numbers.tabs {
-        ui_kit::row(ui, &text.tabs, |ui| ui_kit::number_field(ui, &mut tabs.count, 0..=solidcraft_feature_machining::operation::MAX_TABS, 0.05, ""));
+        ui_kit::row(ui, &text.tabs, |ui| numeric::number(ui, &mut tabs.count, 0..=solidcraft_feature_machining::operation::MAX_TABS, 0.05, ""));
         if tabs.count > 0 {
             length_row(ui, &text.tab_width, &mut tabs.width, 0.5..=100.0);
             length_row(ui, &text.tab_height, &mut tabs.height, 0.1..=100.0);
@@ -596,7 +688,7 @@ fn passes_tab(ui: &mut egui::Ui, text: &Texts, d: &mut OpDialog, tool: Option<&T
         }
         StepMode::Passes => {
             ui_kit::row(ui, &text.pass_count, |ui| {
-                ui_kit::number_field(ui, &mut d.numbers.stepdown.passes, 1..=solidcraft_feature_machining::operation::MAX_STEP_PASSES, 0.05, "")
+                numeric::number(ui, &mut d.numbers.stepdown.passes, 1..=solidcraft_feature_machining::operation::MAX_STEP_PASSES, 0.05, "")
             });
         }
         StepMode::Depth => {
@@ -664,8 +756,8 @@ fn apply_operation(app: &mut SolveApp, d: &OpDialog) -> Result<(), String> {
 }
 
 /// While the Setup dialog is open: the body, stock and work zero it would make, for the viewport.
-pub(super) fn setup_preview(app: &SolveApp) -> Option<(Option<&str>, Layout, [f64; 3])> {
+pub(super) fn setup_preview(app: &SolveApp) -> Option<(Option<&str>, Layout, [f64; 3], Turn)> {
     let d = app.machining.setup_dialog.as_ref()?;
     let layout = d.array.layout(&d.stock, d.model).ok()?;
-    Some((d.body.as_deref(), layout, d.origin.point(&layout.stock)))
+    Some((d.body.as_deref(), layout, d.origin.point(&layout.stock, layout.part), d.origin.turn))
 }

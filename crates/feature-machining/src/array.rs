@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::setup::{Bounds, FIT_SLACK, MAX_MARGIN, Stock};
+use crate::setup::{AxisPlace, Bounds, FIT_SLACK, MAX_MARGIN, Side3, Stock};
 use crate::toolpath::{Toolpath, preview};
 use crate::{MachiningError, Result};
 
@@ -73,11 +73,14 @@ impl Array {
             Array::Single => (1, 1),
             Array::Count { columns, rows, .. } => (columns, rows),
             Array::Fill { .. } => {
-                let Stock::Fixed { x, y, .. } = *stock else {
+                let Stock::Fixed { x, y, place, .. } = *stock else {
                     return Err(MachiningError::Invalid("filling the stock needs a stock of a fixed size".into()));
                 };
                 stock.validate()?;
-                (fitting(x, size[0], spacing[0])?, fitting(y, size[1], spacing[1])?)
+                // Parts set in from a side of the stock leave that much less room.
+                let at = place.position();
+                let room = |size: f64, p: AxisPlace| if p.side == Side3::Centre { size } else { size - p.offset };
+                (fitting(room(x, at.x), size[0], spacing[0])?, fitting(room(y, at.y), size[1], spacing[1])?)
             }
         };
         check_parts(columns, rows)?;

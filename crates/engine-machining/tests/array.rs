@@ -100,3 +100,45 @@ fn an_array_is_posted_whole_and_simulated_once() {
     assert!(s.execute("machining.setup.edit", &json!({"setup": 1, "stock": stock(39.0)})).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_setup_takes_a_bodys_box_as_stock_a_turned_zero_and_program_options() {
+    let mut s = session();
+    s.execute("solid.box", &json!({"length": 60, "width": 40, "height": 20, "center": [22, 16, 0], "operation": "new", "body_name": "Blank"}))
+        .expect("box");
+    s.execute("machining.setup.add", &json!({"body": "A"})).expect("setup");
+    let edit = |s: &mut Session, p: Value| {
+        let mut all = json!({"setup": 1});
+        all.as_object_mut().expect("object").extend(p.as_object().expect("object").clone());
+        s.execute("machining.setup.edit", &all)
+    };
+    let boxes = s.execute("inspect.measure", &json!({"bodies": ["Blank"]})).expect("measured")["bodies"][0]["bbox"].clone();
+    let edited = edit(&mut s, json!({"stock_body": "Blank"})).expect("edited");
+    assert_eq!((&setup(&edited)["stock_box"]["min"], &setup(&edited)["stock_box"]["max"]), (&boxes["min"], &boxes["max"]));
+    assert_eq!(setup(&edited)["stock"]["mode"], "fixed");
+    assert!(edit(&mut s, json!({"stock_body": "A"})).is_err());
+    assert!(edit(&mut s, json!({"stock_body": "B"})).is_err(), "A is not inside B");
+    let edited = edit(&mut s, json!({"stock": {"mode": "model_box"}})).expect("edited");
+    assert!(setup(&edited)["stock_body"].is_null());
+
+    let zero = json!({"from": "part", "corner": "front_left", "height": "stock_bottom", "turn": "y_plus"});
+    let program = json!({"name": "Lid top", "comment": "Clamp at the corners", "work_offset": 55});
+    edit(&mut s, json!({"origin": zero, "program": program})).expect("edited");
+    let bottom = bottom_of(&mut s, "A");
+    s.execute("machining.operation.add", &json!({"setup": 1, "tool": 1, "face": {"body": "A", "index": bottom}})).expect("contour");
+    let dir = std::env::temp_dir().join(format!("solidcraft-machining-turned-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("folder");
+    s.execute("file.save_as", &json!({"path": dir.join("lid.solidcraft").to_string_lossy()})).expect("saved");
+    let posted = s.execute("machining.post", &json!({"setup": 1, "text": true})).expect("posted");
+    assert!(posted["file"].as_str().is_some_and(|f| f.ends_with("lid-Lid-top.nc")), "{}", posted["file"]);
+    let text = posted["text"].as_str().expect("text");
+    assert!(text.contains("\nG55\n") && text.contains("(Clamp at the corners)"), "{text}");
+    // A is 40 along X and 30 along Y: turned, 30 along the machine's X. One tool radius outside.
+    let (x, y) = (reach(text, 'X'), reach(text, 'Y'));
+    assert!((x.0 + 1.5875).abs() < 2e-3 && (x.1 - 31.5875).abs() < 2e-3, "{x:?}");
+    assert!((y.0 + 1.5875).abs() < 2e-3 && (y.1 - 41.5875).abs() < 2e-3, "{y:?}");
+    // The simulation sees the same cut where the design is.
+    let sim = s.execute("machining.simulate", &json!({"setup": 1, "cells": 60000, "check": true})).expect("simulated");
+    assert_eq!(sim["check"]["gouge_area"], 0.0);
+    let _ = std::fs::remove_dir_all(&dir);
+}

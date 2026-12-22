@@ -12,7 +12,7 @@ use solidcraft_engine::cmd::CommandSpec;
 use solidcraft_engine::params::bad;
 use solidcraft_engine::schema::{TypedContract, output_schema_for};
 use solidcraft_engine::{Result, Session};
-use solidcraft_feature_machining::{Array, Bounds, Layout, Operation, Project, Setup, Stock, WorkOrigin};
+use solidcraft_feature_machining::{Array, Bounds, Layout, Operation, ProgramOptions, Project, Setup, Stock, WorkOrigin};
 
 pub mod geometry;
 pub mod ops;
@@ -72,12 +72,15 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SETUP_EDIT_CONTRACT)
         .output(output_schema_for::<SetupChanged>)
         .params(
-            "setup (id), name?, stock? ({mode: \"model_box\"} the bodies' box, {mode: \"offset\", x_minus?, x_plus?, y_minus?, y_plus?, z_minus?, z_plus?} \
-             mm past each side of it, {mode: \"from_model\", side, top, bottom} the older margins form, \
-             or {mode: \"fixed\", x, y, z, place?: centre|lower_left} in mm, its bottom on the bodies' bottom), \
+            "setup (id), name?, stock? ({mode: \"model_box\"} the bodies' box, {mode: \"offset\", x_minus?, x_plus?, y_minus?, y_plus?, z_minus?, z_plus?, round?} \
+             mm past each side of it, {mode: \"from_model\", side, top, bottom, round?} the same with one margin for the four sides (round: sizes rounded up to a multiple), \
+             or {mode: \"fixed\", x, y, z, place?: centre|lower_left|{at: {x?, y?, z?: {side?: low|centre|high, offset?}}}} in mm, its bottom on the bodies' bottom unless placed), \
+             stock_body? (a body whose box is the stock; \"\" for none), program? ({name?, comment?, work_offset?: 54 to 59}), \
              array? ({mode: \"single\"}, {mode: \"count\", columns, rows, spacing_x, spacing_y} that many copies along X+ and Y+, the stock \
              growing to hold them, or {mode: \"fill\", spacing_x, spacing_y} as many as a fixed stock holds; mm), \
-             origin? ({corner?: front_left|front_right|back_left|back_right|centre, height?: stock_top|stock_bottom}; front is -Y, left is -X) \
+             origin? ({from?: stock|part|design|point, corner?: front_left|front_right|back_left|back_right|centre|front_centre|back_centre|left_centre|right_centre, \
+             height?: stock_top|stock_bottom|middle, point?: [x, y, z], turn?: x_plus|y_plus|x_minus|y_minus (the design direction the machine's X runs along)}; \
+             corners are as seen from the machine's front) \
              → setup, project (each setup's stock_box, layout ({columns, rows, parts, step}) and origin_point in design coordinates, or problem)",
         ),
     CommandSpec::new("machining.setup.remove", "Remove Setup", solidcraft_engine::checked!("machining.setup.remove", setup_remove))
@@ -292,7 +295,13 @@ pub struct SetupEditParams {
     /// spacing_x, spacing_y}` or `{mode: "fill", spacing_x, spacing_y}` (mm).
     #[serde(default)]
     pub array: Option<Value>,
-    /// `{corner?, height?}`.
+    /// The body whose box is the stock, by name; `""` goes back to `stock`. Giving `stock` alone does too.
+    #[serde(default)]
+    pub stock_body: Option<String>,
+    /// `{name?, comment?, work_offset? (54 to 59)}`: the posted program.
+    #[serde(default)]
+    pub program: Option<Value>,
+    /// `{from?, corner?, height?, point?, turn?}`.
     #[serde(default)]
     pub origin: Option<Value>,
 }
@@ -327,6 +336,12 @@ pub struct SetupReport {
     /// Where the machine is zeroed: `{corner, height}`.
     #[schemars(with = "Value")]
     pub origin: WorkOrigin,
+    /// The body whose box is the stock; `stock` is then that box as a fixed size.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stock_body: Option<String>,
+    /// What the posted program is called, says and runs in: `{name, comment, work_offset}`.
+    #[schemars(with = "Value")]
+    pub program: ProgramOptions,
     /// The stock's box in design coordinates; missing when it can't be placed (see `problem`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stock_box: Option<BoxReport>,
@@ -407,7 +422,16 @@ impl Parts {
     /// The setup's parts laid out in its stock.
     pub fn layout(&self, setup: &Setup) -> std::result::Result<Layout, String> {
         let part = self.part(setup)?;
-        setup.array.layout(&setup.stock, part).map_err(|e| e.to_string())
+        setup.array.layout(&self.stock(setup)?, part).map_err(|e| e.to_string())
+    }
+
+    /// The setup's stock: its own, or the box of the body it is taken from, as a fixed size with
+    /// the part where it is in it.
+    pub fn stock(&self, setup: &Setup) -> std::result::Result<Stock, String> {
+        let Some(name) = &setup.stock_body else { return Ok(setup.stock) };
+        let blank = self.body(name)?;
+        let part = self.part(setup)?.unwrap_or(blank);
+        Stock::around(&part, &blank).map_err(|e| e.to_string())
     }
 }
 
@@ -421,7 +445,7 @@ pub fn report(entry: &store::Entry, parts: &Parts) -> ProjectReport {
             let (stock_box, origin_point, layout, problem) = match parts.layout(s) {
                 Ok(l) => {
                     let layout = LayoutReport { columns: l.columns, rows: l.rows, parts: l.parts(), step: l.step() };
-                    (Some(BoxReport::from(l.stock)), Some(s.origin.point(&l.stock)), Some(layout), None)
+                    (Some(BoxReport::from(l.stock)), Some(s.origin.point(&l.stock, l.part)), Some(layout), None)
                 }
                 Err(e) => (None, None, None, Some(e)),
             };
@@ -432,7 +456,9 @@ pub fn report(entry: &store::Entry, parts: &Parts) -> ProjectReport {
                 part_box: parts.part(s).ok().flatten().map(BoxReport::from),
                 array: s.array,
                 layout,
-                stock: s.stock,
+                stock: parts.stock(s).unwrap_or(s.stock),
+                stock_body: s.stock_body.clone(),
+                program: s.program.clone(),
                 origin: s.origin,
                 stock_box,
                 origin_point,
@@ -550,11 +576,22 @@ fn setup_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let stock: Option<Stock> = field(CMD, p, "stock")?;
     let origin: Option<WorkOrigin> = field(CMD, p, "origin")?;
     let array: Option<Array> = field(CMD, p, "array")?;
+    let stock_body: Option<String> = field(CMD, p, "stock_body")?;
+    let program: Option<ProgramOptions> = field(CMD, p, "program")?;
     let parts = parts(s);
     let ((), entry) = store::edit(s, CMD, |project: &mut Project| {
         project.edit_setup(setup, name.as_deref(), stock, array, origin).map_err(|e| bad(CMD, e.to_string()))?;
+        if let Some(body) = &stock_body {
+            if project.setup(setup).is_some_and(|s| s.body.as_ref() == Some(body)) {
+                return Err(bad(CMD, "the part's own body can't be its stock"));
+            }
+            project.set_stock_body(setup, Some(body.clone()).filter(|b| !b.is_empty())).map_err(|e| bad(CMD, e.to_string()))?;
+        }
+        if let Some(program) = &program {
+            project.set_program(setup, program.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+        }
         // A stock that can't hold the parts (a fixed block too small) is refused, changing nothing.
-        if (stock.is_some() || array.is_some())
+        if (stock.is_some() || array.is_some() || stock_body.is_some())
             && let Some(changed) = project.setup(setup)
             && parts.part(changed).is_ok_and(|p| p.is_some())
         {

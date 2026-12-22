@@ -10,8 +10,7 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 use solidcraft_feature_machining::{
-    Array, Bounds, Direction, Kind, Layout, Offsets, Operation, OriginCorner, OriginHeight, Side, StepMode, Stepdown, Stock, StockPlace, Tabs,
-    WorkOrigin,
+    Array, Bounds, Direction, Kind, Layout, Offsets, Operation, ProgramOptions, Side, StepMode, Stepdown, Stock, StockPlace, Tabs, Turn, WorkOrigin,
 };
 
 use crate::{SolveApp, ui_kit};
@@ -20,6 +19,8 @@ mod body;
 mod browser;
 mod copies;
 mod dialogs;
+mod form;
+mod numeric;
 mod sim;
 mod tools;
 
@@ -118,12 +119,6 @@ pub fn english_only(key: &str) -> bool {
     ENGLISH_ONLY_PREFIXES.iter().any(|p| key.starts_with(p)) || ENGLISH_ONLY_KEYS.contains(&key)
 }
 
-/// The corners in the order the card lists them.
-const CORNERS: [OriginCorner; 5] =
-    [OriginCorner::FrontLeft, OriginCorner::FrontRight, OriginCorner::BackLeft, OriginCorner::BackRight, OriginCorner::Centre];
-/// The heights in the order the card lists them.
-const HEIGHTS: [OriginHeight; 2] = [OriginHeight::StockTop, OriginHeight::StockBottom];
-
 /// The card's state, kept on the app.
 #[derive(Default)]
 pub struct Machining {
@@ -210,7 +205,12 @@ struct SetupView {
     #[serde(default)]
     array: Array,
     stock: Stock,
+    /// The body whose box is the stock; `stock` is then that box.
+    #[serde(default)]
+    stock_body: Option<String>,
     origin: WorkOrigin,
+    #[serde(default)]
+    program: ProgramOptions,
     #[serde(default)]
     stock_box: Option<Bounds>,
     #[serde(default)]
@@ -437,6 +437,10 @@ enum Action {
     Move(u32, usize),
     /// The Stock page's draft changed; `true` sends it.
     Stock(u32, Stock, Array, bool),
+    /// The stock is this body's box.
+    StockBody(u32, String),
+    /// Stops picking a point for the Setup dialog.
+    CancelPoint,
     /// Shows a page of the card.
     Page(usize),
     /// Starts or ends dragging an operation in the list.
@@ -456,6 +460,7 @@ fn mm(v: f64) -> String {
 /// dialogs while it is open.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     save_with_design(app);
+    numeric::note_enter(ctx);
     tools::show(app, ctx);
     browser::show_confirm(app, ctx);
     if !app.machining.open {
@@ -491,7 +496,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         (stock, array, array.layout(&stock, s.part_box))
     });
     let layout = placed.as_ref().and_then(|(_, _, l)| l.as_ref().ok()).copied();
-    match dialogs::setup_preview(app).map(|(body, layout, _)| (body.map(str::to_string), layout)) {
+    match dialogs::setup_preview(app).map(|(body, layout, ..)| (body.map(str::to_string), layout)) {
         Some((body, layout)) => copies::update(app, ctx, Some((body.as_deref(), layout))),
         None => copies::update(app, ctx, setup.as_ref().zip(layout).map(|(s, l)| (s.body.as_deref(), l))),
     }
@@ -517,6 +522,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     });
     let too_close = app.machining.path.as_ref().filter(|p| op.as_ref().is_some_and(|o| o.id == p.key.0)).and_then(|p| p.too_close.clone());
     let picking = app.machining.body_pick.is_some();
+    let picking_point = app.machining.setup_dialog.as_ref().is_some_and(|d| d.picking);
+    let bodies = body::bodies(app);
     let posted = app.machining.posted.clone();
     let error = app.machining.error.clone();
     let page = app.machining.card_tab.min(PAGE_STOCK);
@@ -537,16 +544,33 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             }
             return;
         }
+        if picking_point {
+            ui_kit::text(ui, &text.origin, ui_kit::Text::Heading("machining_pick_point"));
+            ui_kit::text(ui, &text.form.pick_note, ui_kit::Text::Note("machining_pick_point_note"));
+            if ui_kit::button(ui, text.cancel.as_str(), ui_kit::Button::Small).clicked() {
+                actions.push(Action::CancelPoint);
+            }
+            return;
+        }
         let pages = [text.page_setups.as_str(), text.page_stock.as_str()];
         let mut chosen_page = page;
         if ui_kit::segmented(ui, &mut chosen_page, &pages, ui_kit::Segments::default()) {
             actions.push(Action::Page(chosen_page));
         }
+        // Above the rows, so it is seen however far they are scrolled.
+        if let Some(error) = &error {
+            ui_kit::text(ui, error, ui_kit::Text::Error("machining_error"));
+        }
         scrolling(ui, "machining_card", |ui| {
             if page == PAGE_STOCK {
                 match (&setup, &placed) {
                     (Some(s), Some((stock, array, placed))) => {
-                        stock_page(ui, &text, s.id, *stock, *array, placed.as_ref(), stock_line.as_deref(), s.part_box, &mut actions);
+                        // Only the saved stock is a body's box: a draft is a stock of its own.
+                        let stock_body = s.stock_body.as_deref().filter(|_| *stock == s.stock);
+                        let from = BodyStock { of: s.body.as_deref(), body: stock_body, all: &bodies };
+                        tab_page(ui, PAGE_STOCK, |ui| {
+                            stock_page(ui, &text, s.id, *stock, from, *array, placed.as_ref(), stock_line.as_deref(), s.part_box, &mut actions);
+                        });
                         if let Some(why) = &too_close {
                             ui_kit::text(ui, why, ui_kit::Text::Error("machining_too_close"));
                         }
@@ -585,9 +609,6 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     }
                     sim::fields(ui, &sim_text, setup.id, !setup.operations.is_empty(), look, sim_view, &mut sim_actions);
                 }
-            }
-            if let Some(error) = &error {
-                ui_kit::text(ui, error, ui_kit::Text::Error("machining_error"));
             }
             ui_kit::text(ui, &kept, ui_kit::Text::Note("machining_kept"));
         });
@@ -633,6 +654,16 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     run(app, "machining.setup.edit", &json!({"setup": id, "stock": stock, "array": array}));
                 } else {
                     app.machining.stock_draft = Some((id, stock, array));
+                }
+            }
+            Action::StockBody(id, name) => {
+                app.machining.stock_draft = None;
+                app.machining.sim = None;
+                run(app, "machining.setup.edit", &json!({"setup": id, "stock_body": name}));
+            }
+            Action::CancelPoint => {
+                if let Some(d) = &mut app.machining.setup_dialog {
+                    d.picking = false;
                 }
             }
             Action::Page(page) => app.machining.card_tab = page,
@@ -797,6 +828,14 @@ fn body_row(ui: &mut egui::Ui, text: &Texts, body: Option<&str>) {
     ui.add_enabled_ui(false, |ui| ui_kit::row(ui, &text.body, |ui| ui_kit::text_field_reserving(ui, &mut shown, "", 0.0)));
 }
 
+/// A stock taken from a body: the body, the one being cut, and every body there is.
+#[derive(Clone, Copy)]
+struct BodyStock<'a> {
+    of: Option<&'a str>,
+    body: Option<&'a str>,
+    all: &'a [String],
+}
+
 /// The Stock page: how big the block is and where the model sits in it.
 #[allow(clippy::too_many_arguments)]
 fn stock_page(
@@ -804,6 +843,7 @@ fn stock_page(
     text: &Texts,
     setup: u32,
     stock: Stock,
+    from: BodyStock,
     array: Array,
     placed: std::result::Result<&Layout, &solidcraft_feature_machining::MachiningError>,
     size_line: Option<&str>,
@@ -816,10 +856,10 @@ fn stock_page(
     // Filling needs a stock of a fixed size: another kind keeps the columns and rows it filled.
     let mut send = |next: Stock, commit: bool| {
         let array = match (array, next, placed) {
-            (Array::Fill { spacing_x, spacing_y }, Stock::ModelBox | Stock::Offset(_), Ok(l)) => {
+            (Array::Fill { spacing_x, spacing_y }, Stock::ModelBox | Stock::Offset(_) | Stock::FromModel { .. }, Ok(l)) => {
                 Array::Count { columns: l.columns, rows: l.rows, spacing_x, spacing_y }
             }
-            (Array::Fill { .. }, Stock::ModelBox | Stock::Offset(_), Err(_)) => Array::Single,
+            (Array::Fill { .. }, Stock::ModelBox | Stock::Offset(_) | Stock::FromModel { .. }, Err(_)) => Array::Single,
             _ => array,
         };
         actions.push(Action::Stock(setup, next, array, commit));
@@ -837,6 +877,21 @@ fn stock_page(
     let on = offsets.is_some();
     ui.add_enabled_ui(on, |ui| {
         let mut changed = (false, false);
+        // One offset for the four sides, or one for each; asked only while offsets are used.
+        let mut each = usize::from(!matches!(stock, Stock::FromModel { .. }));
+        let modes = [text.form.offset_modes[0].as_str(), text.form.offset_modes[1].as_str()];
+        if on && ui_kit::segmented(ui, &mut each, &modes, ui_kit::Segments::default()) {
+            changed = (true, true);
+        }
+        let shared: [(&str, &mut f64); 3] = [
+            (&text.form.shared_offsets[0], &mut o.x_minus),
+            (&text.form.shared_offsets[1], &mut o.z_plus),
+            (&text.form.shared_offsets[2], &mut o.z_minus),
+        ];
+        for (label, value) in shared.into_iter().filter(|_| each == 0) {
+            let (c, commit) = length_row(ui, label, value, margin.clone());
+            changed = (changed.0 || c, changed.1 || commit);
+        }
         let fields: [(&str, &mut f64); 6] = [
             (&text.offset_names[0], &mut o.x_minus),
             (&text.offset_names[1], &mut o.x_plus),
@@ -845,22 +900,29 @@ fn stock_page(
             (&text.offset_names[4], &mut o.z_minus),
             (&text.offset_names[5], &mut o.z_plus),
         ];
-        for (label, value) in fields {
+        for (label, value) in fields.into_iter().filter(|_| each == 1) {
             let (c, commit) = length_row(ui, label, value, margin.clone());
             changed = (changed.0 || c, changed.1 || commit);
         }
+        if on {
+            let (c, commit) = length_row(ui, &text.form.round, &mut o.round, 0.0..=solidcraft_feature_machining::setup::MAX_ROUND);
+            changed = (changed.0 || c, changed.1 || commit);
+            ui_kit::text(ui, &text.form.round_note, ui_kit::Text::Note("machining_round_note"));
+        }
         if on && (changed.0 || changed.1) {
-            send(Stock::Offset(o), changed.1);
+            let next =
+                if each == 1 { Stock::Offset(o) } else { Stock::FromModel { side: o.x_minus, top: o.z_plus, bottom: o.z_minus, round: o.round } };
+            send(next, changed.1);
         }
     });
     // A block of a fixed size, with the model centred in it or at its lower-left corner.
     let fixed = match stock {
-        Stock::Fixed { x, y, z, place } => Some(([x, y, z], place)),
+        Stock::Fixed { x, y, z, place } if from.body.is_none() => Some(([x, y, z], place)),
         _ => None,
     };
     if ui.radio(fixed.is_some(), text.stock_dimensions.as_str()).clicked() && fixed.is_none() {
         // It starts at the size the stock has now, so nothing jumps.
-        send(fixed_at(placed.ok(), model), true);
+        send(if matches!(stock, Stock::Fixed { .. }) { stock } else { fixed_at(placed.ok(), model) }, true);
     }
     let ([mut x, mut y, mut z], place) = fixed.unwrap_or(([100.0, 100.0, 20.0], StockPlace::Centre));
     ui.add_enabled_ui(fixed.is_some(), |ui| {
@@ -870,6 +932,7 @@ fn stock_page(
             changed = (changed.0 || c, changed.1 || commit);
         }
         let mut next_place = place;
+        let mut place_done = false;
         ui.indent("machining_stock_place", |ui| {
             if ui.radio(place == StockPlace::Centre, text.place_centre.as_str()).clicked() {
                 next_place = StockPlace::Centre;
@@ -877,12 +940,42 @@ fn stock_page(
             if ui.radio(place == StockPlace::LowerLeft, text.place_lower_left.as_str()).clicked() {
                 next_place = StockPlace::LowerLeft;
             }
+            let sides = matches!(place, StockPlace::At(_));
+            if ui.radio(sides, text.form.place_sides.as_str()).clicked() && !sides {
+                next_place = StockPlace::At(place.position());
+            }
+            if let StockPlace::At(mut at) = place {
+                let (changed, done) = form::place_fields(ui, &text.form, &mut at);
+                if changed || done {
+                    next_place = StockPlace::At(at);
+                    place_done = done;
+                }
+            }
         });
         let placed_changed = next_place != place;
-        if fixed.is_some() && (changed.0 || changed.1 || placed_changed) {
-            send(Stock::Fixed { x, y, z, place: next_place }, changed.1 || placed_changed);
+        // A gap being dragged is a draft; a radio button or a side is a finished edit.
+        let dragging = matches!((place, next_place), (StockPlace::At(_), StockPlace::At(_))) && !place_done;
+        if fixed.is_some() && (changed.0 || changed.1 || placed_changed || place_done) {
+            send(Stock::Fixed { x, y, z, place: next_place }, changed.1 || place_done || (placed_changed && !dragging));
         }
     });
+    // Another body's box.
+    let others: Vec<&str> = from.all.iter().map(String::as_str).filter(|b| Some(*b) != from.of).collect();
+    let mut chosen_body = None;
+    ui.add_enabled_ui(!others.is_empty(), |ui| {
+        if ui.radio(from.body.is_some(), text.form.from_body.as_str()).clicked() && from.body.is_none() {
+            chosen_body = others.first().copied();
+        }
+    });
+    if let Some(body) = from.body {
+        let mut index = others.iter().position(|b| *b == body).unwrap_or(0);
+        if ui_kit::choice_row(ui, &text.form.stock_body, "machining_stock_body", &mut index, &others).changed() {
+            chosen_body = others.get(index).copied();
+        }
+    }
+    if let Some(body) = chosen_body {
+        actions.push(Action::StockBody(setup, body.to_string()));
+    }
     if let Some(line) = size_line {
         ui_kit::text(ui, line, ui_kit::Text::Note("machining_stock_line"));
     }
@@ -941,8 +1034,8 @@ fn array_fields(
         let mut changed = (false, false);
         ui.indent("machining_array_count", |ui| {
             for (label, value) in [(&text.columns, &mut columns), (&text.rows, &mut rows)] {
-                let r = ui_kit::row(ui, label, |ui| ui_kit::number_field(ui, value, 1..=MAX_PARTS, 0.05, ""));
-                changed = (changed.0 || r.changed(), changed.1 || r.drag_stopped() || (r.changed() && !r.dragged()));
+                let (c, commit) = ui_kit::row(ui, label, |ui| numeric::number(ui, value, 1..=MAX_PARTS, 0.05, ""));
+                changed = (changed.0 || c, changed.1 || commit);
             }
             changed = spacing_rows(ui, text, [&mut spacing_x, &mut spacing_y], &gap, changed);
         });
@@ -997,6 +1090,12 @@ fn spacing_rows(
     changed
 }
 
+/// One tab's rows, with ids of their own: a field must not take over the keyboard, or a number half
+/// typed, from the field in its place on another tab.
+pub(super) fn tab_page(ui: &mut egui::Ui, tab: usize, body: impl FnOnce(&mut egui::Ui)) {
+    ui.push_id(("machining_page", tab), body);
+}
+
 /// A card's rows, scrolling when they would run past the window's bottom edge. The card's own
 /// body only scrolls once it is taller than the whole window, but the card starts lower down.
 pub(super) fn scrolling(ui: &mut egui::Ui, id: &str, body: impl FnOnce(&mut egui::Ui)) {
@@ -1039,10 +1138,7 @@ struct Texts {
     operations: String,
     no_operations: String,
     origin: String,
-    corner: String,
-    corners: [String; 5],
-    height: String,
-    heights: [String; 2],
+    form: form::Words,
     load: String,
     stepdown: String,
     step_modes: [String; 3],
@@ -1136,16 +1232,7 @@ impl Texts {
             operations: tr!(app, "ui.machining.operations").to_string(),
             no_operations: tr!(app, "ui.machining.no_operations").to_string(),
             origin: tr!(app, "ui.machining.work_origin").to_string(),
-            corner: tr!(app, "ui.machining.origin_corner").to_string(),
-            corners: [
-                tr!(app, "ui.machining.front_left").to_string(),
-                tr!(app, "ui.machining.front_right").to_string(),
-                tr!(app, "ui.machining.back_left").to_string(),
-                tr!(app, "ui.machining.back_right").to_string(),
-                tr!(app, "ui.machining.centre").to_string(),
-            ],
-            height: tr!(app, "ui.machining.origin_height").to_string(),
-            heights: [tr!(app, "ui.machining.stock_top").to_string(), tr!(app, "ui.machining.stock_bottom").to_string()],
+            form: form::Words::new(app),
             load: tr!(app, "ui.machining.load").to_string(),
             stepdown: tr!(app, "ui.machining.stepdown").to_string(),
             step_modes: [
@@ -1229,10 +1316,7 @@ impl Texts {
 
 /// A length row: drags change the draft, a finished edit sends it.
 fn length_row(ui: &mut egui::Ui, label: &str, value: &mut f64, range: std::ops::RangeInclusive<f64>) -> (bool, bool) {
-    ui_kit::row(ui, label, |ui| {
-        let r = ui_kit::bounded_length_field(ui, value, "mm", 2, range, 0.1);
-        (r.changed(), r.drag_stopped() || (r.changed() && !r.dragged()))
-    })
+    ui_kit::row(ui, label, |ui| numeric::length(ui, value, 2, range, 0.1))
 }
 
 /// The sides and directions in the order the card lists them.
@@ -1362,10 +1446,10 @@ pub(crate) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
     let t = solidcraft_theme::Tokens::get();
     let look = app.machining.look;
     // The Setup dialog's stock and zero, before OK.
-    if let Some((_, layout, origin)) = dialogs::setup_preview(app) {
+    if let Some((_, layout, origin, turn)) = dialogs::setup_preview(app) {
         let stock = layout.stock;
         sim::paint_box(look, &stock, painter, proj);
-        draw_zero(painter, proj, &stock, origin, &t);
+        draw_zero(painter, proj, &stock, origin, turn, &t);
         return;
     }
     let Some(report) = &app.machining.report else {
@@ -1380,7 +1464,7 @@ pub(crate) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
     let Some(stock) = array.layout(&stock, setup.part_box).ok().map(|l| l.stock).or(setup.stock_box) else {
         return;
     };
-    let origin = Some(setup.origin.point(&stock));
+    let origin = Some(setup.origin.point(&stock, setup.part_box));
     let simulated = app.machining.sim.as_ref().filter(|s| s.setup == setup.id);
     if let Some(sim) = simulated {
         sim::paint(sim, look, painter, proj);
@@ -1406,18 +1490,19 @@ pub(crate) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
         }
     }
     if let Some(o) = origin {
-        draw_zero(painter, proj, &stock, o, &t);
+        draw_zero(painter, proj, &stock, o, setup.origin.turn, &t);
     }
 }
 
 /// The work zero's axes, sized to the stock.
-fn draw_zero(painter: &egui::Painter, proj: &crate::viewport::Proj, stock: &Bounds, o: [f64; 3], t: &solidcraft_theme::Tokens) {
+fn draw_zero(painter: &egui::Painter, proj: &crate::viewport::Proj, stock: &Bounds, o: [f64; 3], turn: Turn, t: &solidcraft_theme::Tokens) {
     let size = stock.size();
     let reach = (size[0].max(size[1]).max(size[2]) * 0.2).clamp(5.0, 100.0);
     let Some(at) = proj.on_screen_at(o) else {
         return;
     };
-    for (axis, colour) in [([reach, 0.0, 0.0], t.axis_x), ([0.0, reach, 0.0], t.axis_y), ([0.0, 0.0, reach], t.axis_z)] {
+    let [x, y] = turn.axes().map(|[x, y]| [x * reach, y * reach, 0.0]);
+    for (axis, colour) in [(x, t.axis_x), (y, t.axis_y), ([0.0, 0.0, reach], t.axis_z)] {
         if let Some(tip) = proj.on_screen_at([o[0] + axis[0], o[1] + axis[1], o[2] + axis[2]]) {
             painter.line_segment([at, tip], egui::Stroke::new(2.0, colour));
         }

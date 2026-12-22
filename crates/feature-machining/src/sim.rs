@@ -1227,8 +1227,16 @@ mod tests {
         let tools = [&small, &six, &small, &twist, &six];
         let ops: Vec<PostOperation> =
             paths.iter().zip(tools).enumerate().map(|(i, (path, tool))| PostOperation { name: ["a", "b", "c", "d", "e"][i], tool, path }).collect();
-        let program =
-            grbl(&PostInput { title: "test", zero_notes: &[], origin: [0.0, 0.0, top], safe_z: top + 5.0, operations: &ops }).expect("posts");
+        let program = grbl(&PostInput {
+            title: "test",
+            zero_notes: &[],
+            origin: [0.0, 0.0, top],
+            turn: crate::Turn::XPlus,
+            work_offset: 54,
+            safe_z: top + 5.0,
+            operations: &ops,
+        })
+        .expect("posts");
         assert!(program.moves.iter().any(|(op, _)| *op == 4), "every operation's motions are recorded");
         let mut sim = Simulation::new(&stock, &tools, &program.moves, 0).expect("simulates");
         sim.run_to(f64::INFINITY);

@@ -4,6 +4,7 @@
 use serde_json::{Value, json};
 use solidcraft_feature_machining::tools::{Shape, Tool};
 
+use super::numeric;
 use crate::{SolveApp, ui_kit};
 
 /// The shapes in the order the card lists them, with the kind `machining.tools.add` takes.
@@ -187,33 +188,33 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 return;
             }
             let mut fin = false;
-            let mut track = |r: egui::Response| {
-                draft_changed |= r.changed();
-                fin |= r.drag_stopped() || (r.changed() && !r.dragged());
+            let mut track = |(changed, done): numeric::Edit| {
+                draft_changed |= changed;
+                fin |= done;
             };
             ui_kit::text(ui, &w.geometry, ui_kit::Text::Heading("machining_tool_geometry"));
-            track(ui_kit::row(ui, &w.diameter, |ui| ui_kit::bounded_length_field(ui, &mut t.diameter, "mm", 3, 0.1..=50.0, 0.01)));
-            track(ui_kit::row(ui, &w.flutes, |ui| ui_kit::number_field(ui, &mut t.flutes, 1..=12, 0.05, "")));
-            track(ui_kit::row(ui, &w.flute_length, |ui| ui_kit::bounded_length_field(ui, &mut t.flute_length, "mm", 2, 0.1..=200.0, 0.1)));
-            track(ui_kit::row(ui, &w.stickout, |ui| ui_kit::bounded_length_field(ui, &mut t.stickout, "mm", 2, 0.1..=300.0, 0.1)));
+            track(ui_kit::row(ui, &w.diameter, |ui| numeric::length(ui, &mut t.diameter, 3, 0.1..=50.0, 0.01)));
+            track(ui_kit::row(ui, &w.flutes, |ui| numeric::number(ui, &mut t.flutes, 1..=12, 0.05, "")));
+            track(ui_kit::row(ui, &w.flute_length, |ui| numeric::length(ui, &mut t.flute_length, 2, 0.1..=200.0, 0.1)));
+            track(ui_kit::row(ui, &w.stickout, |ui| numeric::length(ui, &mut t.stickout, 2, 0.1..=300.0, 0.1)));
             match &mut t.shape {
                 Shape::VBit { tip_angle, tip_diameter } => {
-                    track(ui_kit::row(ui, &w.tip_angle, |ui| ui_kit::number_field(ui, tip_angle, 10.0..=170.0, 0.5, "°")));
-                    track(ui_kit::row(ui, &w.tip_diameter, |ui| ui_kit::bounded_length_field(ui, tip_diameter, "mm", 2, 0.0..=50.0, 0.01)));
+                    track(ui_kit::row(ui, &w.tip_angle, |ui| numeric::number(ui, tip_angle, 10.0..=170.0, 0.5, "°")));
+                    track(ui_kit::row(ui, &w.tip_diameter, |ui| numeric::length(ui, tip_diameter, 2, 0.0..=50.0, 0.01)));
                 }
                 Shape::Drill { point_angle } => {
-                    track(ui_kit::row(ui, &w.point_angle, |ui| ui_kit::number_field(ui, point_angle, 60.0..=180.0, 0.5, "°")));
+                    track(ui_kit::row(ui, &w.point_angle, |ui| numeric::number(ui, point_angle, 60.0..=180.0, 0.5, "°")));
                 }
                 Shape::FlatEndMill | Shape::BallEndMill => {}
             }
             ui_kit::text(ui, &w.feeds, ui_kit::Text::Heading("machining_tool_feeds"));
             let c = &mut t.cutting;
-            track(ui_kit::row(ui, &w.spindle, |ui| ui_kit::number_field(ui, &mut c.spindle_rpm, 1.0..=60_000.0, 10.0, " rpm")));
-            track(ui_kit::row(ui, &w.feed, |ui| ui_kit::number_field(ui, &mut c.feed, 1.0..=20_000.0, 5.0, " mm/min")));
-            track(ui_kit::row(ui, &w.plunge, |ui| ui_kit::number_field(ui, &mut c.plunge_feed, 1.0..=20_000.0, 5.0, " mm/min")));
-            track(ui_kit::row(ui, &w.stepdown, |ui| ui_kit::bounded_length_field(ui, &mut c.stepdown, "mm", 2, 0.01..=200.0, 0.01)));
+            track(ui_kit::row(ui, &w.spindle, |ui| numeric::number(ui, &mut c.spindle_rpm, 1.0..=60_000.0, 10.0, " rpm")));
+            track(ui_kit::row(ui, &w.feed, |ui| numeric::number(ui, &mut c.feed, 1.0..=20_000.0, 5.0, " mm/min")));
+            track(ui_kit::row(ui, &w.plunge, |ui| numeric::number(ui, &mut c.plunge_feed, 1.0..=20_000.0, 5.0, " mm/min")));
+            track(ui_kit::row(ui, &w.stepdown, |ui| numeric::length(ui, &mut c.stepdown, 2, 0.01..=200.0, 0.01)));
             let mut percent = c.stepover * 100.0;
-            let r = ui_kit::row(ui, &w.stepover, |ui| ui_kit::number_field(ui, &mut percent, 1.0..=100.0, 0.5, " %"));
+            let r = ui_kit::row(ui, &w.stepover, |ui| numeric::number(ui, &mut percent, 1.0..=100.0, 0.5, " %"));
             c.stepover = percent / 100.0;
             track(r);
             if let Some(summary) = &summary {
