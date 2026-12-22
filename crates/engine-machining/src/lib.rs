@@ -250,7 +250,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&OPERATION_EDIT_CONTRACT)
         .output(output_schema_for::<ops::OperationChanged>)
-        .params("operation (id), name?, tool? (library tool id, copied in), face?, side?, direction?, bottom_offset?, stock_to_leave?, clearance?, tabs? ({count?, width?, height?}), faces?, edges?, options? (the kind's own settings by name), peck? (drill), load? (adaptive), level_depth? (adaptive), stepdown? ({mode?: auto|passes|depth, passes?, depth?}) → operation, project"),
+        .params("operation (id), name?, visible? (draw its toolpath), tool? (library tool id, copied in), face?, side?, direction?, bottom_offset?, stock_to_leave?, clearance?, tabs? ({count?, width?, height?}), faces?, edges?, options? (the kind's own settings by name), peck? (drill), load? (adaptive), level_depth? (adaptive), stepdown? ({mode?: auto|passes|depth, passes?, depth?}) → operation, project"),
     CommandSpec::new("machining.operation.remove", "Remove Operation", solidcraft_engine::checked!("machining.operation.remove", ops::remove))
         .icon("delete")
         .read_only()

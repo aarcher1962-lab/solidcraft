@@ -288,7 +288,7 @@ impl Project {
         if count >= MAX_OPERATIONS {
             return Err(MachiningError::Invalid(format!("a setup holds at most {MAX_OPERATIONS} operations")));
         }
-        let mut op = Operation { id: 0, name: String::new(), tool, kind };
+        let mut op = Operation { id: 0, name: String::new(), tool, hidden: false, kind };
         op.validate()?;
         op.id = self.take_id()?;
         op.name = name.map(clean_name).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("{} {}", op.kind.label(), count + 1));

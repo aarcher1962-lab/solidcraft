@@ -88,7 +88,7 @@ fn try_run(app: &mut SolveApp, id: &str, params: &Value) -> Result<Value, String
         app.machining.operation = Some(op);
     }
     app.machining.error = None;
-    app.machining.path = None;
+    app.machining.paths_for = None;
     app.machining.posted = None;
     app.machining.sim = None;
     app.machining.report = Some(reply.get("project").cloned().unwrap_or_else(|| reply.clone()));
@@ -320,7 +320,7 @@ pub(super) fn open_new_operation(app: &mut SolveApp, kind: &'static str) {
 pub(super) fn open_operation(app: &mut SolveApp, setup: &SetupView, id: u32) {
     let Some(op) = setup.operations.iter().find(|o| o.id == id).cloned() else { return };
     let (side, direction, numbers) = settings(&op.kind);
-    let passes = app.machining.path.as_ref().filter(|p| p.key.0 == id).and_then(|p| p.summary.as_ref().ok().map(|(n, _, _)| *n));
+    let passes = app.machining.path_of(id).and_then(|p| p.summary.as_ref().ok().map(|(n, _, _)| *n));
     app.machining.setup_dialog = None;
     show_picks(app, &op.kind);
     app.machining.op_dialog = Some(OpDialog {

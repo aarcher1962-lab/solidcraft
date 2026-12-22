@@ -468,6 +468,13 @@ fn moving_an_operation_changes_the_run_order_and_new_stock_modes_place() {
     let ops = &moved["project"]["setups"][0]["operations"];
     assert_eq!((ops[0]["id"].clone(), ops[1]["id"].clone()), (b.clone(), a), "{ops}");
     s.execute("machining.operation.move", &json!({"operation": 999, "index": 0})).expect_err("no such operation");
+    // Hiding a toolpath is kept with the operation, survives another edit, and changes no G-code.
+    let before = s.execute("machining.toolpath", &json!({"operation": b, "moves": true})).expect("path");
+    let edit = |s: &mut Session, p: Value| s.execute("machining.operation.edit", &p).expect("edit")["project"]["setups"][0]["operations"][0].clone();
+    assert_eq!(edit(&mut s, json!({"operation": b, "visible": false}))["hidden"], json!(true));
+    assert_eq!(edit(&mut s, json!({"operation": b, "name": "Renamed"}))["hidden"], json!(true));
+    assert_eq!(s.execute("machining.toolpath", &json!({"operation": b, "moves": true})).expect("path"), before);
+    assert_eq!(edit(&mut s, json!({"operation": b, "visible": true})).get("hidden"), None);
     s.execute("machining.operation.move", &json!({"operation": b, "index": -1})).expect_err("a negative place");
     // Six offsets and a lower-left fixed block place as asked.
     let offset = json!({"mode": "offset", "x_minus": 1, "x_plus": 2, "y_minus": 3, "y_plus": 4, "z_minus": 0, "z_plus": 1});

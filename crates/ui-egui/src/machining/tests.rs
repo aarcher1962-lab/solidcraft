@@ -112,7 +112,7 @@ fn a_new_contour_shows_its_summary_and_draws_its_toolpath() {
     assert!(h.app.machining.error.is_none(), "{:?}", h.app.machining.error);
     assert!(h.app.machining.operation.is_some(), "the new operation is the chosen one");
     h.frame();
-    let path = h.app.machining.path.as_ref().expect("the toolpath is made while the card shows");
+    let path = chosen_path(&h.app).expect("the toolpath is made while the card shows");
     assert!(path.strokes.iter().any(|(rapid, _)| !rapid), "cuts to draw");
     assert!(matches!(path.summary, Ok((passes, cut, _)) if passes > 0 && cut > 0.0));
 
@@ -120,7 +120,7 @@ fn a_new_contour_shows_its_summary_and_draws_its_toolpath() {
     let op = h.app.machining.operation;
     run(&mut h.app, "machining.operation.edit", &json!({"operation": op, "bottom_offset": -0.3, "tabs": {"count": 4}}));
     h.frame();
-    let path = h.app.machining.path.as_ref().expect("toolpath");
+    let path = chosen_path(&h.app).expect("toolpath");
     assert!(path.summary.is_ok(), "{:?}", path.summary);
     let low = path.strokes.iter().filter(|(rapid, _)| !rapid).flat_map(|(_, p)| p.iter().map(|q| q[2])).fold(f64::INFINITY, f64::min);
     assert!(path.strokes.iter().filter(|(rapid, _)| !rapid).flat_map(|(_, p)| p.iter()).any(|q| (q[2] - (low + 1.5)).abs() < 1e-6), "over the tabs");
@@ -142,25 +142,40 @@ fn a_new_contour_shows_its_summary_and_draws_its_toolpath() {
     run(&mut h.app, "machining.operation.add", &json!({"setup": 1, "tool": 1, "kind": "pocket", "face": {"body": "Plate", "index": top}}));
     assert!(h.app.machining.error.is_none(), "{:?}", h.app.machining.error);
     h.frame();
-    let pocket = h.app.machining.path.as_ref().expect("pocket toolpath");
+    let pocket = chosen_path(&h.app).expect("pocket toolpath");
     assert!(matches!(pocket.summary, Ok((1, _, _))), "one 1 mm pass: {:?}", pocket.summary);
     h.app.machining.operation = before;
-    h.app.machining.path = None;
     h.frame();
 
     // A tool too big for the outline: the card says why instead of drawing.
     let op = h.app.machining.operation;
     run(&mut h.app, "machining.operation.edit", &json!({"operation": op, "side": "inside", "stock_to_leave": 40}));
     h.frame();
-    let path = h.app.machining.path.as_ref().expect("a toolpath state");
+    let path = chosen_path(&h.app).expect("a toolpath state");
     assert!(path.summary.is_err() && path.strokes.is_empty(), "{:?}", path.summary);
+}
+
+/// The chosen operation's toolpath, as the card keeps it.
+fn chosen_path(app: &SolveApp) -> Option<&PathView> {
+    app.machining.operation.and_then(|id| app.machining.path_of(id))
+}
+
+#[test]
+fn only_what_a_toolpath_is_made_from_makes_it_again() {
+    let report = |name: &str, hidden: bool, tool: u32| json!({"setups": [{"id": 1, "stock": 5, "operations": [{"id": 2, "name": name, "hidden": hidden, "tool": tool}]}]});
+    let shown = wanted_paths(&report("a", false, 1), None);
+    assert_eq!(shown.len(), 1);
+    assert!(wanted_paths(&report("a", true, 1), None).is_empty(), "a closed eye draws nothing");
+    assert_eq!(wanted_paths(&report("b", true, 1), Some(2)), shown, "the chosen one is still summed up");
+    assert_ne!(wanted_paths(&report("a", false, 3), None), shown);
+    assert!(wanted_paths(&Value::Null, Some(2)).is_empty());
 }
 
 #[test]
 fn toolpath_replies_read_safely() {
     let odd = json!({"preview": [{"rapid": true, "points": [[0, 0, 5], [1, 1, 5]]}, {"rapid": "no"}, 7], "passes": -1});
-    let view = read_path((1, 0, 0), &odd);
+    let view = read_path(&odd);
     assert_eq!(view.strokes.len(), 1);
     assert!(matches!(view.summary, Ok((0, _, _))));
-    assert!(read_path((1, 0, 0), &Value::Null).strokes.is_empty());
+    assert!(read_path(&Value::Null).strokes.is_empty());
 }

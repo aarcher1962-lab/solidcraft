@@ -22,7 +22,7 @@ const SIDE: u64 = 160;
 /// Seconds Play takes to run the whole program at 1×.
 const PLAY_SECONDS: f64 = 30.0;
 /// The speeds offered, as multiples of that pace.
-const SPEEDS: [(f64, &str); 6] = [(0.5, "0.5×"), (1.0, "1×"), (1.5, "1.5×"), (2.0, "2×"), (5.0, "5×"), (10.0, "10×")];
+const SPEEDS: [(f64, &str); 7] = [(0.1, "0.1×"), (0.5, "0.5×"), (1.0, "1×"), (1.5, "1.5×"), (2.0, "2×"), (5.0, "5×"), (10.0, "10×")];
 /// How many times faster than Play the two shuttle directions run.
 const SHUTTLE: f64 = 3.0;
 /// How near (points) the pointer must be to a problem's tick to land on it.
@@ -46,7 +46,7 @@ pub(super) struct Look {
 
 impl Default for Look {
     fn default() -> Self {
-        Self { speed: 1, show_stock: true, translucent: true }
+        Self { speed: 2, show_stock: true, translucent: true }
     }
 }
 
@@ -315,7 +315,9 @@ pub(super) fn fields(ui: &mut egui::Ui, text: &SimTexts, setup: u32, ready: bool
         time_slider(ui, text, setup, sim, actions);
         shuttle(ui, text, setup, sim, actions);
         let names = SPEEDS.map(|(_, name)| name);
-        ui_kit::row(ui, &text.speed, |ui| ui_kit::segmented(ui, &mut next.speed, &names, ui_kit::Segments { dense: true, ..Default::default() }));
+        ui_kit::row(ui, &text.speed, |ui| {
+            ui_kit::segmented(ui, &mut next.speed, &names, ui_kit::Segments { dense: true, proportional: true, ..Default::default() })
+        });
     }
     if next != look {
         actions.push(SimAction::Look(next));

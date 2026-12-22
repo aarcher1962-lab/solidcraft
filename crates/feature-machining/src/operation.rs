@@ -619,6 +619,9 @@ pub struct Operation {
     pub name: String,
     /// A copy of the tool it cuts with, taken from the library when chosen.
     pub tool: Tool,
+    /// Its toolpath isn't drawn in the view (the Browser's eye). It still cuts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
     #[serde(flatten)]
     pub kind: Kind,
 }
@@ -639,7 +642,13 @@ mod tests {
     #[test]
     fn a_contour_round_trips_with_its_tool() {
         let tool = Library::starter().tools.first().cloned().expect("starter tool");
-        let op = Operation { id: 3, name: "Contour 1".into(), tool, kind: Kind::Contour(Contour { bottom_offset: -0.3, ..Contour::default() }) };
+        let op = Operation {
+            id: 3,
+            name: "Contour 1".into(),
+            tool,
+            hidden: false,
+            kind: Kind::Contour(Contour { bottom_offset: -0.3, ..Contour::default() }),
+        };
         let text = serde_json::to_string(&op).expect("json");
         assert!(text.contains("\"kind\":\"contour\""), "{text}");
         let back: Operation = serde_json::from_str(&text).expect("read back");

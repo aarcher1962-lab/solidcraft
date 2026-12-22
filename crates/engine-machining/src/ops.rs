@@ -223,6 +223,9 @@ pub struct StepdownChange {
 #[serde(deny_unknown_fields)]
 pub struct EditParams {
     pub operation: u32,
+    /// Whether the view draws its toolpath. A hidden one still cuts, posts and simulates.
+    #[serde(default)]
+    pub visible: Option<bool>,
     /// The faces it cuts, for kinds that take several, replacing the operation's.
     #[serde(default)]
     #[schemars(with = "Option<Vec<Value>>")]
@@ -679,6 +682,9 @@ pub(crate) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 if let Some(tool) = tool {
                     op.tool = tool;
+                }
+                if let Some(visible) = e.visible {
+                    op.hidden = !visible;
                 }
                 op.kind = kind;
             })

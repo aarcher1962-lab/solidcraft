@@ -153,8 +153,11 @@ pub struct Machining {
     seen_file: Option<(u64, Option<String>)>,
     /// The operation the card edits.
     operation: Option<u32>,
-    /// The chosen operation's toolpath, for the summary line and the drawing.
-    path: Option<PathView>,
+    /// The toolpaths the view draws, and the chosen operation's for the summary line.
+    paths: Vec<PathView>,
+    /// The design (session and revision) and chosen operation `paths` were last checked for;
+    /// `None` when the project changed since.
+    paths_for: Option<((u64, u64), Option<u32>)>,
     /// What the last post wrote, worded for the card.
     posted: Option<String>,
     /// The simulation being shown, if any.
@@ -190,8 +193,11 @@ pub struct Machining {
 
 /// A toolpath as the card keeps it: what it was made for, its strokes and its summary.
 struct PathView {
-    /// The operation and the design (session and revision) it was made for.
-    key: (u32, u64, u64),
+    operation: u32,
+    /// The design (session and revision) it was made for.
+    design: (u64, u64),
+    /// What it was made from ([`wanted_paths`]).
+    made_of: String,
     /// Each stroke: a rapid move or a cut, and its points.
     strokes: Vec<(bool, Vec<[f64; 3]>)>,
     /// Passes, cut length and minutes; or why there is no toolpath.
@@ -200,7 +206,18 @@ struct PathView {
     too_close: Option<String>,
 }
 
+impl Default for PathView {
+    fn default() -> Self {
+        Self { operation: 0, design: (0, 0), made_of: String::new(), strokes: Vec::new(), summary: Ok((0, 0.0, 0.0)), too_close: None }
+    }
+}
+
 impl Machining {
+    /// The toolpath kept for an operation, if it is one that was needed.
+    fn path_of(&self, operation: u32) -> Option<&PathView> {
+        self.paths.iter().find(|p| p.operation == operation)
+    }
+
     /// The card is showing.
     pub fn is_open(&self) -> bool {
         self.open
@@ -330,7 +347,7 @@ fn run(app: &mut SolveApp, id: &str, params: &Value) {
             if let Some(op) = reply.get("operation").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()) {
                 app.machining.operation = Some(op);
             }
-            app.machining.path = None;
+            app.machining.paths_for = None;
             app.machining.posted = None;
             app.machining.report = Some(reply.get("project").cloned().unwrap_or(reply));
             app.machining.reported_for = Some((app.session.uid, app.session.revision));
@@ -404,6 +421,7 @@ fn save_with_design(app: &mut SolveApp) {
 fn refresh(app: &mut SolveApp) {
     if let Ok(reply) = app.session.execute("machining.project", &json!({})) {
         app.machining.report = Some(reply);
+        app.machining.paths_for = None;
     }
     app.machining.reported_for = Some((app.session.uid, app.session.revision));
 }
@@ -477,17 +495,21 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     numeric::note_enter(ctx);
     tools::show(app, ctx);
     browser::show_confirm(app, ctx);
-    if !app.machining.open {
-        body::update(app, ctx, None);
-        copies::update(app, ctx, None);
-        return;
-    }
-    if app.machining.reported_for != Some((app.session.uid, app.session.revision)) {
+    // The toolpaths whose eyes are open show for as long as the workspace does, card or no card.
+    if (app.machining.open || active(app)) && app.machining.reported_for != Some((app.session.uid, app.session.revision)) {
         let other_design = app.machining.reported_for.is_none_or(|(uid, _)| uid != app.session.uid);
         refresh(app);
         if other_design {
             select_first(app);
         }
+    }
+    if !app.machining.open {
+        if active(app) {
+            ensure_paths(app, None);
+        }
+        body::update(app, ctx, None);
+        copies::update(app, ctx, None);
+        return;
     }
     let setup = chosen(app, &setups(app.machining.report.as_ref().unwrap_or(&Value::Null)));
     body::update(app, ctx, setup.and_then(|s| s.body));
@@ -524,17 +546,16 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         .and_then(|s| s.origin_point)
         .map(|[x, y, z]| text.origin_at.replace("{x}", &mm(x)).replace("{y}", &mm(y)).replace("{z}", &mm(z)));
     let op = setup.as_ref().and_then(|s| chosen_operation(app, s));
-    if let Some(op) = &op {
-        ensure_path(app, op.id);
-    }
-    let summary = app.machining.path.as_ref().map(|p| match &p.summary {
+    ensure_paths(app, op.as_ref().map(|o| o.id));
+    let path = op.as_ref().and_then(|o| app.machining.path_of(o.id));
+    let summary = path.map(|p| match &p.summary {
         Ok((passes, cut, minutes)) => {
             Ok(tr!(app, "ui.machining.path_summary", passes = &passes.to_string(), length = &mm(*cut), minutes = &format!("{minutes:.1}"))
                 .to_string())
         }
         Err(e) => Err(e.clone()),
     });
-    let too_close = app.machining.path.as_ref().filter(|p| op.as_ref().is_some_and(|o| o.id == p.key.0)).and_then(|p| p.too_close.clone());
+    let too_close = path.and_then(|p| p.too_close.clone());
     let picking = app.machining.body_pick.is_some();
     let picking_point = app.machining.setup_dialog.as_ref().is_some_and(|d| d.picking);
     let bodies = body::bodies(app);
@@ -1333,21 +1354,77 @@ fn chosen_operation(app: &SolveApp, setup: &SetupView) -> Option<Operation> {
     setup.operations.iter().find(|o| Some(o.id) == wanted).or_else(|| setup.operations.first()).cloned()
 }
 
-/// Makes the operation's toolpath again when the operation, the project or the design changed.
-fn ensure_path(app: &mut SolveApp, operation: u32) {
-    let key = (operation, app.session.uid, app.session.revision);
-    if app.machining.path.as_ref().is_some_and(|p| p.key == key) {
+/// Makes the toolpaths the view draws (every operation whose eye is open) and `chosen`'s, for the
+/// card's summary. One whose operation, setup and design are as they were is kept.
+fn ensure_paths(app: &mut SolveApp, chosen: Option<u32>) {
+    let design = (app.session.uid, app.session.revision);
+    if app.machining.paths_for == Some((design, chosen)) {
         return;
     }
-    let view = match app.session.execute("machining.toolpath", &json!({"operation": operation})) {
-        Ok(reply) => read_path(key, &reply),
-        Err(e) => PathView { key, strokes: Vec::new(), summary: Err(plain_error(&e)), too_close: None },
+    let mut old = std::mem::take(&mut app.machining.paths);
+    let wanted = wanted_paths(app.machining.report.as_ref().unwrap_or(&Value::Null), chosen);
+    for (operation, made_of) in wanted {
+        if let Some(at) = old.iter().position(|p| p.operation == operation && p.design == design && p.made_of == made_of) {
+            app.machining.paths.push(old.swap_remove(at));
+            continue;
+        }
+        let mut view = match app.session.execute("machining.toolpath", &json!({"operation": operation})) {
+            Ok(reply) => read_path(&reply),
+            Err(e) => PathView { summary: Err(plain_error(&e)), ..PathView::default() },
+        };
+        view.operation = operation;
+        view.design = design;
+        view.made_of = made_of;
+        app.machining.paths.push(view);
+    }
+    app.machining.paths_for = Some((design, chosen));
+}
+
+/// The operations of a report whose toolpaths are needed, each with what its toolpath is made
+/// from: its setup without the operations, and itself without its name and eye.
+fn wanted_paths(report: &Value, chosen: Option<u32>) -> Vec<(u32, String)> {
+    let list = |v: &Value, k: &str| v.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
+    let without = |v: &Value, keys: &[&str]| {
+        let mut v = v.clone();
+        if let Some(fields) = v.as_object_mut() {
+            fields.retain(|k, _| !keys.contains(&k.as_str()));
+        }
+        v.to_string()
     };
-    app.machining.path = Some(view);
+    let mut wanted = Vec::new();
+    for setup in list(report, "setups") {
+        let placed = without(&setup, &["operations", "name"]);
+        for op in list(&setup, "operations") {
+            let Some(id) = op.get("id").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()) else { continue };
+            let hidden = op.get("hidden").and_then(Value::as_bool).unwrap_or(false);
+            if !hidden || chosen == Some(id) {
+                wanted.push((id, format!("{placed}{}", without(&op, &["name", "hidden"]))));
+            }
+        }
+    }
+    wanted
+}
+
+/// Shows or hides an operation's toolpath (its eye in the Browser). It cuts, posts and simulates
+/// the same either way, so the card keeps what it was showing.
+fn show_path(app: &mut SolveApp, operation: u32, visible: bool) {
+    match app.session.execute("machining.operation.edit", &json!({"operation": operation, "visible": visible})) {
+        Ok(reply) => {
+            app.machining.report = Some(reply.get("project").cloned().unwrap_or(reply));
+            app.machining.reported_for = Some((app.session.uid, app.session.revision));
+            app.machining.paths_for = None;
+        }
+        Err(e) => {
+            let text = plain_error(&e);
+            app.set_status(text.clone(), true);
+            app.machining.error = Some(text);
+            refresh(app);
+        }
+    }
 }
 
 /// A `machining.toolpath` reply as the card keeps it; a stroke it can't read is left out.
-fn read_path(key: (u32, u64, u64), reply: &Value) -> PathView {
+fn read_path(reply: &Value) -> PathView {
     #[derive(Deserialize)]
     struct Stroke {
         rapid: bool,
@@ -1361,10 +1438,10 @@ fn read_path(key: (u32, u64, u64), reply: &Value) -> PathView {
     let number = |k: &str| reply.get(k).and_then(Value::as_f64).unwrap_or(0.0);
     let passes = reply.get("passes").and_then(Value::as_u64).unwrap_or(0);
     PathView {
-        key,
         strokes,
         summary: Ok((passes, number("cut_length"), number("minutes"))),
         too_close: reply.get("too_close").and_then(Value::as_str).map(str::to_string),
+        ..PathView::default()
     }
 }
 
@@ -1420,12 +1497,16 @@ fn part_colour(app: &SolveApp, setup: &SetupView) -> egui::Color32 {
     })
 }
 
-/// While the card is open: the chosen setup's stock box and its work zero's axes.
+/// In the Machining workspace, the toolpaths whose eyes are open; while the card is open, also the
+/// chosen setup's stock box and its work zero's axes.
 pub(crate) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj) {
+    let t = solidcraft_theme::Tokens::get();
     if !app.machining.open {
+        if active(app) {
+            draw_paths(app, painter, proj, &t);
+        }
         return;
     }
-    let t = solidcraft_theme::Tokens::get();
     let look = app.machining.look;
     // The Setup dialog's stock and zero, before OK.
     if let Some((_, layout, origin, turn)) = dialogs::setup_preview(app) {
@@ -1439,6 +1520,7 @@ pub(crate) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
     };
     let all = setups(report);
     let Some(setup) = chosen(app, &all) else {
+        draw_paths(app, painter, proj, &t);
         return;
     };
     // The Stock page's draft while it is being typed, else the saved stock.
@@ -1454,25 +1536,31 @@ pub(crate) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
     } else {
         sim::paint_box(look, &stock, painter, proj);
     }
-    if simulated.is_none()
-        && let Some(path) = &app.machining.path
-    {
-        // Cuts in the sketch colour (the stock is green), rapids thin and dim.
-        let cut = egui::Stroke::new(1.5, t.sketch_accent);
-        let rapid = egui::Stroke::new(1.0, t.text_dim);
-        for (is_rapid, points) in &path.strokes {
-            let stroke = if *is_rapid { rapid } else { cut };
-            for pair in points.windows(2) {
-                if let [a, b] = pair
-                    && let (Some(a), Some(b)) = (proj.on_screen_at(*a), proj.on_screen_at(*b))
-                {
-                    painter.line_segment([a, b], stroke);
-                }
-            }
-        }
+    // A simulation shows the cut stock instead.
+    if simulated.is_none() {
+        draw_paths(app, painter, proj, &t);
     }
     if let Some(o) = origin {
         draw_zero(painter, proj, &stock, o, setup.origin.turn, &t);
+    }
+}
+
+/// The toolpath of every operation whose eye is open, in every setup.
+fn draw_paths(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj, t: &solidcraft_theme::Tokens) {
+    let all = setups(app.machining.report.as_ref().unwrap_or(&Value::Null));
+    // Cuts in the sketch colour (the stock is green), rapids thin and dim.
+    let cut = egui::Stroke::new(1.5, t.sketch_accent);
+    let rapid = egui::Stroke::new(1.0, t.text_dim);
+    let shown = all.iter().flat_map(|s| &s.operations).filter(|o| !o.hidden).filter_map(|o| app.machining.path_of(o.id));
+    for (is_rapid, points) in shown.flat_map(|p| &p.strokes) {
+        let stroke = if *is_rapid { rapid } else { cut };
+        for pair in points.windows(2) {
+            if let [a, b] = pair
+                && let (Some(a), Some(b)) = (proj.on_screen_at(*a), proj.on_screen_at(*b))
+            {
+                painter.line_segment([a, b], stroke);
+            }
+        }
     }
 }
 

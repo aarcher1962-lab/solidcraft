@@ -204,7 +204,10 @@ pub(crate) fn simulate(s: &mut Session, p: &Value) -> Result<Value> {
     let setup = crate::store::with(s, CMD, |entry| {
         entry.project.setups.iter().find(|x| x.id == params.setup).cloned().ok_or_else(|| bad(CMD, format!("no setup {}", params.setup)))
     })?;
-    let fingerprint = serde_json::to_string(&setup).map_err(|e| bad(CMD, e.to_string()))?;
+    // Hiding a toolpath changes nothing that is cut, so the kept simulation still holds.
+    let mut cut = setup.clone();
+    cut.operations.iter_mut().for_each(|o| o.hidden = false);
+    let fingerprint = serde_json::to_string(&cut).map_err(|e| bad(CMD, e.to_string()))?;
     let key = (s.uid, s.revision, fingerprint, cells);
     let mut guard = kept().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let wanted = params.minutes.unwrap_or(f64::INFINITY);

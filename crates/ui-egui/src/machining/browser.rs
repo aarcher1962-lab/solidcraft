@@ -4,6 +4,7 @@
 //! file), so leaving the workspace hides them and coming back shows them again unchanged.
 //!
 //! Dragging an operation up or down its setup's rows changes the order it runs in, as in the card.
+//! Each operation's eye shows or hides its toolpath in the view, as a body's does the body.
 //! Right-clicking a setup or an operation opens its menu ([`menu_items`], run by [`run_menu`]).
 
 use egui::Pos2;
@@ -29,6 +30,7 @@ const NEW_OPERATION: &str = "ui.machiningNewOperation";
 const SIMULATE_SETUP: &str = "ui.machiningSimulateSetup";
 const DELETE_SETUP: &str = "ui.machiningDeleteSetup";
 const EDIT_OPERATION: &str = "ui.machiningEditOperation";
+const SHOW_OPERATION: &str = "ui.machiningShowOperation";
 const DELETE_OPERATION: &str = "ui.machiningDeleteOperation";
 
 /// The icon of an operation's row: its ribbon command's.
@@ -105,11 +107,26 @@ pub(crate) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>) -> Option<(Pos2, Tar
             let key = format!("machining:operation:{}", op.id);
             let label = format!("{}. {}", n + 1, op.name);
             let selected = chosen_setup == Some(setup.id) && chosen_op == Some(op.id);
+            // An open eye with nothing to draw says why.
+            let problem = app.machining.path_of(op.id).filter(|_| !op.hidden).and_then(|p| p.summary.as_ref().err().cloned());
             let r = node_row(
                 rows,
                 Spec { key: &key, drag: Some(DRAG), ..Default::default() },
-                Row { depth: 2, icon: kind_icon(&op.kind), label: &label, name: true, selected, ..Default::default() },
+                Row {
+                    depth: 2,
+                    eye: Some(!op.hidden),
+                    eye_note: problem.as_deref(),
+                    icon: kind_icon(&op.kind),
+                    label: &label,
+                    name: true,
+                    selected,
+                    dim: op.hidden,
+                    ..Default::default()
+                },
             );
+            if r.eye {
+                super::show_path(app, op.id, op.hidden);
+            }
             if r.clicked || r.double {
                 select_setup(app, setup.id);
                 app.machining.operation = Some(op.id);
@@ -185,6 +202,7 @@ pub(crate) fn menu_items(app: &SolveApp, target: &Target) -> Vec<Item> {
             let p = json!({"operation": id});
             vec![
                 Item::action(EDIT_OPERATION, tr!(app, "cmd.machining.operation.edit"), "edit").with(p.clone()),
+                Item::action(SHOW_OPERATION, tr!(app, "ui.machining.menu_show_operation"), "eye").with(p.clone()),
                 Item::sep(),
                 Item::action(DELETE_OPERATION, tr!(app, "ui.machining.menu_delete_operation"), "delete").with(p),
             ]
@@ -239,6 +257,13 @@ pub(crate) fn run_menu(app: &mut SolveApp, item: &Item, p: &Value) -> bool {
                 select_setup(app, setup.id);
                 app.machining.operation = Some(id);
                 dialogs::open_operation(app, &setup, id);
+            }
+        }
+        SHOW_OPERATION => {
+            if let Some(id) = number("operation")
+                && let Some(op) = current(app).into_iter().flat_map(|s| s.operations).find(|o| o.id == id)
+            {
+                super::show_path(app, id, op.hidden);
             }
         }
         DELETE_OPERATION => {

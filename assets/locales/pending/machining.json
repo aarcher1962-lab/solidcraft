@@ -147,6 +147,7 @@
     "ui.machining.menu_delete_operation": "Delete Operation",
     "ui.machining.menu_delete_setup": "Delete this setup",
     "ui.machining.menu_edit_setup": "Edit this setup",
+    "ui.machining.menu_show_operation": "Show/Hide Toolpath",
     "ui.machining.menu_simulate_setup": "Simulate this setup",
     "ui.machining.metric": "Metric",
     "ui.machining.middle": "Middle",
