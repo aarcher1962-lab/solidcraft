@@ -330,6 +330,18 @@ fn a_pocket_clears_round_a_boss_and_over_a_hole() {
     assert!((depth - 0.5).abs() < 1e-3, "{}", gouged["check"]);
     assert!(gouged["check"]["gouge_area"].as_f64().expect("area") > 100.0);
     assert!(gouged["check"]["class"].as_array().expect("classes").iter().any(|c| c == 2));
+    // Its moment is listed whatever moment is shown, and going back to there shows it.
+    let start = s.execute("machining.simulate", &json!({"setup": 1, "cells": 200000, "minutes": 0, "check": true, "problems": true})).expect("start");
+    assert_eq!(start["check"]["gouge_area"], 0.0);
+    let first = &start["problems"][0];
+    assert_eq!(first["kind"], "gouge", "{first}");
+    let at = first["minutes"].as_f64().expect("minutes");
+    assert!(at > 0.0 && at < start["total_minutes"].as_f64().expect("total"));
+    for minutes in [1e9, at] {
+        let shown = s.execute("machining.simulate", &json!({"setup": 1, "cells": 200000, "minutes": minutes, "check": true})).expect("there");
+        assert!(shown["check"]["gouge_area"].as_f64().expect("area") > 0.0, "at {minutes}");
+        assert!(shown.get("problems").is_none(), "only listed when asked");
+    }
     s.execute("machining.operation.edit", &json!({"operation": op, "bottom_offset": 0.0})).expect("back");
 
     let too_wide = s.execute("machining.operation.edit", &json!({"operation": adaptive, "load": 3.0})).expect("edits");
@@ -465,8 +477,8 @@ fn moving_an_operation_changes_the_run_order_and_new_stock_modes_place() {
     let fixed = json!({"mode": "fixed", "x": 100, "y": 60, "z": 10, "place": "lower_left"});
     let edited = s.execute("machining.setup.edit", &json!({"setup": 1, "stock": fixed})).expect("fixed");
     let b = &edited["project"]["setups"][0]["stock_box"];
-    let model_min = s.execute("machining.setup.edit", &json!({"setup": 1, "stock": {"mode": "model_box"}})).expect("model box")["project"]["setups"][0]
-        ["stock_box"]["min"]
+    let model_min = s.execute("machining.setup.edit", &json!({"setup": 1, "stock": {"mode": "model_box"}})).expect("model box")["project"]["setups"]
+        [0]["stock_box"]["min"]
         .clone();
     assert_eq!(b["min"][0], model_min[0], "{b}");
     assert_eq!(b["min"][1], model_min[1], "{b}");

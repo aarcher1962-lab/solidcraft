@@ -36,6 +36,7 @@ Or double-click `arlen-pull-and-run.cmd` in `C:\Dev\solidcraft` (it runs the scr
   - **Operation dialog** (not modal, so faces can be picked in the design while it is open): opened by the ribbon's 2D buttons on the card's chosen setup, or by Edit Operation. Tabs: Tool (the cutter, its sizes and feeds), Geometry (the face or holes with Use Selected, cut side, holding tabs), Heights (clearance, bottom offset), Passes (direction, stock to leave, stepdown, peck, load), Linking (how the cutter moves between cuts; no settings of its own yet). A new operation starts with the faces picked in the design; OK stays off until it has a face (or holes) and a tool. OK sends one `machining.operation.add` or `machining.operation.edit` with every setting.
   - An operation asked for before any setup opens the Setup dialog first; its OK then opens the operation.
 - **Browser rows** (`machining/browser.rs`): in the Machining workspace only, a "Machining" heading at the bottom of the Browser, each setup under it and each setup's operations under the setup, numbered in run order. They read the engine's project (kept per design and in the sidecar), so leaving the workspace hides them and coming back shows them unchanged.
+  - Dragging an operation row up or down its setup changes the run order, as in the card's list; Escape while dragging leaves it. Operations stay in their setup.
   - Setup menu: Edit this setup, New Operation (the Operation dialog, starting on the last operation type chosen), Simulate this setup, Delete this setup (a warning with Delete and Cancel; Cancel is the default, so Enter cancels).
   - Operation menu: Edit Operation, Delete Operation.
   - Upstream hooks: two `Target` variants and three one-line calls in `context_menu.rs`, and one call in `browser.rs` after the design's rows.
@@ -128,11 +129,15 @@ Or double-click `arlen-pull-and-run.cmd` in `C:\Dev\solidcraft` (it runs the scr
 - **Sidecar format 5** adds the `adaptive` operation kind (format 4: pockets, drilling, tabs).
 - **Renamed from CamCraft to Machining** (after bite 8). The tab, card, strings (`ui.machining.*`), sidecar (`<stem>.machining.json`) and tool library folder (`Machining/`) all moved. Old files are still read: a `<stem>.camcraft.json` is loaded when the new sidecar is missing, and `CamCraft/tools.json` when the new library is missing; each is written under the new name at the next change and the old file is left alone. Upstream's own mentions of its planned CamCraft (ROADMAP, RFC 0001) are left untouched.
 - **Setup names** are edited in the card's Name row: Enter or leaving the field renames; a blank name is refused and the field goes back. New setups still start as "Setup N".
-- **Simulation** (bite 9): the card's Simulate button replays the setup's posted program against the stock (`machining.simulate`, maths in `sim.rs`). Play runs the whole job in 30 s; the Time slider jumps to any moment.
+- **Simulation** (bite 9): the card's Simulate button replays the setup's posted program against the stock (`machining.simulate`, maths in `sim.rs`). Play runs the whole job in 30 s at 1×; the Time slider jumps to any moment.
   - The post records every motion it writes (`Program::moves`, design coordinates), and the simulation replays exactly that list, dog-leg rapids and moves between operations included: what is simulated is what goes to the router.
   - The stock is a height map of columns (about 400,000 from the card, a million by default). Each move is swept with the cutter's real end: flat, ball, V-bit cone or drill point. Arcs become chords a quarter of a column off; ramps are cut as level steps 0.02 mm apart in height.
   - It reports a rapid that takes over 0.05 mm of stock, and stock standing over 0.05 mm above the flutes where the cutter cuts (the shank would rub). Only columns well inside the cutter count, so grid slivers at its edge don't raise false alarms. The stock is checked across a whole stretch before it is cut, so a rapid ramping through stock is caught.
-  - The engine keeps the last simulation: moving forward carries on from where it stopped; moving back, or any change to the design or setup, starts again.
+  - The engine keeps the last simulation: moving forward carries on from where it stopped; moving back goes on from the nearest of up to 24 states kept on the way (at most 100 MB). Any change to the design or setup starts again.
+  - Simulate (on the card and the ribbon) is a toggle: while a simulation shows it reads Hide. The setup's right-click item always simulates.
+  - Shuttle buttons: to the start, rewind, play/pause, fast forward, to the end. Rewind and fast forward run at 3 times Play's pace. Speed is 0.5, 1, 1.5, 2, 5 or 10×, changed at any time; it scales all three.
+  - Red ticks on the Time slider mark each problem of the whole program: rapids into stock, shank rubs and gouges (cuts into the part). A click within 5 points of a tick goes exactly there. `machining.simulate` with `problems: true` lists them; a gouge is timed by replaying the program and noting when the last of the columns it is judged by goes below the design.
+  - Show stock / Translucent stock: the stock (the box, or the cut stock while simulating) is green (`sel_face_kept`), see-through or solid, or not drawn. The cutter and crash crosses always show. Both settings and the speed last until the app closes.
   - The viewport draws the stock as cut (body colour, cut surfaces tinted, columns drawn farthest first), the cutter, and a red cross at each problem. The card shows time, the operation, the volume removed and up to five warnings.
   - The test posts a contour, pocket, adaptive, bore and drill together and simulates them: no crashes or rubs, every floor at its height.
   - The Machining and Tool Library cards scroll their rows when they would run past the window's bottom edge (`machining::scrolling`). The kit card only scrolls once it is taller than the whole window, but these cards open lower down, so their last rows used to fall off the screen.
@@ -163,6 +168,7 @@ Or double-click `arlen-pull-and-run.cmd` in `C:\Dev\solidcraft` (it runs the scr
 9. Simulation. *(done)*
 10. Machining as its own workspace, with the tabbed operation editor. *(done)*
 11. Browser rows with setup and operation menus, operation order by dragging, the Stock page. *(done)*
+12. Browser reordering, shuttle buttons, speeds, problem ticks, green stock with Show/Translucent. *(done)*
 
 ## Build notes
 - **Check the real app, not only tests.** The bite 1–3 tests read the ribbon table and passed while the real ribbon was fine, but the user's PC ran an old local `arlen` commit (6ce710c480, never pushed) because `git pull` stopped on the diverged branch. Ask for `git log -1 --oneline` when the app looks wrong.

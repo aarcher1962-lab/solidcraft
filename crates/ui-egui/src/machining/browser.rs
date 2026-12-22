@@ -3,6 +3,7 @@
 //! order they run. The rows read the engine's project (kept with the design and in its sidecar
 //! file), so leaving the workspace hides them and coming back shows them again unchanged.
 //!
+//! Dragging an operation up or down its setup's rows changes the order it runs in, as in the card.
 //! Right-clicking a setup or an operation opens its menu ([`menu_items`], run by [`run_menu`]).
 
 use egui::Pos2;
@@ -18,6 +19,9 @@ use crate::ui_kit::browser::Rows;
 
 /// The heading row's tree key.
 const HEADING: &str = "machining";
+
+/// The drag class of operation rows: no other Browser row takes it.
+const DRAG: u32 = 0x4d43;
 
 /// Menu item ids.
 const EDIT_SETUP: &str = "ui.machiningEditSetup";
@@ -49,7 +53,11 @@ pub(crate) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>) -> Option<(Pos2, Tar
     let mut menu = None;
     let heading = tr!(app, "Machining").to_string();
     let open = is_open(app, HEADING, true);
-    let r = node_row(rows, Spec { key: HEADING, ..Default::default() }, Row { depth: 0, fold: Some(open), icon: "folder", label: &heading, ..Default::default() });
+    let r = node_row(
+        rows,
+        Spec { key: HEADING, ..Default::default() },
+        Row { depth: 0, fold: Some(open), icon: "folder", label: &heading, ..Default::default() },
+    );
     if r.fold || r.clicked {
         toggle(app, HEADING, true);
     }
@@ -82,13 +90,16 @@ pub(crate) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>) -> Option<(Pos2, Tar
         if !open {
             continue;
         }
+        // The rows on screen: each one's place in the run order and where it is.
+        let mut shown: Vec<(usize, egui::Rect)> = Vec::with_capacity(setup.operations.len());
+        let mut released = false;
         for (n, op) in setup.operations.iter().enumerate() {
             let key = format!("machining:operation:{}", op.id);
             let label = format!("{}. {}", n + 1, op.name);
             let selected = chosen_setup == Some(setup.id) && chosen_op == Some(op.id);
             let r = node_row(
                 rows,
-                Spec { key: &key, ..Default::default() },
+                Spec { key: &key, drag: Some(DRAG), ..Default::default() },
                 Row { depth: 2, icon: kind_icon(&op.kind), label: &label, name: true, selected, ..Default::default() },
             );
             if r.clicked || r.double {
@@ -100,6 +111,32 @@ pub(crate) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>) -> Option<(Pos2, Tar
             }
             if let Some(p) = r.secondary {
                 menu = Some((p, Target::MachiningOperation { id: op.id }));
+            }
+            if r.drag_started {
+                app.machining.row_dragging = Some(op.id);
+            }
+            released |= app.machining.row_dragging == Some(op.id) && r.resp.as_ref().is_some_and(egui::Response::drag_stopped);
+            if let Some(rect) = r.rect {
+                shown.push((n, rect));
+            }
+        }
+        let Some(moving) = app.machining.row_dragging else { continue };
+        let Some(from) = setup.operations.iter().position(|o| o.id == moving) else { continue };
+        let ui = rows.ui();
+        // Escape, or a button let go outside the window, leaves the order as it is.
+        if !released && (!ui.input(|i| i.pointer.any_down()) || ui.input(|i| i.key_pressed(egui::Key::Escape))) {
+            app.machining.row_dragging = None;
+            continue;
+        }
+        let (Some(pointer), Some(&(first, _))) = (ui.ctx().pointer_latest_pos(), shown.first()) else { continue };
+        let rects: Vec<egui::Rect> = shown.iter().map(|(_, r)| *r).collect();
+        let to = super::drop_place(ui, &rects, from.saturating_sub(first), pointer, !released);
+        if released {
+            app.machining.row_dragging = None;
+            if let Some(to) = to {
+                select_setup(app, setup.id);
+                app.machining.operation = Some(moving);
+                super::move_operation(app, moving, first + to);
             }
         }
     }
@@ -215,8 +252,7 @@ pub(super) fn show_confirm(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     };
     let title = tr!(app, "ui.machining.menu_delete_setup").to_string();
-    let message =
-        tr!(app, "ui.machining.delete_setup_message", name = &setup.name, count = &setup.operations.len().to_string()).to_string();
+    let message = tr!(app, "ui.machining.delete_setup_message", name = &setup.name, count = &setup.operations.len().to_string()).to_string();
     let detail = tr!(app, "ui.machining.cannot_undo").to_string();
     let delete = tr!(app, "ui.machining.delete").to_string();
     let cancel = tr!(app, "ui.cancel").to_string();

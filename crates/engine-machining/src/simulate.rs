@@ -1,8 +1,9 @@
 //! `machining.simulate`: a setup's posted program replayed against its stock, up to a moment.
 //!
 //! The last simulation is kept, so asking for a later moment of the same program carries on
-//! from where it stopped (a slider dragged forward costs only the new part). Any change to the
-//! design, the setup or the detail starts afresh.
+//! from where it stopped (a slider dragged forward costs only the new part), and an earlier one
+//! goes on from the nearest state it kept. Any change to the design, the setup or the detail
+//! starts afresh.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -40,6 +41,9 @@ pub struct SimulateParams {
     /// Compare the stock with the design: gouges and stock left above it.
     #[serde(default)]
     pub check: bool,
+    /// Also list every problem of the whole program, gouges included, whatever moment is asked for.
+    #[serde(default)]
+    pub problems: bool,
 }
 
 /// The stock compared with the design, on the grid of `heights`.
@@ -62,15 +66,15 @@ pub struct CheckReport {
 /// A problem the program would have on the machine.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct SimWarning {
-    /// `rapid_into_stock` or `above_flutes`.
+    /// `rapid_into_stock`, `above_flutes` or, in `problems`, `gouge` (a cut into the part).
     pub kind: String,
     /// The operation's name.
     pub operation: String,
-    /// The tip (design coordinates).
+    /// The tip where it starts (design coordinates).
     pub at: [f64; 3],
-    /// The thickest material in the way (mm).
+    /// The thickest material in the way, or how deep a gouge ends up (mm).
     pub depth: f64,
-    /// Minutes into the program.
+    /// Minutes into the program where it starts: simulated to there, the problem shows.
     pub minutes: f64,
     /// The problem in words.
     pub text: String,
@@ -117,6 +121,9 @@ pub struct SimulateReport {
     /// The design check, when asked for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub check: Option<CheckReport>,
+    /// The whole program's problems in the order they happen (at most 100), when asked for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub problems: Option<Vec<SimWarning>>,
 }
 
 /// The kept simulation: whose it is, what it was made from, and the replay.
@@ -127,6 +134,8 @@ struct Kept {
     sim: Simulation,
     /// The design's top at the check points of a drawing this many columns on its longer side.
     design: Option<(usize, Vec<Option<f64>>)>,
+    /// The whole program's problems, found with a drawing this many columns on its longer side.
+    problems: Option<(usize, Vec<sim::Warning>)>,
 }
 
 fn kept() -> &'static Mutex<Option<Kept>> {
@@ -151,27 +160,33 @@ pub(crate) fn simulate(s: &mut Session, p: &Value) -> Result<Value> {
     let key = (s.uid, s.revision, fingerprint, cells);
     let mut guard = kept().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let wanted = params.minutes.unwrap_or(f64::INFINITY);
-    let reusable = guard.as_ref().is_some_and(|k| k.key == key && k.sim.minutes() <= wanted.max(0.0));
+    let reusable = guard.as_ref().is_some_and(|k| k.key == key);
     if !reusable {
         let Posted { setup, stock, program, .. } = program(s, CMD, params.setup)?;
         let tools: Vec<&solidcraft_feature_machining::Tool> = setup.operations.iter().map(|o| &o.tool).collect();
         let sim = Simulation::new(&stock, &tools, &program.moves, cells).map_err(|e| bad(CMD, e.to_string()))?;
         let names = setup.operations.iter().map(|o| o.name.clone()).collect();
-        *guard = Some(Kept { key, names, stock, sim, design: None });
+        *guard = Some(Kept { key, names, stock, sim, design: None, problems: None });
     }
     let Some(k) = guard.as_mut() else {
         return Err(bad(CMD, "the simulation could not be kept"));
     };
-    k.sim.run_to(wanted);
-    if params.check && k.design.as_ref().is_none_or(|(s, _)| *s != side) {
+    k.sim.seek(wanted);
+    if (params.check || params.problems) && k.design.as_ref().is_none_or(|(s, _)| *s != side) {
         let points = k.sim.check_points(side);
         k.design = Some((side, design_tops(s, CMD, &k.stock, &points)?));
+    }
+    if params.problems
+        && k.problems.as_ref().is_none_or(|(s, _)| *s != side)
+        && let Some((_, tops)) = &k.design
+    {
+        k.problems = Some((side, k.sim.problems(side, tops).map_err(|e| bad(CMD, e.to_string()))?));
     }
     let check = match (&k.design, params.check) {
         (Some((_, tops)), true) => Some(k.sim.check(side, tops).map_err(|e| bad(CMD, e.to_string()))?),
         _ => None,
     };
-    let report = report(params.setup, k, side, check);
+    let report = report(params.setup, k, side, check, params.problems);
     drop(guard);
     reply(CMD, report)
 }
@@ -194,24 +209,21 @@ fn design_tops(s: &mut Session, cmd: &str, stock: &solidcraft_feature_machining:
     Ok(tops)
 }
 
-fn report(setup: u32, k: &Kept, side: usize, check: Option<sim::DesignCheck>) -> SimulateReport {
+fn report(setup: u32, k: &Kept, side: usize, check: Option<sim::DesignCheck>, problems: bool) -> SimulateReport {
     let name = |i: usize| k.names.get(i).cloned().unwrap_or_default();
     let (position, op) = k.sim.position();
     let (warnings, warning_count) = k.sim.warnings();
-    let warnings = warnings
-        .iter()
-        .map(|w| {
-            let text = match w.kind {
-                WarningKind::RapidIntoStock => format!("{}: a rapid move goes {:.2} mm into the stock", name(w.operation), w.depth),
-                WarningKind::AboveFlutes => format!("{}: {:.2} mm of stock stands above the flutes, so the shank rubs", name(w.operation), w.depth),
-            };
-            let kind = match w.kind {
-                WarningKind::RapidIntoStock => "rapid_into_stock",
-                WarningKind::AboveFlutes => "above_flutes",
-            };
-            SimWarning { kind: kind.into(), operation: name(w.operation), at: w.at, depth: w.depth, minutes: w.minutes, text }
-        })
-        .collect();
+    let worded = |w: &sim::Warning| {
+        let op = name(w.operation);
+        let (kind, text) = match w.kind {
+            WarningKind::RapidIntoStock => ("rapid_into_stock", format!("{op}: a rapid move goes {:.2} mm into the stock", w.depth)),
+            WarningKind::AboveFlutes => ("above_flutes", format!("{op}: {:.2} mm of stock stands above the flutes, so the shank rubs", w.depth)),
+            WarningKind::Gouge => ("gouge", format!("{op}: cuts {:.2} mm into the part", w.depth)),
+        };
+        SimWarning { kind: kind.into(), operation: op, at: w.at, depth: w.depth, minutes: w.minutes, text }
+    };
+    let warnings = warnings.iter().map(worded).collect();
+    let problems = k.problems.as_ref().filter(|_| problems).map(|(_, all)| all.iter().map(worded).collect());
     let map = k.sim.heights(side);
     let size = k.stock.size();
     SimulateReport {
@@ -255,5 +267,6 @@ fn report(setup: u32, k: &Kept, side: usize, check: Option<sim::DesignCheck>) ->
             left_depth: c.left_depth,
             tolerance: c.tolerance,
         }),
+        problems,
     }
 }

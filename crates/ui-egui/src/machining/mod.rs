@@ -20,7 +20,8 @@ mod dialogs;
 mod sim;
 mod tools;
 
-pub(crate) use browser::{menu_items, menu_valid, run_menu, rows as browser_rows};
+pub(crate) use browser::{menu_items, menu_valid, rows as browser_rows, run_menu};
+pub(crate) use sim::showing as simulating;
 
 /// The ribbon tab's registry name.
 pub const TAB: &str = "MACHINING";
@@ -96,6 +97,7 @@ fn close_card(app: &mut SolveApp) {
     app.machining.confirm_delete = None;
     app.machining.stock_draft = None;
     app.machining.dragging = None;
+    app.machining.row_dragging = None;
 }
 
 /// Fork-only messages kept in English alone: the translation checks skip them (other languages
@@ -139,6 +141,8 @@ pub struct Machining {
     posted: Option<String>,
     /// The simulation being shown, if any.
     sim: Option<sim::SimView>,
+    /// The simulation's speed and how the stock is drawn.
+    look: sim::Look,
     /// While the Machining workspace is chosen: the design tab to go back to on leaving it.
     workspace: Option<String>,
     /// The Setup dialog, while it is open.
@@ -156,6 +160,8 @@ pub struct Machining {
     stock_draft: Option<(u32, Stock)>,
     /// The operation being dragged in the card's list, to change the order it runs in.
     dragging: Option<u32>,
+    /// The operation being dragged in the Browser, likewise.
+    row_dragging: Option<u32>,
 }
 
 /// A toolpath as the card keeps it: what it was made for, its strokes and its summary.
@@ -217,6 +223,8 @@ pub(crate) fn start(app: &mut SolveApp, id: &str) {
             let report = app.machining.report.clone().unwrap_or(Value::Null);
             match chosen(app, &setups(&report)) {
                 Some(setup) if id == "machining.post" => post(app, setup.id),
+                // A second press hides it again.
+                Some(_) if sim::showing(app) => app.machining.sim = None,
                 Some(setup) => {
                     app.machining.error = None;
                     sim::run(app, setup.id, None);
@@ -434,6 +442,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let mut sim_actions: Vec<sim::SimAction> = Vec::new();
     let sim_text = sim::SimTexts::new(app);
     let sim_view = app.machining.sim.as_ref();
+    let look = app.machining.look;
     let closed = ui_kit::Window::new(egui::Id::unique("sc_machining"), "list", TAB_LABEL).show_body(ctx, |ui| {
         let pages = [text.page_setups.as_str(), text.page_stock.as_str()];
         let mut chosen_page = page;
@@ -471,8 +480,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                         if let Some(posted) = &posted {
                             ui_kit::text(ui, posted, ui_kit::Text::Note("machining_posted"));
                         }
-                        sim::fields(ui, &sim_text, setup.id, sim_view, &mut sim_actions);
                     }
+                    sim::fields(ui, &sim_text, setup.id, !setup.operations.is_empty(), look, sim_view, &mut sim_actions);
                 }
             }
             if let Some(error) = &error {
@@ -506,10 +515,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 let kind = app.machining.last_kind.unwrap_or("contour");
                 dialogs::open_new_operation(app, kind);
             }
-            Action::Move(op, index) => {
-                app.machining.sim = None;
-                run(app, "machining.operation.move", &json!({"operation": op, "index": index}));
-            }
+            Action::Move(op, index) => move_operation(app, op, index),
             Action::Stock(id, stock, send) => {
                 if send {
                     app.machining.stock_draft = None;
@@ -603,7 +609,6 @@ fn setups_page(
 /// The setup's operations, top to bottom in the order they run on the machine and in the
 /// simulation. A click chooses one; dragging one drops it at the marked place.
 fn operations_list(ui: &mut egui::Ui, setup: &SetupView, chosen: Option<u32>, dragging: Option<u32>, actions: &mut Vec<Action>) {
-    let t = solidcraft_theme::Tokens::get();
     let mut rects: Vec<egui::Rect> = Vec::with_capacity(setup.operations.len());
     let mut released = None;
     for (n, op) in setup.operations.iter().enumerate() {
@@ -630,23 +635,33 @@ fn operations_list(ui: &mut egui::Ui, setup: &SetupView, chosen: Option<u32>, dr
         return;
     };
     let Some(pointer) = ui.ctx().pointer_latest_pos() else { return };
-    // The gap the pointer is nearest: before the first row whose middle is below it.
-    let gap = rects.iter().filter(|r| r.center().y < pointer.y).count();
-    let Some(edge) = rects.get(gap).map(|r| r.top()).or_else(|| rects.last().map(|r| r.bottom())) else { return };
-    if dragging.is_some() && released.is_none() {
-        let left = rects.first().map_or(0.0, |r| r.left());
-        let right = rects.first().map_or(0.0, |r| r.right());
-        ui.painter().line_segment([egui::pos2(left, edge), egui::pos2(right, edge)], egui::Stroke::new(2.0, t.accent));
-        ui.ctx().request_repaint();
-    }
+    let to = drop_place(ui, &rects, from, pointer, dragging.is_some() && released.is_none());
     if released.is_some() {
         actions.push(Action::Drag(None));
-        // Its place once it is taken out of the list.
-        let to = if gap > from { gap - 1 } else { gap };
-        if to != from {
+        if let Some(to) = to {
             actions.push(Action::Move(moving, to));
         }
     }
+}
+
+/// Where row `from`, dragged with the pointer at `pointer`, would land among the `rows`: its place
+/// once it is taken out of the list, `None` where it already is. `mark` draws a line there.
+fn drop_place(ui: &egui::Ui, rows: &[egui::Rect], from: usize, pointer: egui::Pos2, mark: bool) -> Option<usize> {
+    // The gap the pointer is nearest: before the first row whose middle is below it.
+    let gap = rows.iter().filter(|r| r.center().y < pointer.y).count();
+    if mark && let Some(edge) = rows.get(gap).map(|r| r.top()).or_else(|| rows.last().map(|r| r.bottom())) {
+        let across = rows.first().map_or(egui::Rangef::NOTHING, |r| r.x_range());
+        ui.painter().hline(across, edge, egui::Stroke::new(2.0, solidcraft_theme::Tokens::get().accent));
+        ui.ctx().request_repaint();
+    }
+    let to = if gap > from { gap - 1 } else { gap };
+    (to != from).then_some(to)
+}
+
+/// Moves an operation to a place in its setup's run order, for the card and the Browser alike.
+fn move_operation(app: &mut SolveApp, op: u32, index: usize) {
+    app.machining.sim = None;
+    run(app, "machining.operation.move", &json!({"operation": op, "index": index}));
 }
 
 /// The Stock page: how big the block is and where the model sits in it.
@@ -1060,9 +1075,11 @@ pub(crate) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
         return;
     }
     let t = solidcraft_theme::Tokens::get();
+    let look = app.machining.look;
     // The Setup dialog's stock and zero, before OK.
     if let Some((stock, origin)) = dialogs::setup_preview(app) {
-        draw_stock(painter, proj, &stock, origin, &t);
+        sim::paint_box(look, &stock, painter, proj);
+        draw_zero(painter, proj, &stock, origin, &t);
         return;
     }
     let Some(report) = &app.machining.report else {
@@ -1080,9 +1097,15 @@ pub(crate) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
     let origin = if draft.is_some() { Some(setup.origin.point(&stock)) } else { setup.origin_point };
     let simulated = app.machining.sim.as_ref().filter(|s| s.setup == setup.id);
     if let Some(sim) = simulated {
-        sim::paint(sim, painter, proj);
-    } else if let Some(path) = &app.machining.path {
-        // Cuts in the sketch colour (the stock box is the accent), rapids thin and dim.
+        sim::paint(sim, look, painter, proj);
+        sim::paint_edges(look, &stock, painter, proj);
+    } else {
+        sim::paint_box(look, &stock, painter, proj);
+    }
+    if simulated.is_none()
+        && let Some(path) = &app.machining.path
+    {
+        // Cuts in the sketch colour (the stock is green), rapids thin and dim.
         let cut = egui::Stroke::new(1.5, t.sketch_accent);
         let rapid = egui::Stroke::new(1.0, t.text_dim);
         for (is_rapid, points) in &path.strokes {
@@ -1097,18 +1120,12 @@ pub(crate) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
         }
     }
     if let Some(o) = origin {
-        draw_stock(painter, proj, &stock, o, &t);
+        draw_zero(painter, proj, &stock, o, &t);
     }
 }
 
-/// The stock box's edges and the work zero's axes.
-fn draw_stock(painter: &egui::Painter, proj: &crate::viewport::Proj, stock: &Bounds, o: [f64; 3], t: &solidcraft_theme::Tokens) {
-    let edge = egui::Stroke::new(1.25, t.accent);
-    for (a, b) in stock.edges() {
-        if let (Some(a), Some(b)) = (proj.on_screen_at(a), proj.on_screen_at(b)) {
-            painter.line_segment([a, b], edge);
-        }
-    }
+/// The work zero's axes, sized to the stock.
+fn draw_zero(painter: &egui::Painter, proj: &crate::viewport::Proj, stock: &Bounds, o: [f64; 3], t: &solidcraft_theme::Tokens) {
     let size = stock.size();
     let reach = (size[0].max(size[1]).max(size[2]) * 0.2).clamp(5.0, 100.0);
     let Some(at) = proj.on_screen_at(o) else {

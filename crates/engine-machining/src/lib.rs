@@ -229,12 +229,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<simulate::SimulateReport>)
         .params(
             "setup (id), minutes? (into the program; default the end), cells? (height-map columns, default about a million), \
-             side? (columns along the returned map's longer side, default 160, at most 1000), check? (bool) → minutes, total_minutes, operation, \
+             side? (columns along the returned map's longer side, default 160, at most 1000), check? (bool), problems? (bool) → minutes, total_minutes, operation, \
              operation_name, position (tip), tool_radius, removed, stock_volume (mm³), stock_top, stock_bottom, \
              warnings ({kind: rapid_into_stock|above_flutes, operation, at, depth, minutes, text}), warning_count, detail (mm), \
              heights ({x0, y0, cell, nx, ny, z: row by row}), check (when check: true; {class: one per heights column, \
              0 no part, 1 as designed, 2 gouge, 3 stock left; part_area, gouge_area, left_area (mm²), gouge_depth, left_depth, \
-             tolerance (mm)}). Replays the posted program against the stock; check compares it with the design's shown bodies, \
+             tolerance (mm)}), problems (when problems: true; the whole program's, as warnings plus kind gouge, each at the minutes it \
+             starts). Replays the posted program against the stock; check compares it with the design's shown bodies, \
              read with exact rays straight down",
         ),
 ];

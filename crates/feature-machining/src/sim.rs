@@ -9,7 +9,13 @@
 //! - a rapid move that takes material (the cutter crashes in at the rapid rate), and
 //! - material standing higher than the flutes where the cutter is (the shank or collet rubs).
 //!
-//! The program can be replayed up to any moment, so a slider can show the job part done.
+//! The program can be replayed up to any moment, so a slider can show the job part done;
+//! [`Simulation::seek`] also goes back, from the nearest state kept on the way.
+//! [`Simulation::problems`] lists the moments things go wrong over the whole program, gouges
+//! (cuts into the part) included, so they can be marked on that slider.
+
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use cad_geom::det::{acos, atan2, cos, hypot, sin, sqrt, tan};
 use serde::Serialize;
@@ -45,7 +51,16 @@ pub enum WarningKind {
     RapidIntoStock,
     /// Material stood higher than the flutes reach where the cutter was cutting.
     AboveFlutes,
+    /// The cutter went into the part ([`Simulation::problems`] only).
+    Gouge,
 }
+
+/// Problems of one kind in one operation less than this apart (minutes) are reported as one.
+const SAME_PROBLEM: f64 = 0.05;
+
+/// The most states kept for going back, and the most memory they take (bytes).
+const MAX_SNAPSHOTS: usize = 24;
+const SNAPSHOT_BYTES: usize = 100_000_000;
 
 /// One warning: what, in which operation, where the tip was and how much material was in the way.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
@@ -53,11 +68,11 @@ pub struct Warning {
     pub kind: WarningKind,
     /// Index of the operation in the setup.
     pub operation: usize,
-    /// The tip, in design coordinates.
+    /// The tip where it starts, in design coordinates.
     pub at: [f64; 3],
-    /// The thickest material in the way (mm).
+    /// The thickest material in the way, or how deep a gouge ends up (mm).
     pub depth: f64,
-    /// Minutes into the program.
+    /// Minutes into the program where it starts: replayed to here, the problem shows.
     pub minutes: f64,
 }
 
@@ -169,6 +184,54 @@ pub struct DesignCheck {
     pub tolerance: f64,
 }
 
+/// One level sweep of the cutter, and the moments (minutes) it starts and ends.
+#[derive(Debug, Clone, Copy)]
+struct Piece {
+    a: [f64; 3],
+    b: [f64; 3],
+    from: f64,
+    to: f64,
+    /// It moves at one height, so it reaches a column part way; a plunge or a ramp's step only
+    /// counts once it is done.
+    level: bool,
+}
+
+/// Material found in the cutter's way: the thickest, and the first the sweep meets, as a share
+/// of the way along it.
+#[derive(Debug, Clone, Copy)]
+struct Contact {
+    depth: f64,
+    along: f64,
+}
+
+impl Contact {
+    fn add(found: &mut Option<Self>, depth: f64, along: f64) {
+        *found = Some(found.map_or(Self { depth, along }, |c| Self { depth: c.depth.max(depth), along: c.along.min(along) }));
+    }
+}
+
+/// A state kept for going back to.
+#[derive(Debug, Clone)]
+struct Snapshot {
+    minutes: f64,
+    top: Vec<f32>,
+    next: usize,
+    warnings: Vec<Warning>,
+    warning_count: usize,
+    warned: Option<(usize, WarningKind)>,
+    removed: f64,
+}
+
+/// Shown columns that end up gouged, watched during a replay for the moment each becomes so:
+/// when the last of the stock columns it is judged by goes below its limit.
+#[derive(Debug, Clone, Default)]
+struct Watch {
+    /// For a stock column: the gouges it belongs to and the height it must go below for each.
+    columns: HashMap<usize, Vec<(usize, f64)>>,
+    /// Per gouge: columns still to go below, and the latest moment, operation and tip so far.
+    waiting: Vec<(usize, f64, usize, [f64; 3])>,
+}
+
 /// A program being replayed against its stock.
 #[derive(Debug, Clone)]
 pub struct Simulation {
@@ -182,9 +245,9 @@ pub struct Simulation {
     /// The stock's top before any cut.
     ceiling: f64,
     cutters: Vec<Cutter>,
-    segments: Vec<Segment>,
+    segments: Arc<Vec<Segment>>,
     /// Minutes into the program at the start of each segment.
-    starts: Vec<f64>,
+    starts: Arc<Vec<f64>>,
     total: f64,
     /// The next segment to cut, and the share of it already cut.
     next: usize,
@@ -192,7 +255,13 @@ pub struct Simulation {
     minutes: f64,
     warnings: Vec<Warning>,
     warning_count: usize,
+    /// The segment last warned about and why, so replaying it in steps warns once.
+    warned: Option<(usize, WarningKind)>,
     removed: f64,
+    /// States to go back to, earliest first; at most `keep`.
+    snapshots: Vec<Snapshot>,
+    keep: usize,
+    watch: Option<Watch>,
 }
 
 impl Simulation {
@@ -276,16 +345,85 @@ impl Simulation {
             bottom: stock.min[2],
             ceiling: stock.max[2],
             cutters,
-            segments,
-            starts,
+            segments: Arc::new(segments),
+            starts: Arc::new(starts),
             total,
             next: 0,
             done: 0.0,
             minutes: 0.0,
             warnings: Vec::new(),
             warning_count: 0,
+            warned: None,
             removed: 0.0,
+            snapshots: Vec::new(),
+            keep: (SNAPSHOT_BYTES / (4 * nx * ny).max(1)).clamp(2, MAX_SNAPSHOTS),
+            watch: None,
         })
+    }
+
+    /// The same program at its start, keeping no states to go back to.
+    fn fresh(&self) -> Self {
+        Self {
+            top: vec![self.ceiling as f32; self.nx * self.ny],
+            cutters: self.cutters.clone(),
+            segments: Arc::clone(&self.segments),
+            starts: Arc::clone(&self.starts),
+            next: 0,
+            done: 0.0,
+            minutes: 0.0,
+            warnings: Vec::new(),
+            warning_count: 0,
+            warned: None,
+            removed: 0.0,
+            snapshots: Vec::new(),
+            keep: 0,
+            watch: None,
+            ..*self
+        }
+    }
+
+    /// Shows the program at `minutes`, forwards or back: going back starts from the latest state
+    /// kept before it.
+    pub fn seek(&mut self, minutes: f64) {
+        if minutes < self.minutes {
+            let minutes = minutes.max(0.0);
+            if let Some(s) = self.snapshots.iter().rfind(|s| s.minutes <= minutes) {
+                self.top.clone_from(&s.top);
+                self.next = s.next;
+                self.minutes = s.minutes;
+                self.warnings.clone_from(&s.warnings);
+                self.warning_count = s.warning_count;
+                self.warned = s.warned;
+                self.removed = s.removed;
+            } else {
+                self.top.fill(self.ceiling as f32);
+                self.next = 0;
+                self.minutes = 0.0;
+                self.warnings.clear();
+                self.warning_count = 0;
+                self.warned = None;
+                self.removed = 0.0;
+            }
+            self.done = 0.0;
+        }
+        self.run_to(minutes);
+    }
+
+    /// Keeps the state between two segments when enough of the program has passed since the last.
+    fn keep_state(&mut self) {
+        let Some(&now) = self.starts.get(self.next) else { return };
+        let last = self.snapshots.last().map_or(0.0, |s| s.minutes);
+        if self.snapshots.len() < self.keep && now > last && now - last >= self.total / (self.keep + 1) as f64 {
+            self.snapshots.push(Snapshot {
+                minutes: now,
+                top: self.top.clone(),
+                next: self.next,
+                warnings: self.warnings.clone(),
+                warning_count: self.warning_count,
+                warned: self.warned,
+                removed: self.removed,
+            });
+        }
     }
 
     /// The whole program's running time (minutes), rapids at [`RAPID_RATE`].
@@ -335,19 +473,25 @@ impl Simulation {
             let start = self.starts.get(self.next).copied().unwrap_or(self.total);
             let upto = if start + s.minutes <= minutes || s.minutes <= 0.0 { 1.0 } else { ((minutes - start) / s.minutes).clamp(0.0, 1.0) };
             if upto > self.done {
-                let at = start + s.minutes * self.done;
-                let pieces: Vec<([f64; 3], [f64; 3])> = match self.ramp_steps(&s) {
+                let piece = |f: f64, g: f64, level: bool| Piece {
+                    a: lerp(s.a, s.b, f),
+                    b: lerp(s.a, s.b, g),
+                    from: start + s.minutes * f,
+                    to: start + s.minutes * g,
+                    level,
+                };
+                let pieces: Vec<Piece> = match self.ramp_steps(&s) {
                     // Level or straight down: any part is a capsule at its lower end, and the
                     // parts together cut what the whole would.
-                    None => vec![(lerp(s.a, s.b, self.done), lerp(s.a, s.b, upto))],
+                    None => vec![piece(self.done, upto, (s.a[2] - s.b[2]).abs() < 1e-9)],
                     // A ramp: whole steps only, the same ones however the replay is divided.
                     Some(n) => {
                         let first = (self.done * n as f64).floor() as usize;
                         let last = if upto >= 1.0 { n } else { (upto * n as f64).floor() as usize };
-                        (first..last).map(|k| (lerp(s.a, s.b, k as f64 / n as f64), lerp(s.a, s.b, (k + 1) as f64 / n as f64))).collect()
+                        (first..last).map(|k| piece(k as f64 / n as f64, (k + 1) as f64 / n as f64, false)).collect()
                     }
                 };
-                self.cut(&pieces, s, at);
+                self.cut(&pieces, s);
             }
             if upto < 1.0 {
                 self.done = self.done.max(upto);
@@ -355,6 +499,7 @@ impl Simulation {
             }
             self.next += 1;
             self.done = 0.0;
+            self.keep_state();
         }
         self.minutes = self.minutes.max(minutes);
     }
@@ -374,34 +519,42 @@ impl Simulation {
     /// Cuts `pieces` of segment `s`, each as one level sweep at its lower end's height. The
     /// stock is checked for crashes and rubs across all of them first: once the first step of a
     /// ramp has cut, each later step only shaves what the one before left.
-    fn cut(&mut self, pieces: &[([f64; 3], [f64; 3])], s: Segment, minutes: f64) {
+    fn cut(&mut self, pieces: &[Piece], s: Segment) {
         let Some(cutter) = self.cutters.get(s.operation).copied() else {
             return;
         };
-        let mut worst: Option<(f64, [f64; 3])> = None;
-        for &(a, b) in pieces {
-            let z = a[2].min(b[2]);
-            let (taken, above) = self.sweep([a[0], a[1]], [b[0], b[1]], z, &cutter, false);
-            let found = if s.rapid { taken } else { above };
-            if let Some(depth) = found
-                && worst.is_none_or(|(w, _)| depth > w)
-            {
-                worst = Some((depth, if a[2] <= b[2] { a } else { b }));
+        // The thickest over all of them, and where and when the first met any.
+        let mut worst: Option<(f64, [f64; 3], f64)> = None;
+        for p in pieces {
+            let (taken, above) = self.sweep(p, s.operation, &cutter, false);
+            if let Some(c) = if s.rapid { taken } else { above } {
+                let (_, at, minutes) = worst.unwrap_or_else(|| (0.0, p.tip(c.along), self.just_after(p.moment(c.along))));
+                worst = Some((worst.map_or(c.depth, |(d, ..)| d.max(c.depth)), at, minutes));
             }
         }
-        for &(a, b) in pieces {
-            self.sweep([a[0], a[1]], [b[0], b[1]], a[2].min(b[2]), &cutter, true);
+        for p in pieces {
+            self.sweep(p, s.operation, &cutter, true);
         }
-        if let Some((depth, at)) = worst {
+        if let Some((depth, at, minutes)) = worst {
             let kind = if s.rapid { WarningKind::RapidIntoStock } else { WarningKind::AboveFlutes };
             self.warn(Warning { kind, operation: s.operation, at, depth, minutes });
         }
     }
 
+    /// `minutes` nudged past rounding, so replaying to it includes what happens then.
+    fn just_after(&self, minutes: f64) -> f64 {
+        (minutes + 1e-7).min(self.total)
+    }
+
     fn warn(&mut self, w: Warning) {
         // One report for a run of the same mistake in the same operation.
-        let repeat =
-            self.warnings.last().is_some_and(|last| last.kind == w.kind && last.operation == w.operation && (w.minutes - last.minutes) < 0.05);
+        let here = Some((self.next, w.kind));
+        let repeat = self.warned == here
+            || self
+                .warnings
+                .last()
+                .is_some_and(|last| last.kind == w.kind && last.operation == w.operation && (w.minutes - last.minutes) < SAME_PROBLEM);
+        self.warned = here;
         if repeat {
             return;
         }
@@ -411,17 +564,68 @@ impl Simulation {
         }
     }
 
-    /// Lowers every column within the cutter's reach of the level segment `p`→`q` at tip height
-    /// `z`. Returns the thickest material taken well inside the cutter (for rapids), and the
-    /// thickest standing above the flutes there. With `cut` false it only looks.
-    fn sweep(&mut self, p: [f64; 2], q: [f64; 2], z: f64, cutter: &Cutter, cut: bool) -> (Option<f64>, Option<f64>) {
+    /// Everything that goes wrong over the whole program, in the order it happens (at most
+    /// [`MAX_WARNINGS`]): crashes and rubs, and each cut into the part, found as
+    /// [`Self::check`]`(max_side, design)` finds it at the end and timed by replaying the program.
+    /// Where this simulation stands is not changed.
+    pub fn problems(&self, max_side: usize, design: &[Option<f64>]) -> Result<Vec<Warning>> {
+        let mut whole = self.fresh();
+        whole.run_to(self.total);
+        let mut found = std::mem::take(&mut whole.warnings);
+        let check = whole.check(max_side, design)?;
+        if check.gouge_area > 0.0 {
+            let mut watch = Watch::default();
+            let mut depths = Vec::new();
+            let columns = self.check_columns(max_side);
+            for ((&(i, j), wanted), _) in columns.iter().zip(design).zip(&check.class).filter(|(_, class)| **class == Check::Gouge) {
+                let Some(wanted) = wanted.map(|z| self.in_stock(z)) else { continue };
+                let gouge = depths.len();
+                let mut high = f64::NEG_INFINITY;
+                let mut count = 0;
+                for c in self.around(i, j) {
+                    let Some(z) = whole.top.get(c) else { continue };
+                    high = high.max(f64::from(*z));
+                    count += 1;
+                    watch.columns.entry(c).or_default().push((gouge, wanted));
+                }
+                watch.waiting.push((count, 0.0, 0, [0.0; 3]));
+                depths.push(wanted - high);
+            }
+            let mut again = self.fresh();
+            again.watch = Some(watch);
+            again.run_to(self.total);
+            let mut gouges: Vec<(f64, Warning)> = Vec::new();
+            let mut timed: Vec<_> = again.watch.unwrap_or_default().waiting.into_iter().zip(depths).filter(|((left, ..), _)| *left == 0).collect();
+            timed.sort_by(|a, b| a.0.1.total_cmp(&b.0.1));
+            for ((_, minutes, operation, at), depth) in timed {
+                // A gouge grows column by column: each soon after the last is the same one.
+                match gouges.last_mut() {
+                    Some((last, w)) if w.operation == operation && minutes - *last < SAME_PROBLEM => {
+                        *last = minutes;
+                        w.depth = w.depth.max(depth);
+                    }
+                    _ => gouges.push((minutes, Warning { kind: WarningKind::Gouge, operation, at, depth, minutes: self.just_after(minutes) })),
+                }
+            }
+            found.extend(gouges.into_iter().map(|(_, w)| w));
+            found.sort_by(|a, b| a.minutes.total_cmp(&b.minutes));
+            found.truncate(MAX_WARNINGS);
+        }
+        Ok(found)
+    }
+
+    /// Lowers every column within the cutter's reach of `piece`, swept at its lower end's height.
+    /// Returns the material taken well inside the cutter (for rapids), and what stands above the
+    /// flutes there. With `cut` false it only looks.
+    fn sweep(&mut self, piece: &Piece, operation: usize, cutter: &Cutter, cut: bool) -> (Option<Contact>, Option<Contact>) {
+        let (p, q, z) = ([piece.a[0], piece.a[1]], [piece.b[0], piece.b[1]], piece.a[2].min(piece.b[2]));
         let r = cutter.radius;
         // Columns at the cutter's very edge can hold slivers the grid can't resolve; reports
         // look only well inside it.
         let inner = (r - 1.5 * self.cell).max(r * 0.5);
         let area = self.cell * self.cell;
         let reach_top = z + cutter.flutes;
-        let (mut taken, mut above): (Option<f64>, Option<f64>) = (None, None);
+        let (mut taken, mut above): (Option<Contact>, Option<Contact>) = (None, None);
         let lo_row = ((p[1].min(q[1]) - r - self.y0) / self.cell - 0.5).ceil().max(0.0) as usize;
         let hi_row = ((p[1].max(q[1]) + r - self.y0) / self.cell - 0.5).floor();
         if hi_row < 0.0 {
@@ -451,17 +655,33 @@ impl Simulation {
                 let was = f64::from(*column);
                 let surface = (z + cutter.height(d)).max(self.bottom);
                 if d <= inner && was > reach_top + REPORT_DEPTH {
-                    let over = was - reach_top;
-                    above = Some(above.map_or(over, |a| a.max(over)));
+                    Contact::add(&mut above, was - reach_top, along([x, y], p, q));
                 }
                 if was > surface {
                     let depth = was - surface;
                     if d <= inner && depth > REPORT_DEPTH {
-                        taken = Some(taken.map_or(depth, |t| t.max(depth)));
+                        Contact::add(&mut taken, depth, along([x, y], p, q));
                     }
                     if cut {
                         self.removed += depth * area;
                         *column = surface as f32;
+                        if let Some(watch) = &mut self.watch
+                            && let Some(gouges) = watch.columns.get(&(j * self.nx + i))
+                        {
+                            for &(gouge, wanted) in gouges {
+                                let gone = |z: f32| wanted - f64::from(z) > CHECK_TOLERANCE;
+                                if gone(surface as f32)
+                                    && !gone(was as f32)
+                                    && let Some((left, last, by, tip)) = watch.waiting.get_mut(gouge)
+                                {
+                                    *left = left.saturating_sub(1);
+                                    let t = along([x, y], p, q);
+                                    if piece.moment(t) >= *last {
+                                        (*last, *by, *tip) = (piece.moment(t), operation, piece.tip(t));
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -538,19 +758,11 @@ impl Simulation {
                 continue;
             };
             // Stock can't be higher than it started, nor a part be cut below the stock.
-            let wanted = wanted.min(self.ceiling).max(self.bottom);
+            let wanted = self.in_stock(wanted);
             let (mut low, mut high) = (f64::from(*drawn), f64::NEG_INFINITY);
-            for dj in [-1_isize, 0, 1] {
-                for di in [-1_isize, 0, 1] {
-                    let (Some(a), Some(b)) = (i.checked_add_signed(di), j.checked_add_signed(dj)) else { continue };
-                    if a >= self.nx || b >= self.ny {
-                        continue;
-                    }
-                    if let Some(z) = self.top.get(b * self.nx + a) {
-                        low = low.min(f64::from(*z));
-                        high = high.max(f64::from(*z));
-                    }
-                }
+            for z in self.around(i, j).into_iter().filter_map(|c| self.top.get(c)) {
+                low = low.min(f64::from(*z));
+                high = high.max(f64::from(*z));
             }
             let area = span(i, self.nx) * span(j, self.ny);
             out.part_area += area;
@@ -570,6 +782,27 @@ impl Simulation {
         Ok(out)
     }
 
+    /// A design height as the stock could hold it.
+    fn in_stock(&self, z: f64) -> f64 {
+        z.min(self.ceiling).max(self.bottom)
+    }
+
+    /// Column `(i, j)` and its neighbours, as places in the grid.
+    fn around(&self, i: usize, j: usize) -> Vec<usize> {
+        let mut out = Vec::with_capacity(9);
+        for dj in [-1_isize, 0, 1] {
+            for di in [-1_isize, 0, 1] {
+                if let (Some(a), Some(b)) = (i.checked_add_signed(di), j.checked_add_signed(dj))
+                    && a < self.nx
+                    && b < self.ny
+                {
+                    out.push(b * self.nx + a);
+                }
+            }
+        }
+        out
+    }
+
     /// The height of material left at `(x, y)` (design coordinates), if it is over the stock.
     pub fn height_at(&self, x: f64, y: f64) -> Option<f64> {
         let i = (x - self.x0) / self.cell;
@@ -585,16 +818,34 @@ impl Simulation {
     }
 }
 
+impl Piece {
+    /// The moment the sweep reaches `t` of the way along; its end, unless it is level.
+    fn moment(&self, t: f64) -> f64 {
+        if self.level { self.from + (self.to - self.from) * t } else { self.to }
+    }
+
+    /// The tip at that moment, at the height the sweep cuts.
+    fn tip(&self, t: f64) -> [f64; 3] {
+        let at = lerp(self.a, self.b, if self.level { t } else { 1.0 });
+        [at[0], at[1], self.a[2].min(self.b[2])]
+    }
+}
+
 /// `a` + (`b` − `a`)·`t`.
 fn lerp(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
 }
 
-fn distance_to_segment(x: [f64; 2], p: [f64; 2], q: [f64; 2]) -> f64 {
+/// How far along the segment `p`→`q` (0 to 1) its nearest point to `x` is.
+fn along(x: [f64; 2], p: [f64; 2], q: [f64; 2]) -> f64 {
     let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
     let len_sq = dx * dx + dy * dy;
-    let t = if len_sq > 0.0 { (((x[0] - p[0]) * dx + (x[1] - p[1]) * dy) / len_sq).clamp(0.0, 1.0) } else { 0.0 };
-    hypot(x[0] - (p[0] + dx * t), x[1] - (p[1] + dy * t))
+    if len_sq > 0.0 { (((x[0] - p[0]) * dx + (x[1] - p[1]) * dy) / len_sq).clamp(0.0, 1.0) } else { 0.0 }
+}
+
+fn distance_to_segment(x: [f64; 2], p: [f64; 2], q: [f64; 2]) -> f64 {
+    let t = along(x, p, q);
+    hypot(x[0] - (p[0] + (q[0] - p[0]) * t), x[1] - (p[1] + (q[1] - p[1]) * t))
 }
 
 /// The X range of the row at `y` within `r` of the segment `p`→`q` (a capsule, so one range).
@@ -831,6 +1082,61 @@ mod tests {
         half.run_to(total / 2.0);
         assert!((half.minutes() - total / 2.0).abs() < 1e-12);
         assert!(half.removed() > 0.0 && half.removed() < whole.removed());
+    }
+
+    #[test]
+    fn going_back_shows_what_replaying_to_there_shows() {
+        let t = tool(Shape::BallEndMill, 6.0, 20.0);
+        let mut moves = vec![rapid([5.0, 5.0, 12.0])];
+        for k in 0..40 {
+            let y = 3.0 + 0.35 * f64::from(k);
+            moves.push(feed([5.0, y, 7.0]));
+            moves.push(feed([35.0, y, 6.0]));
+        }
+        let mut sim = run(&t, &moves);
+        let total = sim.total_minutes();
+        assert!(sim.snapshots.len() > 10, "{}", sim.snapshots.len());
+        for share in [0.9, 0.31, 0.6, 0.0, 1.0, 0.02] {
+            sim.seek(total * share);
+            let mut plain = Simulation::new(&stock(), &[&t], &moves, 200_000).expect("simulates");
+            plain.run_to(total * share);
+            assert!((sim.minutes() - plain.minutes()).abs() < 1e-12);
+            assert!(sim.top.iter().zip(&plain.top).all(|(a, b)| (a - b).abs() < 1e-5), "at {share}");
+            assert!((sim.removed() - plain.removed()).abs() < 1e-6 * plain.removed().max(1.0));
+        }
+        sim.seek(f64::NAN);
+        assert_eq!(sim.minutes(), total, "not a number means the end");
+    }
+
+    #[test]
+    fn problems_are_timed_where_they_start() {
+        let t = tool(Shape::FlatEndMill, 2.0, 20.0);
+        let mut moves = groove(5.0);
+        // Back along y = 3 at the rapid rate, 1 mm into the stock.
+        moves.extend([rapid([39.0, 3.0, 15.0]), rapid([39.0, 3.0, 9.0]), rapid([1.0, 3.0, 9.0])]);
+        let sim = run(&t, &moves);
+        // Designed: the groove only 4 deep from x = 25 on.
+        let slot = |x: f64, y: f64| Some(if distance_to_segment([x, y], [5.0, 10.0], [35.0, 10.0]) > 1.0 || x > 25.0 { 6.0 } else { 5.0 });
+        let tops = design(&sim, 200, slot);
+        let found = sim.problems(200, &tops).expect("finds");
+        assert_eq!(found.len(), 2, "{found:?}");
+        let (gouge, crash) = (found[0], found[1]);
+        assert_eq!((gouge.kind, crash.kind), (WarningKind::Gouge, WarningKind::RapidIntoStock));
+        assert!((gouge.at[0] - 25.0).abs() < 0.5 && (gouge.depth - 1.0).abs() < 1e-3, "{gouge:?}");
+        assert!((crash.depth - 1.0).abs() < 1e-3, "{crash:?}");
+        // Replayed to the mark, the gouge is there; a little before it, it is not.
+        for (minutes, there) in [(gouge.minutes, true), (gouge.minutes - 0.002, false)] {
+            let mut at = sim.clone();
+            at.seek(minutes);
+            assert_eq!(at.check(200, &tops).expect("checks").gouge_area > 0.0, there);
+        }
+        let mut at = sim.clone();
+        at.seek(crash.minutes);
+        assert_eq!(at.warnings().1, 1, "replayed to the mark, the crash is reported");
+        // A clean job has none, and a design of the wrong size is refused.
+        let clean = run(&t, &groove(5.0));
+        assert!(clean.problems(200, &vec![Some(5.0); tops.len()]).expect("finds").is_empty());
+        assert!(clean.problems(200, &[]).is_err());
     }
 
     #[test]

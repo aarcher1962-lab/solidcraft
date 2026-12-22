@@ -148,6 +148,10 @@ pub(super) fn command_info(app: &SolveApp, command: &CommandSpec) -> CommandInfo
         return crate::timeline::playback_command_info(app, command);
     }
     let mut info = command.info(&app.session);
+    // Machining's Simulate swaps to Hide while a simulation shows.
+    if command.id == "machining.simulate" && crate::machining::simulating(app) {
+        info.label = "Hide";
+    }
     if info.enabled
         && super::active(app)
         && handled(command.id)

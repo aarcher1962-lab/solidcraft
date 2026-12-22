@@ -211,7 +211,11 @@ fn faces_of(kind: &Kind) -> Vec<FaceRef> {
     match kind {
         Kind::Drill(d) => d.faces.clone(),
         Kind::Contour(Contour { face, .. }) | Kind::Pocket(Pocket { face, .. }) | Kind::Adaptive(Adaptive { face, .. }) => {
-            if face.body.is_empty() { Vec::new() } else { vec![face.clone()] }
+            if face.body.is_empty() {
+                Vec::new()
+            } else {
+                vec![face.clone()]
+            }
         }
     }
 }

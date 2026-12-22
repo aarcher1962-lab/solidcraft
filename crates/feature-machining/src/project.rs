@@ -5,9 +5,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::operation::{Kind, MAX_OPERATIONS, Operation};
-use crate::setup::{Stock, WorkOrigin};
 #[cfg(test)]
 use crate::setup::StockPlace;
+use crate::setup::{Stock, WorkOrigin};
 use crate::tools::Tool;
 use crate::{MachiningError, Result};
 

@@ -1,31 +1,81 @@
 //! The Machining card's Simulation section, and the cut stock drawn in the viewport.
 //!
 //! `machining.simulate` replays the setup's posted program against its stock. The card asks it
-//! for a moment of the job (the slider, or Play moving through it) and keeps the answer: the
-//! stock's height map, where the cutter is, and any crash or rub it found. It also checks the
-//! stock against the design: columns cut into the part are drawn red, stock still standing above
-//! the part amber.
+//! for a moment of the job (the slider, or the shuttle buttons moving through it) and keeps the
+//! answer: the stock's height map, where the cutter is, and any crash or rub it found. It also
+//! checks the stock against the design: columns cut into the part are drawn red, stock still
+//! standing above the part amber. The slider has a red tick at each problem of the whole program.
+//! The stock, simulated or still a box, is green; [`Look`] says whether it shows and is solid.
 
 use egui::{Color32, Pos2, Shape};
 use serde_json::{Value, json};
+use solidcraft_feature_machining::Bounds;
 
+use crate::ui_kit::BackingTooltipExt as _;
 use crate::{SolveApp, ui_kit};
 
 /// Height-map columns asked for: detailed enough for a hobby router, quick to replay.
 const CELLS: u64 = 400_000;
 /// Columns along the drawing's longer side.
 const SIDE: u64 = 160;
-/// Seconds Play takes to run the whole program.
+/// Seconds Play takes to run the whole program at 1×.
 const PLAY_SECONDS: f64 = 30.0;
+/// The speeds offered, as multiples of that pace.
+const SPEEDS: [(f64, &str); 6] = [(0.5, "0.5×"), (1.0, "1×"), (1.5, "1.5×"), (2.0, "2×"), (5.0, "5×"), (10.0, "10×")];
+/// How many times faster than Play the two shuttle directions run.
+const SHUTTLE: f64 = 3.0;
+/// How near (points) the pointer must be to a problem's tick to land on it.
+const TICK_REACH: f32 = 5.0;
+/// How opaque a translucent stock is, and the marks on it (gouges, stock left).
+const STOCK_ALPHA: u8 = 120;
+const MARK_ALPHA: u8 = 215;
 /// Warnings listed in the card; the rest are counted.
 const LISTED: usize = 5;
+
+/// How the simulation is shown: kept while the app runs, whatever is simulated.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Look {
+    /// The chosen one of [`SPEEDS`].
+    speed: usize,
+    /// The stock is drawn.
+    show_stock: bool,
+    /// The part shows through it.
+    translucent: bool,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Self { speed: 1, show_stock: true, translucent: true }
+    }
+}
+
+/// Which way the shown moment is moving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Motion {
+    Still,
+    Play,
+    Rewind,
+    Forward,
+}
+
+impl Motion {
+    /// Times Play's pace, backwards when negative.
+    fn rate(self) -> f64 {
+        match self {
+            Self::Still => 0.0,
+            Self::Play => 1.0,
+            Self::Rewind => -SHUTTLE,
+            Self::Forward => SHUTTLE,
+        }
+    }
+}
 
 /// A simulation as the card keeps it.
 pub(super) struct SimView {
     pub setup: u32,
     /// The design (session and revision) it was made for.
     design: (u64, u64),
-    pub playing: bool,
+    motion: Motion,
     minutes: f64,
     total: f64,
     operation: String,
@@ -34,6 +84,8 @@ pub(super) struct SimView {
     removed: f64,
     warnings: Vec<([f64; 3], String)>,
     warning_count: usize,
+    /// The whole program's problems: when each starts (minutes) and what it is.
+    problems: Vec<(f64, String)>,
     map: Map,
     top: f64,
     bottom: f64,
@@ -69,8 +121,9 @@ struct Map {
 pub(super) enum SimAction {
     /// Simulate the setup up to a moment (minutes; `None` for the end).
     To(u32, Option<f64>),
-    Play(bool),
+    Move(Motion),
     Hide,
+    Look(Look),
 }
 
 /// The section's words, read once a frame.
@@ -79,9 +132,15 @@ pub(super) struct SimTexts {
     simulate: String,
     play: String,
     pause: String,
-    restart: String,
+    to_start: String,
+    rewind: String,
+    forward: String,
+    to_end: String,
     hide: String,
     time: String,
+    speed: String,
+    show_stock: String,
+    translucent: String,
     summary: String,
     no_problems: String,
     more: String,
@@ -98,9 +157,15 @@ impl SimTexts {
             simulate: tr!(app, "cmd.machining.simulate").to_string(),
             play: tr!(app, "ui.machining.play").to_string(),
             pause: tr!(app, "ui.machining.pause").to_string(),
-            restart: tr!(app, "ui.machining.restart").to_string(),
+            to_start: tr!(app, "ui.machining.to_start").to_string(),
+            rewind: tr!(app, "ui.machining.rewind").to_string(),
+            forward: tr!(app, "ui.machining.fast_forward").to_string(),
+            to_end: tr!(app, "ui.machining.to_end").to_string(),
             hide: tr!(app, "ui.machining.hide_simulation").to_string(),
             time: tr!(app, "ui.machining.time").to_string(),
+            speed: tr!(app, "ui.machining.speed").to_string(),
+            show_stock: tr!(app, "ui.machining.show_stock").to_string(),
+            translucent: tr!(app, "ui.machining.translucent_stock").to_string(),
             summary: tr!(app, "ui.machining.sim_summary", minutes = "{minutes}", total = "{total}", operation = "{operation}", removed = "{removed}")
                 .to_string(),
             no_problems: tr!(app, "ui.machining.no_problems").to_string(),
@@ -121,35 +186,46 @@ pub(super) fn forget_stale(app: &mut SolveApp, setup: Option<u32>) {
     }
 }
 
-/// While playing, moves on by the frame's time and asks for another frame.
+/// While it moves, goes on (or back) by the frame's time at the chosen speed and asks for
+/// another frame; it stops at either end.
 pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
-    let Some((setup, minutes, total)) = app.machining.sim.as_ref().filter(|s| s.playing).map(|s| (s.setup, s.minutes, s.total)) else {
+    let Some((setup, minutes, total, motion)) = app.machining.sim.as_ref().map(|s| (s.setup, s.minutes, s.total, s.motion)) else {
         return;
     };
+    if motion == Motion::Still {
+        return;
+    }
+    let speed = SPEEDS.get(app.machining.look.speed).map_or(1.0, |(x, _)| *x);
     let dt = f64::from(ctx.input(|i| i.stable_dt)).clamp(0.0, 0.1);
-    let next = (minutes + dt * total / PLAY_SECONDS).min(total);
+    let next = (minutes + dt * total / PLAY_SECONDS * speed * motion.rate()).clamp(0.0, total);
     run(app, setup, Some(next));
     if let Some(sim) = app.machining.sim.as_mut() {
-        if sim.minutes >= sim.total {
-            sim.playing = false;
+        let end = if motion == Motion::Rewind { next <= 0.0 } else { next >= total };
+        if end {
+            sim.motion = Motion::Still;
         } else {
             ctx.request_repaint();
         }
     }
 }
 
+/// Whether a simulation is showing, so the Simulate button hides it.
+pub(crate) fn showing(app: &SolveApp) -> bool {
+    app.machining.sim.is_some()
+}
+
 /// Runs `machining.simulate` for `setup` up to `minutes` and keeps the answer; a refusal is
 /// shown in the card and ends the simulation.
 pub(super) fn run(app: &mut SolveApp, setup: u32, minutes: Option<f64>) {
-    let mut params = json!({"setup": setup, "cells": CELLS, "side": SIDE, "check": true});
+    let mut params = json!({"setup": setup, "cells": CELLS, "side": SIDE, "check": true, "problems": true});
     if let (Some(m), Some(map)) = (minutes, params.as_object_mut()) {
         map.insert("minutes".into(), json!(m));
     }
-    let playing = app.machining.sim.as_ref().is_some_and(|s| s.playing);
+    let motion = app.machining.sim.as_ref().map_or(Motion::Still, |s| s.motion);
     match app.session.execute("machining.simulate", &params) {
         Ok(reply) => {
             let design = (app.session.uid, app.session.revision);
-            app.machining.sim = read(setup, design, playing, &reply);
+            app.machining.sim = read(setup, design, motion, &reply);
             app.machining.error = None;
         }
         Err(e) => {
@@ -162,7 +238,7 @@ pub(super) fn run(app: &mut SolveApp, setup: u32, minutes: Option<f64>) {
 }
 
 /// A `machining.simulate` reply as the card keeps it; `None` if it can't be read.
-fn read(setup: u32, design: (u64, u64), playing: bool, r: &Value) -> Option<SimView> {
+fn read(setup: u32, design: (u64, u64), motion: Motion, r: &Value) -> Option<SimView> {
     let num = |v: &Value| v.as_f64();
     let point = |v: &Value| serde_json::from_value::<[f64; 3]>(v.clone()).ok();
     let h = &r["heights"];
@@ -176,10 +252,14 @@ fn read(setup: u32, design: (u64, u64), playing: bool, r: &Value) -> Option<SimV
         .as_array()
         .map(|all| all.iter().filter_map(|w| Some((point(&w["at"])?, w["text"].as_str()?.to_string()))).collect())
         .unwrap_or_default();
+    let problems = r["problems"]
+        .as_array()
+        .map(|all| all.iter().filter_map(|w| Some((num(&w["minutes"])?, w["text"].as_str()?.to_string()))).collect())
+        .unwrap_or_default();
     Some(SimView {
         setup,
         design,
-        playing,
+        motion,
         minutes: num(&r["minutes"])?,
         total: num(&r["total_minutes"])?,
         operation: r["operation_name"].as_str().unwrap_or_default().to_string(),
@@ -188,6 +268,7 @@ fn read(setup: u32, design: (u64, u64), playing: bool, r: &Value) -> Option<SimV
         removed: num(&r["removed"]).unwrap_or(0.0),
         warnings,
         warning_count: r["warning_count"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0),
+        problems,
         map: Map { x0: num(&h["x0"])?, y0: num(&h["y0"])?, cell: num(&h["cell"])?, nx, ny, z },
         top: num(&r["stock_top"])?,
         bottom: num(&r["stock_bottom"])?,
@@ -210,42 +291,159 @@ fn read_check(c: &Value, columns: usize) -> Option<CheckView> {
     })
 }
 
-/// The Simulation section for `setup`.
-pub(super) fn fields(ui: &mut egui::Ui, text: &SimTexts, setup: u32, sim: Option<&SimView>, actions: &mut Vec<SimAction>) {
+/// The Simulation section for `setup`; `ready` when it has operations to simulate.
+pub(super) fn fields(ui: &mut egui::Ui, text: &SimTexts, setup: u32, ready: bool, look: Look, sim: Option<&SimView>, actions: &mut Vec<SimAction>) {
     ui_kit::text(ui, &text.heading, ui_kit::Text::Heading("machining_simulation"));
-    let Some(sim) = sim else {
-        if ui_kit::button(ui, text.simulate.as_str(), ui_kit::Button::Small).clicked() {
-            actions.push(SimAction::To(setup, None));
+    if ready {
+        // One button: Simulate, or Hide while a simulation shows.
+        let label = if sim.is_some() { &text.hide } else { &text.simulate };
+        if ui_kit::button(ui, label.as_str(), ui_kit::Button::Small).clicked() {
+            actions.push(if sim.is_some() { SimAction::Hide } else { SimAction::To(setup, None) });
         }
-        return;
-    };
+    }
+    let mut next = look;
+    ui_kit::checkbox(ui, &text.show_stock, &mut next.show_stock);
+    ui.add_enabled_ui(look.show_stock, |ui| ui_kit::checkbox(ui, &text.translucent, &mut next.translucent));
+    if let Some(sim) = sim {
+        time_slider(ui, text, setup, sim, actions);
+        shuttle(ui, text, setup, sim, actions);
+        let names = SPEEDS.map(|(_, name)| name);
+        ui_kit::row(ui, &text.speed, |ui| ui_kit::segmented(ui, &mut next.speed, &names, ui_kit::Segments { dense: true, ..Default::default() }));
+    }
+    if next != look {
+        actions.push(SimAction::Look(next));
+    }
+    if let Some(sim) = sim {
+        findings(ui, text, sim);
+    }
+}
+
+/// The slider through the program, with a red tick where each problem starts: a click on (or
+/// near) a tick goes exactly there, and hovering over it says what it is.
+fn time_slider(ui: &mut egui::Ui, text: &SimTexts, setup: u32, sim: &SimView, actions: &mut Vec<SimAction>) {
+    let t = solidcraft_theme::Tokens::get();
     let mut minutes = sim.minutes;
     let total = sim.total.max(1e-6);
-    let moved = ui_kit::row(ui, &text.time, |ui| {
-        ui_kit::slider(ui, &mut minutes, 0.0..=total, ui_kit::Slider { format: |v| format!("{v:.1} min"), ..Default::default() })
-    });
-    // Only a value the user moved counts: the slider can report a change while playing moves it.
-    if moved.changed() && (minutes - sim.minutes).abs() > total * 1e-6 {
-        actions.push(SimAction::Play(false));
-        actions.push(SimAction::To(setup, Some(minutes)));
+    let slider =
+        ui_kit::row(ui, &text.time, |ui| ui_kit::slider(ui, &mut minutes, 0.0..=total, ui_kit::Slider { show_value: false, ..Default::default() }));
+    // The thumb's centre runs between these, as egui's slider lays it out.
+    let track = slider.rect.x_range().shrink(slider.rect.height() / 2.5);
+    let x_of = |m: f64| egui::lerp(track, (m / total).clamp(0.0, 1.0) as f32);
+    let half = t.space_8;
+    for (at, _) in &sim.problems {
+        let x = x_of(*at);
+        ui.painter().vline(x, slider.rect.center().y - half..=slider.rect.center().y + half, egui::Stroke::new(t.space_2, t.error));
     }
-    ui.horizontal(|ui| {
-        let at_end = sim.minutes >= sim.total;
-        let (label, play) = if sim.playing { (&text.pause, false) } else { (&text.play, true) };
-        if ui_kit::button(ui, label.as_str(), ui_kit::Button::Small).clicked() {
-            if play && at_end {
-                actions.push(SimAction::To(setup, Some(0.0)));
-            }
-            actions.push(SimAction::Play(play));
+    let near = slider.hover_pos().or(slider.interact_pointer_pos()).and_then(|p| {
+        let reach = |m: f64| (x_of(m) - p.x).abs();
+        sim.problems.iter().filter(|(m, _)| reach(*m) <= TICK_REACH).min_by(|a, b| reach(a.0).total_cmp(&reach(b.0)))
+    });
+    if slider.changed() {
+        if let Some((at, _)) = near.filter(|_| slider.interact_pointer_pos().is_some()) {
+            minutes = *at;
         }
-        if ui_kit::button(ui, text.restart.as_str(), ui_kit::Button::Small).clicked() {
-            actions.push(SimAction::Play(false));
+        // Only a value the user moved counts: the slider can report a change while playing moves it.
+        if (minutes - sim.minutes).abs() > total * 1e-6 {
+            actions.push(SimAction::Move(Motion::Still));
+            actions.push(SimAction::To(setup, Some(minutes)));
+        }
+    }
+    if let Some((at, what)) = near {
+        slider.backing_on_hover_text(format!("{at:.1} min: {what}"));
+    }
+}
+
+/// The shuttle: to the start, rewind, play or pause, fast forward, to the end.
+fn shuttle(ui: &mut egui::Ui, text: &SimTexts, setup: u32, sim: &SimView, actions: &mut Vec<SimAction>) {
+    let (at_start, at_end) = (sim.minutes <= 0.0, sim.minutes >= sim.total);
+    ui.horizontal(|ui| {
+        if shuttle_button(ui, Glyph::ToStart, &text.to_start, false) {
+            actions.push(SimAction::Move(Motion::Still));
             actions.push(SimAction::To(setup, Some(0.0)));
         }
-        if ui_kit::button(ui, text.hide.as_str(), ui_kit::Button::Small).clicked() {
-            actions.push(SimAction::Hide);
+        // Pressing the way it already runs stops it.
+        let toggled = |way: Motion| if sim.motion == way { Motion::Still } else { way };
+        if shuttle_button(ui, Glyph::Rewind, &text.rewind, sim.motion == Motion::Rewind) && !at_start {
+            actions.push(SimAction::Move(toggled(Motion::Rewind)));
+        }
+        let moving = sim.motion != Motion::Still;
+        let (glyph, label) = if moving { (Glyph::Pause, &text.pause) } else { (Glyph::Play, &text.play) };
+        if shuttle_button(ui, glyph, label, sim.motion == Motion::Play) {
+            if !moving && at_end {
+                actions.push(SimAction::To(setup, Some(0.0)));
+            }
+            actions.push(SimAction::Move(if moving { Motion::Still } else { Motion::Play }));
+        }
+        if shuttle_button(ui, Glyph::Forward, &text.forward, sim.motion == Motion::Forward) && !at_end {
+            actions.push(SimAction::Move(toggled(Motion::Forward)));
+        }
+        if shuttle_button(ui, Glyph::ToEnd, &text.to_end, false) {
+            actions.push(SimAction::Move(Motion::Still));
+            actions.push(SimAction::To(setup, None));
         }
     });
+}
+
+/// A shuttle button's symbol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Glyph {
+    ToStart,
+    Rewind,
+    Play,
+    Pause,
+    Forward,
+    ToEnd,
+}
+
+/// One shuttle button, `label` its tooltip and accessible name; returns whether it was clicked.
+fn shuttle_button(ui: &mut egui::Ui, glyph: Glyph, label: &str, on: bool) -> bool {
+    let t = solidcraft_theme::Tokens::get();
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(t.control_height * 1.4, t.control_height), egui::Sense::click());
+    crate::scenario::publish_target(&format!("dialog:shuttle:{glyph:?}"), rect);
+    let fill = if response.hovered() { t.hover } else { t.control_fill };
+    ui.painter().rect(rect, t.control_radius, fill, egui::Stroke::new(1.0, if on { t.accent } else { t.control_border }), egui::StrokeKind::Inside);
+    let ink = if on { t.accent } else { t.icon };
+    let c = rect.center();
+    let (w, h) = (t.space_8, t.space_4 + t.space_2);
+    // A triangle pointing right (`way` 1) or left (-1), its flat side `x` from the middle.
+    let arrow = |x: f32, way: f32| {
+        let points = vec![c + egui::vec2(x, -h), c + egui::vec2(x + w * way, 0.0), c + egui::vec2(x, h)];
+        ui.painter().add(Shape::convex_polygon(points, ink, egui::Stroke::NONE));
+    };
+    let bar = |x: f32| {
+        ui.painter().rect_filled(egui::Rect::from_center_size(c + egui::vec2(x, 0.0), egui::vec2(t.space_3, h * 2.0)), 0.0, ink);
+    };
+    match glyph {
+        Glyph::ToStart => {
+            bar(-w * 0.6);
+            arrow(w * 0.7, -1.0);
+        }
+        Glyph::Rewind => {
+            arrow(0.0, -1.0);
+            arrow(w, -1.0);
+        }
+        Glyph::Play => arrow(-w * 0.4, 1.0),
+        Glyph::Pause => {
+            bar(-t.space_3);
+            bar(t.space_3);
+        }
+        Glyph::Forward => {
+            arrow(-w, 1.0);
+            arrow(0.0, 1.0);
+        }
+        Glyph::ToEnd => {
+            arrow(-w * 0.7, 1.0);
+            bar(w * 0.6);
+        }
+    }
+    let clicked = response.clicked();
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_text(label);
+    clicked
+}
+
+/// Where the simulation is and what it has found so far.
+fn findings(ui: &mut egui::Ui, text: &SimTexts, sim: &SimView) {
     let summary = text
         .summary
         .replace("{minutes}", &format!("{:.1}", sim.minutes))
@@ -283,55 +481,127 @@ pub(super) fn apply(app: &mut SolveApp, actions: Vec<SimAction>) {
     for action in actions {
         match action {
             SimAction::To(setup, minutes) => run(app, setup, minutes),
-            SimAction::Play(on) => {
+            SimAction::Move(motion) => {
                 if let Some(sim) = app.machining.sim.as_mut() {
-                    sim.playing = on;
+                    sim.motion = motion;
                 }
             }
+            SimAction::Look(look) => app.machining.look = look,
             SimAction::Hide => app.machining.sim = None,
         }
     }
 }
 
-/// Draws the stock as cut so far, the cutter, and where each problem was. Columns are drawn
-/// farthest first, so nearer ones cover them (a height map needs no depth buffer).
-pub(super) fn paint(sim: &SimView, painter: &egui::Painter, proj: &crate::viewport::Proj) {
+/// `a` with a share `k` of `b` in it.
+fn mix(a: Color32, b: Color32, k: f32) -> Color32 {
+    let m = |x: u8, y: u8| (f32::from(x) * (1.0 - k) + f32::from(y) * k) as u8;
+    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+}
+
+/// `c` on a face with normal `n`, lit from the eye (`back` points to it): one turned away is
+/// darker. `alpha` 255 is solid.
+fn shaded(c: Color32, n: [f64; 3], back: [f64; 3], alpha: u8) -> Color32 {
+    let k = (0.5 + 0.5 * (n[0] * back[0] + n[1] * back[1] + n[2] * back[2]).abs()) as f32;
+    let dim = |v: u8| (f32::from(v) * k) as u8;
+    Color32::from_rgba_unmultiplied(dim(c.r()), dim(c.g()), dim(c.b()), alpha)
+}
+
+/// Adds the face with these corners to `mesh`; one with a corner behind the eye is left out.
+fn add_face(mesh: &mut egui::Mesh, proj: &crate::viewport::Proj, corners: [[f64; 3]; 4], colour: Color32) {
+    let mut on_screen = [Pos2::ZERO; 4];
+    for (out, c) in on_screen.iter_mut().zip(corners) {
+        match proj.on_screen_at(c) {
+            Some(p) => *out = p,
+            None => return,
+        }
+    }
+    let base = mesh.vertices.len() as u32;
+    for p in on_screen {
+        mesh.colored_vertex(p, colour);
+    }
+    mesh.add_triangle(base, base + 1, base + 2);
+    mesh.add_triangle(base, base + 2, base + 3);
+}
+
+/// Draws the whole stock box, green, as [`Look`] says: the faces towards the eye, then the edges.
+pub(super) fn paint_box(look: Look, stock: &Bounds, painter: &egui::Painter, proj: &crate::viewport::Proj) {
+    if !look.show_stock {
+        return;
+    }
+    let green = solidcraft_theme::Tokens::get().sel_face_kept;
+    let b = proj.cam.basis().2;
+    let back = [b.x, b.y, b.z];
+    let e = proj.cam.eye();
+    let eye = [e.x, e.y, e.z];
+    let alpha = if look.translucent { STOCK_ALPHA } else { 255 };
+    let mut mesh = egui::Mesh::default();
+    for axis in 0..3 {
+        for (far, side) in [(false, -1.0), (true, 1.0)] {
+            let at = if far { stock.max[axis] } else { stock.min[axis] };
+            let faces_eye = if proj.cam.fov > 0.0 { (eye[axis] - at) * side > 0.0 } else { back[axis] * side > 0.0 };
+            if !faces_eye {
+                continue;
+            }
+            let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+            let corner = |high_u: bool, high_v: bool| {
+                let mut p = [at; 3];
+                p[u] = if high_u { stock.max[u] } else { stock.min[u] };
+                p[v] = if high_v { stock.max[v] } else { stock.min[v] };
+                p
+            };
+            let mut n = [0.0; 3];
+            n[axis] = side;
+            add_face(
+                &mut mesh,
+                proj,
+                [corner(false, false), corner(true, false), corner(true, true), corner(false, true)],
+                shaded(green, n, back, alpha),
+            );
+        }
+    }
+    painter.add(Shape::mesh(mesh));
+    paint_edges(look, stock, painter, proj);
+}
+
+/// The stock box's edges, a darker green.
+pub(super) fn paint_edges(look: Look, stock: &Bounds, painter: &egui::Painter, proj: &crate::viewport::Proj) {
+    if !look.show_stock {
+        return;
+    }
+    let edge = egui::Stroke::new(1.25, mix(solidcraft_theme::Tokens::get().sel_face_kept, Color32::BLACK, 0.35));
+    for (a, b) in stock.edges() {
+        if let (Some(a), Some(b)) = (proj.on_screen_at(a), proj.on_screen_at(b)) {
+            painter.line_segment([a, b], edge);
+        }
+    }
+}
+
+/// Draws the stock as cut so far (when [`Look`] shows it), the cutter, and where each problem was.
+pub(super) fn paint(sim: &SimView, look: Look, painter: &egui::Painter, proj: &crate::viewport::Proj) {
+    if look.show_stock {
+        paint_stock(sim, look, painter, proj);
+    }
+    paint_cutter(sim, painter, proj);
+}
+
+/// The stock as cut so far. Columns are drawn farthest first, so nearer ones cover them (a height
+/// map needs no depth buffer).
+fn paint_stock(sim: &SimView, look: Look, painter: &egui::Painter, proj: &crate::viewport::Proj) {
     let t = solidcraft_theme::Tokens::get();
     let m = &sim.map;
     let back = proj.cam.basis().2;
-    // Faces lit from the eye: those turned away are darker.
-    let shade = |c: Color32, n: [f64; 3]| {
-        let k = (0.5 + 0.5 * (n[0] * back.x + n[1] * back.y + n[2] * back.z).abs()) as f32;
-        Color32::from_rgb((f32::from(c.r()) * k) as u8, (f32::from(c.g()) * k) as u8, (f32::from(c.b()) * k) as u8)
-    };
-    // Stock is the body colour; what the cutter has cut is tinted towards the cut colour.
-    let mix = |a: Color32, b: Color32, k: f32| {
-        let m = |x: u8, y: u8| (f32::from(x) * (1.0 - k) + f32::from(y) * k) as u8;
-        Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
-    };
-    let stock = t.body;
-    let cut = mix(t.body, t.preview_cut, 0.45);
-    let gouge = mix(t.body, t.error, 0.85);
-    let left = mix(t.body, t.warning, 0.7);
+    let (alpha, mark_alpha) = if look.translucent { (STOCK_ALPHA, MARK_ALPHA) } else { (255, 255) };
+    let shade = |c: Color32, n: [f64; 3], alpha: u8| shaded(c, n, [back.x, back.y, back.z], alpha);
+    // Stock is green; what the cutter has cut is a paler green.
+    let stock = t.sel_face_kept;
+    let cut = mix(stock, Color32::WHITE, 0.4);
+    let gouge = mix(stock, t.error, 0.9);
+    let left = mix(stock, t.warning, 0.8);
     let class = |i: usize, j: usize| sim.check.as_ref().and_then(|c| c.class.get(j * m.nx + i).copied()).unwrap_or(0);
     let uncut = (sim.top - 1e-3) as f32;
     let height = |i: usize, j: usize| m.z.get(j * m.nx + i).copied().filter(|z| z.is_finite()).map_or(sim.bottom, f64::from);
     let mut mesh = egui::Mesh::default();
-    let mut quad = |corners: [[f64; 3]; 4], colour: Color32| {
-        let mut on_screen = [Pos2::ZERO; 4];
-        for (out, c) in on_screen.iter_mut().zip(corners) {
-            match proj.on_screen_at(c) {
-                Some(p) => *out = p,
-                None => return,
-            }
-        }
-        let base = mesh.vertices.len() as u32;
-        for p in on_screen {
-            mesh.colored_vertex(p, colour);
-        }
-        mesh.add_triangle(base, base + 1, base + 2);
-        mesh.add_triangle(base, base + 2, base + 3);
-    };
+    let mut quad = |corners: [[f64; 3]; 4], colour: Color32| add_face(&mut mesh, proj, corners, colour);
     // Farthest first. A column can only hide those farther from the eye along both X and Y, so
     // drawing by that distance (in columns, summed over X and Y) never draws one over a column
     // in front of it. Under perspective that is from the eye's own spot; looking along a
@@ -361,7 +631,7 @@ pub(super) fn paint(sim: &SimView, painter: &egui::Painter, proj: &crate::viewpo
             let n = [if plus_x(i) { 1.0 } else { -1.0 }, 0.0, 0.0];
             // The stock's own outside stays stock-coloured; walls the cutter left are cut.
             let colour = if toward_x.is_some() { cut } else { stock };
-            quad([[x_face, ya, below], [x_face, yb, below], [x_face, yb, h], [x_face, ya, h]], shade(colour, n));
+            quad([[x_face, ya, below], [x_face, yb, below], [x_face, yb, h], [x_face, ya, h]], shade(colour, n, alpha));
         }
         let toward_y = if plus_y(j) { (j + 1 < m.ny).then(|| height(i, j + 1)) } else { j.checked_sub(1).map(|n| height(i, n)) };
         let y_face = if plus_y(j) { yb } else { ya };
@@ -369,19 +639,23 @@ pub(super) fn paint(sim: &SimView, painter: &egui::Painter, proj: &crate::viewpo
         if h > below + 1e-4 {
             let n = [0.0, if plus_y(j) { 1.0 } else { -1.0 }, 0.0];
             let colour = if toward_y.is_some() { cut } else { stock };
-            quad([[xa, y_face, below], [xb, y_face, below], [xb, y_face, h], [xa, y_face, h]], shade(colour, n));
+            quad([[xa, y_face, below], [xb, y_face, below], [xb, y_face, h], [xa, y_face, h]], shade(colour, n, alpha));
         }
-        let colour = match class(i, j) {
-            GOUGE => gouge,
-            LEFT => left,
-            _ if (h as f32) >= uncut => stock,
-            _ => cut,
+        let (colour, alpha) = match class(i, j) {
+            GOUGE => (gouge, mark_alpha),
+            LEFT => (left, alpha),
+            _ if (h as f32) >= uncut => (stock, alpha),
+            _ => (cut, alpha),
         };
-        quad([[xa, ya, h], [xb, ya, h], [xb, yb, h], [xa, yb, h]], shade(colour, [0.0, 0.0, 1.0]));
+        quad([[xa, ya, h], [xb, ya, h], [xb, yb, h], [xa, yb, h]], shade(colour, [0.0, 0.0, 1.0], alpha));
     }
     painter.add(Shape::mesh(mesh));
+}
 
-    // The cutter: its outline at the tip and a little above, joined at the sides.
+/// The cutter (its outline at the tip and a little above, joined at the sides) and a cross where
+/// the tip was at each problem so far.
+fn paint_cutter(sim: &SimView, painter: &egui::Painter, proj: &crate::viewport::Proj) {
+    let t = solidcraft_theme::Tokens::get();
     let [x, y, z] = sim.position;
     let r = sim.radius.max(0.1);
     let stroke = egui::Stroke::new(1.5, t.accent);
