@@ -4,7 +4,7 @@
 //! for a moment of the job (the slider, or the shuttle buttons moving through it) and keeps the
 //! answer: the stock's height map, where the cutter is, and any crash or rub it found. It also
 //! checks the stock against the design: columns cut into the part are drawn red, stock still
-//! standing above the part amber. The slider has a red tick at each problem of the whole program.
+//! standing above the part when the program ends amber. The slider has a red tick at each problem of the whole program.
 //! The stock, simulated or still a box, is green; [`Look`] says whether it shows and is solid.
 
 use egui::{Color32, Pos2, Shape};
@@ -82,10 +82,10 @@ pub(super) struct SimView {
     position: [f64; 3],
     radius: f64,
     removed: f64,
-    warnings: Vec<([f64; 3], String)>,
+    warnings: Vec<String>,
     warning_count: usize,
-    /// The whole program's problems: when each starts (minutes) and what it is.
-    problems: Vec<(f64, String)>,
+    /// The whole program's problems: when each starts (minutes), where the tip is and what it is.
+    problems: Vec<(f64, [f64; 3], String)>,
     map: Map,
     top: f64,
     bottom: f64,
@@ -248,13 +248,10 @@ fn read(setup: u32, design: (u64, u64), motion: Motion, r: &Value) -> Option<Sim
     if z.len() != nx.checked_mul(ny)? {
         return None;
     }
-    let warnings = r["warnings"]
-        .as_array()
-        .map(|all| all.iter().filter_map(|w| Some((point(&w["at"])?, w["text"].as_str()?.to_string()))).collect())
-        .unwrap_or_default();
+    let warnings = r["warnings"].as_array().map(|all| all.iter().filter_map(|w| Some(w["text"].as_str()?.to_string())).collect()).unwrap_or_default();
     let problems = r["problems"]
         .as_array()
-        .map(|all| all.iter().filter_map(|w| Some((num(&w["minutes"])?, w["text"].as_str()?.to_string()))).collect())
+        .map(|all| all.iter().filter_map(|w| Some((num(&w["minutes"])?, point(&w["at"])?, w["text"].as_str()?.to_string()))).collect())
         .unwrap_or_default();
     Some(SimView {
         setup,
@@ -330,16 +327,16 @@ fn time_slider(ui: &mut egui::Ui, text: &SimTexts, setup: u32, sim: &SimView, ac
     let track = slider.rect.x_range().shrink(slider.rect.height() / 2.5);
     let x_of = |m: f64| egui::lerp(track, (m / total).clamp(0.0, 1.0) as f32);
     let half = t.space_8;
-    for (at, _) in &sim.problems {
+    for (at, ..) in &sim.problems {
         let x = x_of(*at);
         ui.painter().vline(x, slider.rect.center().y - half..=slider.rect.center().y + half, egui::Stroke::new(t.space_2, t.error));
     }
     let near = slider.hover_pos().or(slider.interact_pointer_pos()).and_then(|p| {
         let reach = |m: f64| (x_of(m) - p.x).abs();
-        sim.problems.iter().filter(|(m, _)| reach(*m) <= TICK_REACH).min_by(|a, b| reach(a.0).total_cmp(&reach(b.0)))
+        sim.problems.iter().filter(|(m, ..)| reach(*m) <= TICK_REACH).min_by(|a, b| reach(a.0).total_cmp(&reach(b.0)))
     });
     if slider.changed() {
-        if let Some((at, _)) = near.filter(|_| slider.interact_pointer_pos().is_some()) {
+        if let Some((at, ..)) = near.filter(|_| slider.interact_pointer_pos().is_some()) {
             minutes = *at;
         }
         // Only a value the user moved counts: the slider can report a change while playing moves it.
@@ -348,7 +345,7 @@ fn time_slider(ui: &mut egui::Ui, text: &SimTexts, setup: u32, sim: &SimView, ac
             actions.push(SimAction::To(setup, Some(minutes)));
         }
     }
-    if let Some((at, what)) = near {
+    if let Some((at, _, what)) = near {
         slider.backing_on_hover_text(format!("{at:.1} min: {what}"));
     }
 }
@@ -454,7 +451,7 @@ fn findings(ui: &mut egui::Ui, text: &SimTexts, sim: &SimView) {
     if sim.warning_count == 0 {
         ui_kit::text(ui, &text.no_problems, ui_kit::Text::Note("machining_sim_ok"));
     }
-    for (_, warning) in sim.warnings.iter().take(LISTED) {
+    for warning in sim.warnings.iter().take(LISTED) {
         ui_kit::text(ui, warning, ui_kit::Text::Error("machining_sim_warning"));
     }
     if sim.warning_count > LISTED {
@@ -599,6 +596,7 @@ fn paint_stock(sim: &SimView, look: Look, painter: &egui::Painter, proj: &crate:
     let left = mix(stock, t.warning, 0.8);
     let class = |i: usize, j: usize| sim.check.as_ref().and_then(|c| c.class.get(j * m.nx + i).copied()).unwrap_or(0);
     let uncut = (sim.top - 1e-3) as f32;
+    let finished = sim.minutes >= sim.total;
     let height = |i: usize, j: usize| m.z.get(j * m.nx + i).copied().filter(|z| z.is_finite()).map_or(sim.bottom, f64::from);
     let mut mesh = egui::Mesh::default();
     let mut quad = |corners: [[f64; 3]; 4], colour: Color32| add_face(&mut mesh, proj, corners, colour);
@@ -643,7 +641,8 @@ fn paint_stock(sim: &SimView, look: Look, painter: &egui::Painter, proj: &crate:
         }
         let (colour, alpha) = match class(i, j) {
             GOUGE => (gouge, mark_alpha),
-            LEFT => (left, alpha),
+            // Part way through, stock is still to be cut: what is left counts once the job is done.
+            LEFT if finished => (left, alpha),
             _ if (h as f32) >= uncut => (stock, alpha),
             _ => (cut, alpha),
         };
@@ -678,7 +677,7 @@ fn paint_cutter(sim: &SimView, painter: &egui::Painter, proj: &crate::viewport::
     }
     // Each problem: a cross where the tip was.
     let cross = egui::Stroke::new(2.0, t.error);
-    for (at, _) in &sim.warnings {
+    for (_, at, _) in sim.problems.iter().filter(|(minutes, ..)| *minutes <= sim.minutes + 1e-6) {
         if let Some(p) = proj.on_screen_at(*at) {
             painter.line_segment([p + egui::vec2(-6.0, -6.0), p + egui::vec2(6.0, 6.0)], cross);
             painter.line_segment([p + egui::vec2(-6.0, 6.0), p + egui::vec2(6.0, -6.0)], cross);
