@@ -23,12 +23,15 @@ pub mod toolpath;
 pub mod tools;
 
 pub use array::{Array, Layout};
-pub use operation::{Adaptive, Contour, Direction, Drill, FaceRef, Kind, Operation, Pocket, Side, StepMode, Stepdown, Tabs};
-pub use profile::{Hole, Profile, Vertex};
+pub use operation::{
+    Adaptive, Bore, Chamfer, Circular, Contour, Direction, Drill, EdgeRef, Engrave, FaceArea, FaceRef, Facing, KIND_IDS, Kind, Operation, Picks,
+    Pocket, Side, Slot, StepMode, Stepdown, Tabs, Thread, Trace,
+};
+pub use profile::{Hole, Profile, Run, RunPoint, Vertex};
 pub use project::{FORMAT, MAX_SIDECAR_BYTES, ProgramOptions, Project, Setup, legacy_sidecar_path, sidecar_path};
 pub use setup::{AxisPlace, Bounds, Offsets, OriginCorner, OriginFrom, OriginHeight, Position, Side3, Stock, StockPlace, Turn, WorkOrigin, to_work};
 pub use toolpath::{Move, Toolpath};
-pub use tools::{Cutting, Library, Shape, Tool};
+pub use tools::{Cutting, Library, Shape, Tool, Units};
 
 /// Why a machining command refused something. The message is for people; programs match on the variant.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]

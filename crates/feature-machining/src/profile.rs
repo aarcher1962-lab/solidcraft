@@ -30,6 +30,12 @@ pub struct Profile {
 }
 
 impl Profile {
+    /// The rectangle round it: its lowest X and Y, and its highest.
+    pub fn bounds(&self) -> Option<([f64; 2], [f64; 2])> {
+        let b = self.pline().extents()?;
+        Some(([b.min_x, b.min_y], [b.max_x, b.max_y]))
+    }
+
     /// Refuses an outline that is too small, too big, not finite, or encloses no area.
     pub fn validate(&self) -> Result<()> {
         if !self.z.is_finite() || self.z.abs() > MAX_COORD {
@@ -75,6 +81,72 @@ impl Profile {
             p.invert_direction_mut();
         }
         p
+    }
+}
+
+/// A point of a [`Run`], and the bulge of the piece that starts there (0 for a straight one).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RunPoint {
+    pub at: [f64; 3],
+    pub bulge: f64,
+}
+
+/// Edges followed one after the other, with the material on the left (seen from above) where they
+/// bound a flat face.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Run {
+    pub points: Vec<RunPoint>,
+    /// The last point joins the first.
+    pub closed: bool,
+    /// How far down the design's own chamfer goes from here (mm); 0 for a sharp edge.
+    #[serde(default)]
+    pub chamfer: f64,
+    /// How far out that chamfer goes for each mm down (1 at 45°).
+    #[serde(default)]
+    pub chamfer_slope: f64,
+    /// Which side the material is on is known, so it can be followed to one side.
+    #[serde(default)]
+    pub sided: bool,
+}
+
+impl Run {
+    /// Refuses a run that is too short, too long or not usable numbers.
+    pub fn validate(&self) -> Result<()> {
+        let bad = |p: &RunPoint| !(p.at.iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD) && p.bulge.is_finite() && p.bulge.abs() <= 1e6);
+        if self.points.len() < 2 || self.points.len() > MAX_VERTICES || self.points.iter().any(bad) || !self.chamfer.is_finite() {
+            return Err(MachiningError::Invalid("an edge to follow can't be used: it has no length, or a point out of range".into()));
+        }
+        Ok(())
+    }
+
+    /// The same places followed the other way.
+    #[must_use]
+    pub fn reversed(&self) -> Run {
+        // Each piece's bulge belongs to the point it starts from, which is its other end now.
+        let mut points: Vec<RunPoint> = Vec::with_capacity(self.points.len());
+        let before = |i: usize| match i.checked_sub(1) {
+            Some(j) => self.points.get(j),
+            None if self.closed => self.points.last(),
+            None => None,
+        };
+        for (i, p) in self.points.iter().enumerate().rev() {
+            points.push(RunPoint { at: p.at, bulge: before(i).map_or(0.0, |b| -b.bulge) });
+        }
+        Run { points, ..*self }
+    }
+
+    /// Its height, when it is all at one.
+    pub fn level(&self) -> Option<f64> {
+        let z = self.points.first()?.at[2];
+        self.points.iter().all(|p| (p.at[2] - z).abs() < 1e-4).then_some(z)
+    }
+
+    pub(crate) fn pline(&self) -> Polyline<f64> {
+        let mut out = Polyline::with_capacity(self.points.len(), self.closed);
+        for p in &self.points {
+            out.add(p.at[0], p.at[1], p.bulge);
+        }
+        out
     }
 }
 

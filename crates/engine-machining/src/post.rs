@@ -8,7 +8,7 @@ use serde_json::Value;
 use solidcraft_engine::params::bad;
 use solidcraft_engine::{Result, Session};
 use solidcraft_feature_machining::post::{self, PostInput, PostOperation, Program};
-use solidcraft_feature_machining::{Layout, Move, Operation, OriginCorner, OriginFrom, OriginHeight, Setup, Toolpath, Turn, WorkOrigin};
+use solidcraft_feature_machining::{Kind, Layout, Move, Operation, OriginCorner, OriginFrom, OriginHeight, Setup, Toolpath, Turn, WorkOrigin};
 
 use crate::{ops, parts, reply, store};
 
@@ -160,6 +160,10 @@ fn moved(path: &Toolpath, by: [f64; 2]) -> Toolpath {
 
 /// Why `path`, `op`'s, would cut into a neighbouring part of the array, if it would.
 pub(crate) fn too_close(layout: &Layout, op: &Operation, path: &Toolpath) -> Option<String> {
+    // Facing levels the parts together: running on over the next one is what it is for.
+    if matches!(op.kind, Kind::Face(_)) {
+        return None;
+    }
     let (axis, need) = layout.too_close(path, op.tool.diameter)?;
     // Rounded up, so that a gap of what it says is enough.
     let need = ((need - 1e-6) * 100.0).ceil() / 100.0;
@@ -178,16 +182,20 @@ pub(crate) fn program(s: &mut Session, cmd: &str, setup: u32, every_part: bool) 
     let layout = parts(s).layout(&setup).map_err(|e| bad(cmd, format!("the setup's stock can't be placed: {e}")))?;
     let stock = layout.stock;
     let origin = setup.origin.point(&stock, layout.part);
+    // One part alone is cut from its own share of the stock.
+    let block = if every_part { stock } else { layout.first_block() };
     let mut paths = Vec::with_capacity(setup.operations.len());
     let mut safe_z = stock.max[2];
     for op in &setup.operations {
         safe_z = safe_z.max(stock.max[2] + op.kind.clearance());
-        paths.push(ops::compute(s, cmd, op, stock.max[2])?);
+        paths.push(ops::compute(s, cmd, op, &block)?);
     }
     let too_close = setup.operations.iter().zip(&paths).find_map(|(op, path)| too_close(&layout, op, path));
     let offsets = if every_part { layout.offsets() } else { vec![[0.0; 2]] };
-    let moves: usize = paths.iter().map(|p| p.moves.len()).sum();
-    if moves.saturating_mul(offsets.len()) > MAX_PROGRAM_MOVES {
+    // Facing the whole stock is done once for every part.
+    let times = |op: &Operation| if op.kind.whole_stock() { 1 } else { offsets.len() };
+    let moves = setup.operations.iter().zip(&paths).fold(0_usize, |n, (op, p)| n.saturating_add(p.moves.len().saturating_mul(times(op))));
+    if moves > MAX_PROGRAM_MOVES {
         return Err(bad(cmd, format!("a program for all {} parts would be too long: lay out fewer parts", offsets.len())));
     }
     // Every part's share of an operation before the next operation, so the cutter is changed least.
@@ -197,8 +205,8 @@ pub(crate) fn program(s: &mut Session, cmd: &str, setup: u32, every_part: bool) 
         .zip(&paths)
         .enumerate()
         .flat_map(|(i, (op, path))| {
-            let many = offsets.len() > 1;
-            offsets.iter().enumerate().map(move |(n, by)| {
+            let many = times(op) > 1;
+            offsets.iter().take(times(op)).enumerate().map(move |(n, by)| {
                 let name = if many { format!("{} part {}", op.name, n + 1) } else { op.name.clone() };
                 (i, name, moved(path, *by))
             })
@@ -253,7 +261,9 @@ pub(crate) fn post(s: &mut Session, p: &Value) -> Result<Value> {
             parts: layout.parts(),
             too_close,
             tool_changes: program.tool_changes,
-            minutes: paths.iter().map(|p| p.minutes).sum::<f64>() * f64::from(layout.parts()),
+            minutes: (setup.operations.iter().zip(&paths))
+                .map(|(op, p)| p.minutes * if op.kind.whole_stock() { 1.0 } else { f64::from(layout.parts()) })
+                .sum(),
             text: params.text.then_some(program.text),
         },
     )

@@ -2,13 +2,13 @@
 //! The library itself is the engine's (`machining.tools.*`), kept per user.
 
 use serde_json::{Value, json};
-use solidcraft_feature_machining::tools::{Shape, Tool};
+use solidcraft_feature_machining::tools::{Shape, Tool, Units};
 
-use super::numeric;
+use super::{figures, numeric};
 use crate::{SolveApp, ui_kit};
 
 /// The shapes in the order the card lists them, with the kind `machining.tools.add` takes.
-const KINDS: [&str; 4] = ["flat_end_mill", "ball_end_mill", "v_bit", "drill"];
+const KINDS: [&str; 5] = ["flat_end_mill", "ball_end_mill", "v_bit", "drill", "thread_mill"];
 
 /// The card's state.
 #[derive(Default)]
@@ -21,6 +21,8 @@ pub struct ToolsCard {
     draft: Option<Tool>,
     /// The name being typed, sent on Enter.
     name: Option<(u32, String)>,
+    /// The part of the tool whose row the pointer is over: bright in the picture.
+    lit: Option<figures::Part>,
 }
 
 /// The tools in a report (each without its reported chip load); one the card can't read is left out.
@@ -42,9 +44,55 @@ fn tools(report: &Value) -> Vec<Tool> {
         .unwrap_or_default()
 }
 
-/// The library's tools as `(id, name)`, read from the engine the first time they are wanted.
-pub(super) fn library(app: &mut SolveApp) -> Vec<(u32, String)> {
-    library_tools(app).into_iter().map(|t| (t.id, t.name)).collect()
+/// A round button of a group of which one is chosen, with its label.
+fn radio(ui: &mut egui::Ui, label: &str, on: bool) -> egui::Response {
+    let t = solidcraft_theme::Tokens::get();
+    let font = egui::FontId::proportional(t.font_label);
+    let text = ui.painter().layout_no_wrap(label.to_string(), font, t.form_ink);
+    let dot = t.space_16;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(dot + t.space_6 + text.size().x, t.control_height), egui::Sense::click());
+    crate::scenario::publish_target(&format!("dialog:radio:{label}"), rect);
+    let centre = egui::pos2(rect.left() + dot / 2.0, rect.center().y);
+    let r = dot / 2.0 - 1.0;
+    let fill = if response.hovered() { t.hover } else { t.control_fill };
+    ui.painter().circle(centre, r, fill, egui::Stroke::new(1.5, if on { t.form_primary } else { t.control_border }));
+    if on {
+        ui.painter().circle_filled(centre, r * 0.55, t.form_primary);
+    }
+    ui.painter().galley(egui::pos2(rect.left() + dot + t.space_6, rect.center().y - text.size().y / 2.0), text, t.form_ink);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), on, label));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// The two buttons that choose metric or imperial tools; whether the choice changed.
+pub(super) fn units_row(ui: &mut egui::Ui, units: &mut Units) -> bool {
+    let before = *units;
+    ui_kit::row(ui, tr!("ui.machining.tool_units"), |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = solidcraft_theme::Tokens::get().space_16;
+            for (label, one) in [(tr!("ui.machining.metric"), Units::Metric), (tr!("ui.machining.imperial"), Units::Imperial)] {
+                if radio(ui, label, *units == one).clicked() {
+                    *units = one;
+                }
+            }
+        });
+    });
+    *units != before
+}
+
+/// The tool drop-down, `listed` in the library's order; whether another was picked. Each row
+/// shows its tool's picture while the pointer is over it.
+pub(super) fn tool_row(ui: &mut egui::Ui, label: &str, id: &str, index: &mut usize, listed: &[&Tool]) -> bool {
+    let names: Vec<&str> = listed.iter().map(|t| t.name.as_str()).collect();
+    let picked = ui_kit::row(ui, label, |ui| {
+        ui_kit::dropdown_previews(ui, id, index, &names, |ui, i| {
+            if let Some(t) = listed.get(i) {
+                ui.set_max_width(230.0);
+                figures::tool(ui, t, None);
+            }
+        })
+    });
+    picked.changed()
 }
 
 /// The library's tools in full, read from the engine the first time they are wanted.
@@ -54,7 +102,9 @@ pub(super) fn library_tools(app: &mut SolveApp) -> Vec<Tool> {
     {
         app.machining.tools.report = Some(reply.get("library").cloned().unwrap_or(reply));
     }
-    app.machining.tools.report.as_ref().map(tools).unwrap_or_default()
+    let mut all = app.machining.tools.report.as_ref().map(tools).unwrap_or_default();
+    all.sort_by(Tool::list_order);
+    all
 }
 
 /// The ribbon's Tool Library: opens the card.
@@ -78,7 +128,7 @@ fn run(app: &mut SolveApp, id: &str, params: &Value) {
             app.set_status(text.clone(), true);
             app.machining.tools.error = Some(text);
             if let Ok(reply) = app.session.execute("machining.tools.list", &json!({})) {
-                app.machining.tools.report = Some(reply);
+                app.machining.tools.report = Some(reply.get("library").cloned().unwrap_or(reply));
             }
         }
     }
@@ -107,9 +157,15 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     let report = app.machining.tools.report.clone().unwrap_or(Value::Null);
-    let all = tools(&report);
+    let mut all = tools(&report);
+    all.sort_by(Tool::list_order);
     let selected = app.machining.tools.selected;
-    let current = all.iter().find(|t| Some(t.id) == selected).or_else(|| all.first()).cloned();
+    let chosen = all.iter().find(|t| Some(t.id) == selected);
+    // The system listed: the chosen tool's, else the one last picked.
+    let mut units = chosen.map(Tool::units).or(app.machining.units).or_else(|| all.first().map(Tool::units)).unwrap_or(Units::Metric);
+    let current = chosen.or_else(|| all.iter().find(|t| t.units() == units)).cloned();
+    let lit = app.machining.tools.lit;
+    let mut now_lit = None;
     let mut tool = app.machining.tools.draft.clone().filter(|d| current.as_ref().is_some_and(|c| c.id == d.id)).or_else(|| current.clone());
     let mut name = app
         .machining
@@ -131,21 +187,29 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let mut draft_changed = false;
     let mut name_typed = false;
     let closed = ui_kit::Window::new(egui::Id::unique("sc_machining_tools"), "library", &title).show_body(ctx, |ui| {
+        // Above the rows and out of their scrolling, so the picture stays while they are read.
+        let listed: Vec<&Tool>;
+        if units_row(ui, &mut units) {
+            listed = all.iter().filter(|t| t.units() == units).collect();
+            select = tool.as_ref().and_then(|t| t.nearest(listed.iter().copied())).or(listed.first().copied()).map(|t| t.id).or(Some(0));
+        } else {
+            listed = all.iter().filter(|t| t.units() == units).collect();
+        }
+        if let Some(t) = &tool {
+            let mut index = listed.iter().position(|x| x.id == t.id).unwrap_or(usize::MAX);
+            if tool_row(ui, &w.tool, "machining_tool", &mut index, &listed) {
+                select = listed.get(index).map(|t| t.id).or(select);
+            }
+            figures::tool(ui, t, lit);
+        }
         super::scrolling(ui, "machining_tools_card", |ui| {
-            if let Some(t) = &tool {
-                let names: Vec<&str> = all.iter().map(|t| t.name.as_str()).collect();
-                let mut index = all.iter().position(|x| x.id == t.id).unwrap_or(0);
-                if ui_kit::choice_row(ui, &w.tool, "machining_tool", &mut index, &names).changed()
-                    && let Some(next) = all.get(index)
-                {
-                    select = Some(next.id);
-                }
-            } else {
-                ui_kit::text(ui, &w.no_tools, ui_kit::Text::Note("machining_no_tools"));
+            if tool.is_none() {
+                let none = if all.is_empty() { w.no_tools.as_str() } else { tr!("ui.machining.no_tools_in_units") };
+                ui_kit::text(ui, none, ui_kit::Text::Note("machining_no_tools"));
             }
             ui.horizontal(|ui| {
                 if ui_kit::button(ui, w.new_tool.as_str(), ui_kit::Button::Small).clicked() {
-                    action = Some(("machining.tools.add", json!({})));
+                    action = Some(("machining.tools.add", json!({"units": units})));
                 }
                 if let Some(t) = &tool
                     && ui_kit::button(ui, w.remove_tool.as_str(), ui_kit::Button::Small).clicked()
@@ -175,6 +239,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 Shape::BallEndMill => 1,
                 Shape::VBit { .. } => 2,
                 Shape::Drill { .. } => 3,
+                Shape::ThreadMill { .. } => 4,
             };
             if ui_kit::choice_row(ui, &w.kind, "machining_tool_kind", &mut kind, &kinds).changed() {
                 let mut reshaped = t.clone();
@@ -182,6 +247,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     Some("ball_end_mill") => Shape::BallEndMill,
                     Some("v_bit") => Shape::VBit { tip_angle: 90.0, tip_diameter: 0.0 },
                     Some("drill") => Shape::Drill { point_angle: 118.0 },
+                    Some("thread_mill") => Shape::ThreadMill { tooth_angle: 60.0, neck_diameter: t.diameter * 0.6 },
                     _ => Shape::FlatEndMill,
                 };
                 action = Some(("machining.tools.edit", send(&reshaped)));
@@ -193,17 +259,55 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 fin |= done;
             };
             ui_kit::text(ui, &w.geometry, ui_kit::Text::Heading("machining_tool_geometry"));
-            track(ui_kit::row(ui, &w.diameter, |ui| numeric::length(ui, &mut t.diameter, 3, 0.1..=50.0, 0.01)));
-            track(ui_kit::row(ui, &w.flutes, |ui| numeric::number(ui, &mut t.flutes, 1..=12, 0.05, "")));
-            track(ui_kit::row(ui, &w.flute_length, |ui| numeric::length(ui, &mut t.flute_length, 2, 0.1..=200.0, 0.1)));
-            track(ui_kit::row(ui, &w.stickout, |ui| numeric::length(ui, &mut t.stickout, 2, 0.1..=300.0, 0.1)));
+            use figures::Part;
+            // A row whose part of the tool is lit while the pointer is over it.
+            let mut part = |ui: &mut egui::Ui, which: Part, label: &str, add: &mut dyn FnMut(&mut egui::Ui) -> numeric::Edit| {
+                let top = ui.cursor().top();
+                track(ui_kit::row(ui, label, |ui| add(ui)));
+                let rect = egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=ui.min_rect().bottom());
+                crate::scenario::publish_rect(&format!("dialog:machining_part:{which:?}"), rect);
+                if ui.rect_contains_pointer(rect) {
+                    now_lit = Some(which);
+                }
+            };
+            let mut inches = usize::from(t.units() == Units::Imperial);
+            if ui_kit::choice_row(
+                ui,
+                tr!("ui.machining.sold_in"),
+                "machining_tool_units",
+                &mut inches,
+                &[tr!("ui.machining.metric"), tr!("ui.machining.imperial")],
+            )
+            .changed()
+            {
+                let mut changed = t.clone();
+                changed.units = Some(if inches == 1 { Units::Imperial } else { Units::Metric });
+                action = Some(("machining.tools.edit", send(&changed)));
+                return;
+            }
+            part(ui, Part::Diameter, &w.diameter, &mut |ui| numeric::length(ui, &mut t.diameter, 3, 0.1..=50.0, 0.01));
+            let mut shank = t.shank();
+            part(ui, Part::Shank, tr!("ui.machining.shank_diameter"), &mut |ui| {
+                let edit = numeric::length(ui, &mut shank, 3, 0.1..=50.0, 0.01);
+                if edit.0 || edit.1 {
+                    t.shank_diameter = shank;
+                }
+                edit
+            });
+            part(ui, Part::Flutes, &w.flutes, &mut |ui| numeric::number(ui, &mut t.flutes, 1..=12, 0.05, ""));
+            part(ui, Part::FluteLength, &w.flute_length, &mut |ui| numeric::length(ui, &mut t.flute_length, 2, 0.1..=200.0, 0.1));
+            part(ui, Part::Stickout, &w.stickout, &mut |ui| numeric::length(ui, &mut t.stickout, 2, 0.1..=300.0, 0.1));
             match &mut t.shape {
                 Shape::VBit { tip_angle, tip_diameter } => {
-                    track(ui_kit::row(ui, &w.tip_angle, |ui| numeric::number(ui, tip_angle, 10.0..=170.0, 0.5, "°")));
-                    track(ui_kit::row(ui, &w.tip_diameter, |ui| numeric::length(ui, tip_diameter, 2, 0.0..=50.0, 0.01)));
+                    part(ui, Part::Angle, &w.tip_angle, &mut |ui| numeric::number(ui, tip_angle, 10.0..=170.0, 0.5, "°"));
+                    part(ui, Part::TipDiameter, &w.tip_diameter, &mut |ui| numeric::length(ui, tip_diameter, 2, 0.0..=50.0, 0.01));
                 }
                 Shape::Drill { point_angle } => {
-                    track(ui_kit::row(ui, &w.point_angle, |ui| numeric::number(ui, point_angle, 60.0..=180.0, 0.5, "°")));
+                    part(ui, Part::Angle, &w.point_angle, &mut |ui| numeric::number(ui, point_angle, 60.0..=180.0, 0.5, "°"));
+                }
+                Shape::ThreadMill { tooth_angle, neck_diameter } => {
+                    part(ui, Part::Angle, tr!("ui.machining.tooth_angle"), &mut |ui| numeric::number(ui, tooth_angle, 30.0..=90.0, 0.5, "°"));
+                    part(ui, Part::Neck, tr!("ui.machining.neck_diameter"), &mut |ui| numeric::length(ui, neck_diameter, 2, 0.1..=50.0, 0.01));
                 }
                 Shape::FlatEndMill | Shape::BallEndMill => {}
             }
@@ -225,7 +329,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             }
         });
     });
+    app.machining.units = Some(units);
+    if now_lit != lit {
+        ctx.request_repaint();
+    }
     let card = &mut app.machining.tools;
+    card.lit = now_lit;
     if draft_changed {
         card.draft = tool.clone();
     }
@@ -255,7 +364,7 @@ struct Words {
     remove_tool: String,
     name: String,
     kind: String,
-    kinds: [String; 4],
+    kinds: [String; 5],
     geometry: String,
     diameter: String,
     flutes: String,
@@ -286,6 +395,7 @@ impl Words {
                 tr!(app, "ui.machining.ball_end_mill").to_string(),
                 tr!(app, "ui.machining.v_bit").to_string(),
                 tr!(app, "ui.machining.drill").to_string(),
+                tr!(app, "ui.machining.thread_mill").to_string(),
             ],
             geometry: tr!(app, "ui.machining.tool_geometry").to_string(),
             diameter: tr!(app, "ui.machining.diameter").to_string(),

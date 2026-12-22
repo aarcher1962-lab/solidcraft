@@ -10,6 +10,10 @@
 //! - Lines are kept short (GRBL's line buffer is 80 characters); comments are plain ASCII without
 //!   brackets.
 //!
+//! The program ends parked: the spindle off, Z up to machine zero, then X and Y to machine zero
+//! (`G53`, so it doesn't depend on the work zero). It parks there for a change of cutter too.
+//! Machine zero is only where it should be on a homed machine, which the program's heading says.
+//!
 //! Rapid moves never cross the stock low: a rapid that climbs moves Z first, one that descends
 //! moves Z last, and the program lifts to the safe height before its first sideways move.
 
@@ -100,7 +104,10 @@ struct Writer {
     out: Vec<String>,
     origin: [f64; 3],
     turn: Turn,
-    /// The tip's position in work coordinates, once known.
+    /// The height sideways rapids are made at (work coordinates).
+    safe: f64,
+    /// The tip's position in work coordinates, once known; NaN on an axis that isn't (parked at
+    /// machine zero, which the work zero says nothing about).
     at: Option<[f64; 3]>,
     feed: Option<f64>,
     /// The operation being written, and every motion so far (design coordinates).
@@ -155,6 +162,14 @@ impl Writer {
         match self.at {
             None => {
                 self.straight("G0", [to[0], to[1], to[2]], None);
+            }
+            // Parked above everything: across first, then down.
+            Some(at) if at[2].is_nan() => {
+                self.line(format!("G0 X{} Y{}", number(to[0]), number(to[1])));
+                let over = self.to_design([to[0], to[1], self.safe.max(to[2])]);
+                self.moves.push((self.operation, Move::Rapid { to: over }));
+                self.at = Some([to[0], to[1], f64::NAN]);
+                self.straight("G0", to, None);
             }
             Some(at) if to[2] > at[2] => {
                 self.straight("G0", [at[0], at[1], to[2]], None);
@@ -228,12 +243,13 @@ pub fn grbl(input: &PostInput) -> Result<Program> {
 
     let (origin, turn) = (input.origin, input.turn);
     let safe = input.safe_z - origin[2];
-    let mut w = Writer { out: Vec::new(), origin, turn, at: None, feed: None, operation: 0, moves: Vec::new() };
+    let mut w = Writer { out: Vec::new(), origin, turn, safe, at: None, feed: None, operation: 0, moves: Vec::new() };
     w.line(comment(&format!("SolidCraft for GRBL 1.1f: {}", input.title)));
     for note in input.zero_notes {
         w.line(comment(note));
     }
     w.line(comment("Units mm. Check the work zero and the clamps before running."));
+    w.line(comment("Home the machine first: it parks at machine zero, X0 Y0 Z0"));
     w.line("G21 G90 G17 G94".into());
     w.line(format!("G{}", input.work_offset));
     w.line(format!("G0 Z{}", number(safe)));
@@ -252,11 +268,12 @@ pub fn grbl(input: &PostInput) -> Result<Program> {
             && !same_cutter(before, tool)
         {
             tool_changes += 1;
-            w.line("M5".into());
-            w.rapid_up_to(safe);
+            w.park();
             w.line(comment(&format!("Change tool: fit {}", tool.name)));
             w.line(comment("then zero Z on the stock again and resume"));
             w.line("M0".into());
+            // Zeroing Z left the new cutter on the stock: up again before anything moves.
+            w.line("G53 G0 Z0".into());
             speed = None;
         }
         let rpm = tool.cutting.spindle_rpm.round();
@@ -275,7 +292,7 @@ pub fn grbl(input: &PostInput) -> Result<Program> {
         w.rapid_up_to(safe);
         previous = Some(tool);
     }
-    w.line("M5".into());
+    w.park();
     w.line("M30".into());
     let lines = w.out.len();
     let mut text = w.out.join("\n");
@@ -284,6 +301,14 @@ pub fn grbl(input: &PostInput) -> Result<Program> {
 }
 
 impl Writer {
+    /// Stops the spindle, lifts to the machine's own zero, then goes to its X and Y zero.
+    fn park(&mut self) {
+        self.line("M5".into());
+        self.line("G53 G0 Z0".into());
+        self.line("G53 G0 X0 Y0".into());
+        self.at = Some([f64::NAN; 3]);
+    }
+
     /// Straight up to `z` (work coordinates) when below it.
     fn rapid_up_to(&mut self, z: f64) {
         match self.at {
@@ -360,7 +385,7 @@ mod tests {
         }
         assert!(text.contains("G21 G90 G17 G94\nG54\nG0 Z5\n"), "safe height first: {text}");
         assert!(text.contains(&format!("M3 S{}", number(t.cutting.spindle_rpm))));
-        assert!(text.trim_end().ends_with("M5\nM30"));
+        assert!(text.trim_end().ends_with("M5\nG53 G0 Z0\nG53 G0 X0 Y0\nM30"));
         assert!(text.lines().all(|l| l.len() <= 80), "a line too long for GRBL");
 
         // The deepest cut is the face's height in work coordinates (face 0, zero at 5).
@@ -442,6 +467,14 @@ mod tests {
         let before = &program.text[..pause];
         assert!(before.contains("Change tool: fit 6 mm"), "{before}");
         assert!(before.rfind("M5").is_some_and(|m| m > before.rfind("G1").unwrap_or(0)), "spindle stops before the pause");
+        // Parked for the change, and lifted again before the new cutter goes anywhere.
+        assert!(before.contains("M5\nG53 G0 Z0\nG53 G0 X0 Y0\n(Change tool"), "{before}");
+        let after: Vec<&str> = program.text[pause..].trim_start().lines().collect();
+        assert_eq!(after[1], "G53 G0 Z0", "{after:?}");
+        assert!(after[4].starts_with("G0 X") && after[4].contains(" Y") && !after[4].contains('Z'), "across while still up: {after:?}");
+        assert!(after[5].starts_with("G0 Z"), "then down: {after:?}");
+        assert!(program.moves.iter().all(|(_, m)| m.to().iter().all(|v| v.is_finite())));
+        assert!(program.text.contains("(Home the machine first"));
     }
 
     #[test]

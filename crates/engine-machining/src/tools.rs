@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use solidcraft_engine::params::bad;
 use solidcraft_engine::{Result, Session};
-use solidcraft_feature_machining::tools::{Library, MAX_LIBRARY_BYTES, Shape, Tool};
+use solidcraft_feature_machining::tools::{Library, MAX_LIBRARY_BYTES, Shape, Tool, Units};
 
 /// The library as loaded, and where it lives.
 struct Loaded {
@@ -111,15 +111,17 @@ pub fn tool(cmd: &str, id: u32) -> Result<Tool> {
     with(cmd, |loaded| loaded.library.tool(id).cloned().ok_or_else(|| bad(cmd, format!("no tool {id} in the tool library"))))
 }
 
-/// The library's first tool, the one a new operation cuts with when none is named.
-pub fn first_tool(cmd: &str) -> Result<Option<u32>> {
-    with(cmd, |loaded| Ok(loaded.library.tools.first().map(|t| t.id)))
+/// The library's first tool that `suits`, the one a new operation cuts with when none is named.
+pub fn first_tool(cmd: &str, suits: impl Fn(&Tool) -> bool) -> Result<Option<u32>> {
+    with(cmd, |loaded| Ok(loaded.library.tools.iter().find(|t| suits(t)).map(|t| t.id)))
 }
 
 /// The library as commands report it.
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct LibraryReport {
-    /// Each tool: id, name, shape {kind, ...}, diameter, flutes, flute_length, stickout,
+    /// The tools by shape, then diameter. Each: id, name, shape {kind, ...}, units (metric or
+    /// imperial; sizes are in mm either way), diameter, shank_diameter (0 for the same), flutes,
+    /// flute_length, stickout,
     /// cutting {spindle_rpm, feed, plunge_feed, stepdown, stepover}, and chip_load (mm/tooth).
     #[schemars(with = "Vec<Value>")]
     pub tools: Vec<Value>,
@@ -131,14 +133,15 @@ pub struct LibraryReport {
 }
 
 fn report(loaded: &Loaded) -> LibraryReport {
-    let tools = loaded
-        .library
-        .tools
-        .iter()
+    let mut listed: Vec<&Tool> = loaded.library.tools.iter().collect();
+    listed.sort_by(|a, b| a.list_order(b));
+    let tools = listed
+        .into_iter()
         .map(|t| {
             let mut v = serde_json::to_value(t).unwrap_or(Value::Null);
             if let Value::Object(map) = &mut v {
                 map.insert("chip_load".into(), Value::from(t.chip_load()));
+                map.insert("units".into(), serde_json::to_value(t.units()).unwrap_or(Value::Null));
             }
             v
         })
@@ -155,9 +158,12 @@ pub struct ListParams {}
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AddParams {
-    /// flat_end_mill (default), ball_end_mill, v_bit or drill.
+    /// flat_end_mill (default), ball_end_mill, v_bit, drill or thread_mill.
     #[serde(default)]
     pub kind: Option<String>,
+    /// metric or imperial: the system of its starting size. Missing: the shape's usual one.
+    #[serde(default)]
+    pub units: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
 }
@@ -210,9 +216,15 @@ pub(crate) fn add(_s: &mut Session, p: &Value) -> Result<Value> {
         "ball_end_mill" => Shape::BallEndMill,
         "v_bit" => Shape::VBit { tip_angle: 90.0, tip_diameter: 0.2 },
         "drill" => Shape::Drill { point_angle: 118.0 },
-        other => return Err(bad(CMD, format!("unknown `kind` `{other}` (expected flat_end_mill, ball_end_mill, v_bit or drill)"))),
+        "thread_mill" => Shape::ThreadMill { tooth_angle: 60.0, neck_diameter: 4.2 },
+        other => return Err(bad(CMD, format!("unknown `kind` `{other}` (expected flat_end_mill, ball_end_mill, v_bit, drill or thread_mill)"))),
     };
-    let mut tool = Tool::template(shape);
+    let mut tool = match p.get("units") {
+        None | Some(Value::Null) => Tool::template(shape),
+        Some(Value::String(u)) if u == "metric" => Tool::new(shape, Units::Metric),
+        Some(Value::String(u)) if u == "imperial" => Tool::new(shape, Units::Imperial),
+        Some(_) => return Err(bad(CMD, "`units` must be metric or imperial")),
+    };
     match p.get("name") {
         None | Some(Value::Null) => {}
         Some(Value::String(n)) => tool.name = n.clone(),

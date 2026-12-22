@@ -97,7 +97,12 @@ struct Cutter {
 
 impl Cutter {
     fn new(tool: &Tool) -> Result<Self> {
-        let radius = tool.diameter / 2.0;
+        // A thread mill's teeth cut under the surface, which a height map can't show: only its neck
+        // is followed, so a hole it threads keeps its size.
+        let radius = match tool.shape {
+            Shape::ThreadMill { neck_diameter, .. } => neck_diameter / 2.0,
+            _ => tool.diameter / 2.0,
+        };
         if !(radius.is_finite() && radius > 0.0 && radius <= 500.0) {
             return Err(MachiningError::Invalid(format!("{} has no usable diameter", tool.name)));
         }
@@ -109,7 +114,7 @@ impl Cutter {
             End::Cone { flat: if flat.is_finite() { flat.clamp(0.0, radius) } else { 0.0 }, rise: if rise.is_finite() { rise.max(0.0) } else { 0.0 } }
         };
         let end = match tool.shape {
-            Shape::FlatEndMill => End::Flat,
+            Shape::FlatEndMill | Shape::ThreadMill { .. } => End::Flat,
             Shape::BallEndMill => End::Ball,
             Shape::VBit { tip_angle, tip_diameter } => cone(tip_angle, tip_diameter / 2.0),
             Shape::Drill { point_angle } => cone(point_angle, 0.0),

@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{MachiningError, Result};
 
-/// The library format this build writes.
-pub const LIBRARY_FORMAT: u32 = 1;
+/// The library format this build writes. 2: tools say their units and shank; thread mills.
+pub const LIBRARY_FORMAT: u32 = 2;
 /// Most tools one library holds.
 pub const MAX_TOOLS: usize = 500;
 /// Largest library file read (bytes).
@@ -29,6 +29,40 @@ pub enum Shape {
     VBit { tip_angle: f64, tip_diameter: f64 },
     /// A twist drill; `point_angle` is its included angle (degrees, 118 or 135 usually).
     Drill { point_angle: f64 },
+    /// Threads: teeth of included angle `tooth_angle` (degrees) standing out round a neck of
+    /// `neck_diameter` (mm). `flute_length` is how far down it reaches.
+    ThreadMill { tooth_angle: f64, neck_diameter: f64 },
+}
+
+impl Shape {
+    /// Where tools of this shape come in a list.
+    fn order(&self) -> u8 {
+        match self {
+            Shape::FlatEndMill => 0,
+            Shape::BallEndMill => 1,
+            Shape::VBit { .. } => 2,
+            Shape::Drill { .. } => 3,
+            Shape::ThreadMill { .. } => 4,
+        }
+    }
+}
+
+/// The system a tool's size is given in. Sizes are kept in millimetres either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Units {
+    Metric,
+    Imperial,
+}
+
+impl Units {
+    /// The system a diameter (mm) looks to be from: imperial when it is a whole number of 64ths of
+    /// an inch and not of half millimetres.
+    pub fn of_diameter(diameter: f64) -> Units {
+        let whole = |v: f64, slack: f64| (v - v.round()).abs() <= slack;
+        let sixty_fourths = diameter / 25.4 * 64.0;
+        if whole(sixty_fourths, 0.02) && !whole(diameter * 2.0, 0.002) { Units::Imperial } else { Units::Metric }
+    }
 }
 
 /// Starting feeds and speeds for a tool. Operations copy them and can change them.
@@ -63,6 +97,12 @@ pub struct Tool {
     /// Length out of the collet (mm).
     pub stickout: f64,
     pub cutting: Cutting,
+    /// The system its size is given in; missing in older files, which go by the diameter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units: Option<Units>,
+    /// The plain part held in the collet (mm); 0 when not known, taken as the cutting diameter.
+    #[serde(default)]
+    pub shank_diameter: f64,
 }
 
 /// A number in a range, or a refusal naming it.
@@ -99,8 +139,16 @@ impl Tool {
                 }
             }
             Shape::Drill { point_angle } => within("the drill point angle (degrees)", point_angle, 60.0, 180.0)?,
+            Shape::ThreadMill { tooth_angle, neck_diameter } => {
+                within("the tooth angle (degrees)", tooth_angle, 20.0, 120.0)?;
+                within("the neck diameter (mm)", neck_diameter, 0.05, self.diameter)?;
+                if neck_diameter >= self.diameter {
+                    return Err(MachiningError::Invalid("the neck must be narrower than the teeth".into()));
+                }
+            }
             Shape::FlatEndMill | Shape::BallEndMill => {}
         }
+        within("the shank diameter (mm; 0 when not known)", self.shank_diameter, 0.0, 50.0)?;
         let c = &self.cutting;
         within("the spindle speed (rpm)", c.spindle_rpm, 1.0, 60_000.0)?;
         within("the feed (mm/min)", c.feed, 1.0, 20_000.0)?;
@@ -122,6 +170,62 @@ impl Tool {
         self.cutting.stepover * self.diameter
     }
 
+    /// The system its size is given in.
+    pub fn units(&self) -> Units {
+        self.units.unwrap_or_else(|| Units::of_diameter(self.diameter))
+    }
+
+    /// The plain part's diameter (mm).
+    pub fn shank(&self) -> f64 {
+        if self.shank_diameter > 0.0 { self.shank_diameter } else { self.diameter }
+    }
+
+    /// The order tools are listed in: by shape, then size, then name.
+    pub fn list_order(&self, other: &Tool) -> std::cmp::Ordering {
+        let angle = |t: &Tool| match t.shape {
+            Shape::VBit { tip_angle, .. } => tip_angle,
+            _ => 0.0,
+        };
+        (self.shape.order().cmp(&other.shape.order()))
+            .then(self.diameter.total_cmp(&other.diameter))
+            .then(angle(self).total_cmp(&angle(other)))
+            .then_with(|| self.name.cmp(&other.name))
+            .then(self.id.cmp(&other.id))
+    }
+
+    /// The tool of `tools` most like this one: the same shape when there is one, the nearest size.
+    pub fn nearest<'a>(&self, tools: impl IntoIterator<Item = &'a Tool>) -> Option<&'a Tool> {
+        let unlike = |t: &Tool| (t.shape.order() != self.shape.order(), (t.diameter - self.diameter).abs());
+        tools.into_iter().min_by(|a, b| {
+            let (a, b) = (unlike(a), unlike(b));
+            a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
+        })
+    }
+
+    /// A new tool of `shape` and `units`.
+    pub fn new(shape: Shape, units: Units) -> Tool {
+        let t = Tool::template(shape);
+        if t.units() == units {
+            return t;
+        }
+        // The other system's nearest usual size.
+        let (diameter, size) = match (shape, units) {
+            (Shape::FlatEndMill | Shape::BallEndMill, Units::Metric) => (3.0, "3 mm"),
+            (Shape::VBit { .. }, Units::Metric) => (6.0, "6 mm"),
+            (Shape::ThreadMill { .. }, _) => (6.35, "1/4 in"),
+            (_, Units::Imperial) => (3.175, "1/8 in"),
+            (_, Units::Metric) => (3.0, "3 mm"),
+        };
+        let what = match shape {
+            Shape::FlatEndMill => "flat end mill".to_string(),
+            Shape::BallEndMill => "ball end mill".to_string(),
+            Shape::VBit { tip_angle, .. } => format!("{tip_angle:.0}° V-bit"),
+            Shape::Drill { .. } => "drill".to_string(),
+            Shape::ThreadMill { .. } => "thread mill".to_string(),
+        };
+        Tool { name: format!("{size} {what}"), diameter, units: Some(units), ..t }
+    }
+
     /// A new tool of `shape` with sensible sizes and feeds for a hobby router in wood.
     pub fn template(shape: Shape) -> Tool {
         let base = |name: &str, diameter: f64, flutes: u32, flute_length: f64, cutting: Cutting| Tool {
@@ -133,28 +237,41 @@ impl Tool {
             flute_length,
             stickout: flute_length + 10.0,
             cutting,
+            units: Some(Units::of_diameter(diameter)),
+            shank_diameter: 0.0,
         };
         match shape {
             Shape::FlatEndMill => base(
-                "3.175 mm flat end mill",
+                "1/8 in flat end mill",
                 3.175,
                 2,
                 12.0,
                 Cutting { spindle_rpm: 18_000.0, feed: 800.0, plunge_feed: 300.0, stepdown: 1.0, stepover: 0.4 },
             ),
             Shape::BallEndMill => base(
-                "3.175 mm ball end mill",
+                "1/8 in ball end mill",
                 3.175,
                 2,
                 12.0,
                 Cutting { spindle_rpm: 18_000.0, feed: 800.0, plunge_feed: 300.0, stepdown: 0.5, stepover: 0.15 },
             ),
-            Shape::VBit { .. } => {
-                base("90° V-bit", 6.35, 2, 6.0, Cutting { spindle_rpm: 18_000.0, feed: 600.0, plunge_feed: 200.0, stepdown: 0.5, stepover: 0.2 })
-            }
+            Shape::VBit { .. } => base(
+                "1/4 in 90° V-bit",
+                6.35,
+                2,
+                6.0,
+                Cutting { spindle_rpm: 18_000.0, feed: 600.0, plunge_feed: 200.0, stepdown: 0.5, stepover: 0.2 },
+            ),
             Shape::Drill { .. } => {
                 base("3 mm drill", 3.0, 2, 20.0, Cutting { spindle_rpm: 10_000.0, feed: 300.0, plunge_feed: 200.0, stepdown: 1.0, stepover: 1.0 })
             }
+            Shape::ThreadMill { .. } => base(
+                "6 mm thread mill",
+                6.0,
+                3,
+                18.0,
+                Cutting { spindle_rpm: 10_000.0, feed: 300.0, plunge_feed: 200.0, stepdown: 1.0, stepover: 0.1 },
+            ),
         }
     }
 }
@@ -184,11 +301,12 @@ impl Library {
             diameter: 6.0,
             flute_length: 17.0,
             stickout: 30.0,
+            units: Some(Units::Metric),
             cutting: Cutting { spindle_rpm: 16_000.0, feed: 1200.0, plunge_feed: 400.0, stepdown: 1.5, stepover: 0.4 },
             ..Tool::template(Shape::FlatEndMill)
         };
         let one_flute = Tool {
-            name: "3.175 mm single-flute end mill (plastic, aluminium)".into(),
+            name: "1/8 in single-flute end mill (plastic, aluminium)".into(),
             flutes: 1,
             cutting: Cutting { spindle_rpm: 18_000.0, feed: 600.0, plunge_feed: 150.0, stepdown: 0.5, stepover: 0.3 },
             ..Tool::template(Shape::FlatEndMill)
@@ -200,6 +318,7 @@ impl Library {
             Tool::template(Shape::BallEndMill),
             Tool::template(Shape::VBit { tip_angle: 90.0, tip_diameter: 0.2 }),
             Tool::template(Shape::Drill { point_angle: 118.0 }),
+            Tool::template(Shape::ThreadMill { tooth_angle: 60.0, neck_diameter: 4.2 }),
         ] {
             // The starter tools are valid by construction; a refusal would only skip one.
             let _ = lib.add(tool);
@@ -235,6 +354,12 @@ impl Library {
                 seen.insert(next);
                 next = next.saturating_add(1);
             }
+        }
+        // A library from before there were thread mills gets the starter kit's, once: without one the
+        // Thread operation has nothing to cut with.
+        if found < 2 && lib.tools.len() < MAX_TOOLS && !lib.tools.iter().any(|t| matches!(t.shape, Shape::ThreadMill { .. })) {
+            lib.tools.push(Tool { id: next, ..Tool::template(Shape::ThreadMill { tooth_angle: 60.0, neck_diameter: 4.2 }) });
+            next = next.saturating_add(1);
         }
         lib.next_id = next;
         Ok(lib)
@@ -299,14 +424,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_older_library_gains_a_thread_mill_once() {
+        let mut old = serde_json::to_value(Library::starter()).unwrap();
+        old["format"] = 1.into();
+        old["tools"].as_array_mut().unwrap().retain(|t| t["shape"]["kind"] != "thread_mill");
+        let count = old["tools"].as_array().unwrap().len();
+        let mills = |l: &Library| l.tools.iter().filter(|t| matches!(t.shape, Shape::ThreadMill { .. })).count();
+        let mut lib = Library::from_json(&old.to_string()).unwrap();
+        assert_eq!((lib.tools.len(), mills(&lib)), (count + 1, 1));
+        // Taken out since, it stays out.
+        lib.tools.retain(|t| !matches!(t.shape, Shape::ThreadMill { .. }));
+        let again = Library::from_json(&serde_json::to_string(&lib).unwrap()).unwrap();
+        assert_eq!(mills(&again), 0);
+    }
+
+    #[test]
     fn the_starter_kit_is_valid_and_round_trips() {
         let lib = Library::starter();
-        assert_eq!(lib.tools.len(), 6);
+        assert_eq!(lib.tools.len(), 7);
         for tool in &lib.tools {
             tool.validate().expect("valid");
         }
         let ids: Vec<u32> = lib.tools.iter().map(|t| t.id).collect();
-        assert_eq!(ids, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(ids, vec![1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(Library::from_json(&lib.to_json().expect("writes")).expect("reads"), lib);
     }
 
@@ -377,6 +517,50 @@ mod tests {
     }
 
     #[test]
+    fn older_libraries_read_and_get_their_units_from_the_size() {
+        let mut v = serde_json::to_value(Library::starter()).expect("json");
+        v["format"] = 1.into();
+        for t in v["tools"].as_array_mut().expect("tools") {
+            let t = t.as_object_mut().expect("a tool");
+            t.remove("units");
+            t.remove("shank_diameter");
+        }
+        let lib = Library::from_json(&v.to_string()).expect("format 1 reads");
+        let units: Vec<Units> = lib.tools.iter().map(Tool::units).collect();
+        use Units::{Imperial as I, Metric as M};
+        assert_eq!(units, [I, M, I, I, I, M, M]);
+        assert_eq!(Units::of_diameter(12.7), I, "half an inch");
+        assert_eq!(Units::of_diameter(25.4 / 32.0), I);
+        assert_eq!((Units::of_diameter(1.0), Units::of_diameter(12.0), Units::of_diameter(2.4)), (M, M, M));
+    }
+
+    #[test]
+    fn tools_list_by_shape_then_size() {
+        let t = |shape, diameter| Tool { diameter, ..Tool::template(shape) };
+        let v = |a| Shape::VBit { tip_angle: a, tip_diameter: 0.0 };
+        let mut tools = [
+            t(Shape::Drill { point_angle: 118.0 }, 1.0),
+            t(v(90.0), 6.0),
+            t(Shape::FlatEndMill, 6.0),
+            t(v(60.0), 6.0),
+            t(Shape::BallEndMill, 2.0),
+            t(Shape::FlatEndMill, 3.0),
+        ];
+        tools.sort_by(Tool::list_order);
+        let order: Vec<(u8, f64)> = tools.iter().map(|t| (t.shape.order(), t.diameter)).collect();
+        assert_eq!(order, [(0, 3.0), (0, 6.0), (1, 2.0), (2, 6.0), (2, 6.0), (3, 1.0)]);
+        assert_eq!(tools[3].shape, v(60.0));
+        assert_eq!(t(Shape::BallEndMill, 5.0).nearest(&tools).map(|t| t.shape), Some(Shape::BallEndMill));
+        for shape in [Shape::FlatEndMill, v(90.0), Shape::Drill { point_angle: 118.0 }, Shape::ThreadMill { tooth_angle: 60.0, neck_diameter: 4.2 }] {
+            for units in [Units::Metric, Units::Imperial] {
+                let t = Tool::new(shape, units);
+                assert_eq!(t.units(), units);
+                t.validate().expect("a new tool is valid");
+            }
+        }
+    }
+
+    #[test]
     fn duplicate_ids_are_renumbered() {
         let mut lib = Library::starter();
         if let Some(t) = lib.tools.get_mut(1) {
@@ -386,6 +570,6 @@ mod tests {
         let mut ids: Vec<u32> = back.tools.iter().map(|t| t.id).collect();
         ids.sort_unstable();
         ids.dedup();
-        assert_eq!(ids.len(), 6);
+        assert_eq!(ids.len(), 7);
     }
 }

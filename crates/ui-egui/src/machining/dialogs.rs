@@ -6,9 +6,10 @@
 use serde_json::{Map, Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_feature_machining::project::default_setup_name;
-use solidcraft_feature_machining::tools::Tool;
-use solidcraft_feature_machining::{Adaptive, Bounds, Contour, Direction, Drill, FaceRef, Kind, Pocket, Side, StepMode, Stock, WorkOrigin};
-use solidcraft_feature_machining::{Array, Layout, OriginFrom, ProgramOptions, Turn};
+use solidcraft_feature_machining::tools::{Shape, Tool, Units};
+use solidcraft_feature_machining::{
+    Array, Bounds, Direction, EdgeRef, FaceRef, KIND_IDS, Kind, Layout, OriginFrom, Picks, ProgramOptions, Side, StepMode, Stock, Turn, WorkOrigin,
+};
 
 use super::{
     Action, BodyStock, DIRECTIONS, EDITOR_TABS, Numbers, SIDES, STEP_MODES, SetupView, TAB_GEOMETRY, TAB_HEIGHTS, TAB_PASSES, TAB_TOOL, Texts,
@@ -65,22 +66,16 @@ pub(super) struct OpDialog {
     own_tool: Option<Tool>,
     name: String,
     side: Option<Side>,
-    direction: Direction,
+    direction: Option<Direction>,
     numbers: Numbers,
+    /// The system of the tools listed.
+    units: Units,
+    /// What was picked in the design when last looked at: a change is taken up at once.
+    seen: Vec<Sel>,
     /// The toolpath's pass count when the dialog opened, to start a pass count from.
     passes: Option<u64>,
     tab: usize,
     error: Option<String>,
-}
-
-/// The kind as `machining.operation.add` names it.
-fn kind_id(kind: &Kind) -> &'static str {
-    match kind {
-        Kind::Contour(_) => "contour",
-        Kind::Pocket(_) => "pocket",
-        Kind::Drill(_) => "drill",
-        Kind::Adaptive(_) => "adaptive",
-    }
 }
 
 /// Runs `id`; on success the card shows the project it reports and its new setup or operation.
@@ -101,46 +96,103 @@ fn try_run(app: &mut SolveApp, id: &str, params: &Value) -> Result<Value, String
     Ok(reply)
 }
 
-/// The faces picked in the design, with their names, in the order picked.
-fn picked_faces(app: &mut SolveApp) -> Vec<FaceRef> {
-    let Ok(reply) = app.session.execute("selection.get", &json!({})) else { return Vec::new() };
-    reply
-        .get("items")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter(|item| item.get("kind").and_then(Value::as_str) == Some("face"))
-                .filter_map(|item| {
-                    let body = item.get("body")?.as_str()?.to_string();
-                    let index = usize::try_from(item.get("index")?.as_u64()?).ok()?;
-                    let name = item.get("name").and_then(Value::as_str).map(str::to_string);
-                    Some(FaceRef { body, index, name })
-                })
-                .take(solidcraft_feature_machining::operation::MAX_HOLES)
-                .collect()
-        })
-        .unwrap_or_default()
+/// Whether a kind can use a picked face, by what `selection.get` says of it.
+fn usable(kind: &Kind, face: &Value) -> bool {
+    let round = face.get("surface").and_then(|s| s.get("type")).and_then(Value::as_str) == Some("cylinder");
+    let flat = face.get("planar").and_then(Value::as_bool) == Some(true);
+    match kind.picks() {
+        Picks::Holes | Picks::Rounds => round,
+        // A slot that goes right through has no floor: its walls stand for it.
+        Picks::Face if matches!(kind, Kind::Slot(_)) => flat || round,
+        Picks::Face | Picks::Faces | Picks::Edges => flat,
+    }
 }
 
-/// Gives the kind the faces picked: every hole wall for drilling, else the first face.
-fn take_faces(kind: &mut Kind, faces: Vec<FaceRef>) {
-    match kind {
-        Kind::Drill(d) => d.faces = faces,
-        Kind::Contour(Contour { face, .. }) | Kind::Pocket(Pocket { face, .. }) | Kind::Adaptive(Adaptive { face, .. }) => {
-            if let Some(first) = faces.into_iter().next() {
-                *face = first;
+/// The faces and edges picked in the design that `kind` can use, with their names, in the order
+/// picked.
+fn picked(app: &mut SolveApp, kind: &Kind) -> (Vec<FaceRef>, Vec<EdgeRef>) {
+    let Ok(reply) = app.session.execute("selection.get", &json!({})) else { return Default::default() };
+    let of = |what: &str| {
+        let items = reply.get("items").and_then(Value::as_array).into_iter().flatten();
+        items
+            .filter(|item| item.get("kind").and_then(Value::as_str) == Some(what) && (what != "face" || usable(kind, item)))
+            .filter_map(|item| {
+                let body = item.get("body")?.as_str()?.to_string();
+                let index = usize::try_from(item.get("index")?.as_u64()?).ok()?;
+                let name = item.get("name").and_then(Value::as_str).map(str::to_string);
+                Some(FaceRef { body, index, name })
+            })
+            .take(solidcraft_feature_machining::operation::MAX_PICKS)
+            .collect()
+    };
+    (of("face"), of("edge"))
+}
+
+/// Points the dialog's kind at what is picked in the design now. Nothing it can use leaves it as it
+/// was. A kind that cuts one face takes the last one picked and lets go of the others, so the view
+/// shows the face it uses.
+fn take_picked(app: &mut SolveApp, d: &mut OpDialog) {
+    let (faces, edges) = picked(app, &d.kind);
+    let edges = if d.kind.picks() == Picks::Edges { edges } else { Vec::new() };
+    let unusable = faces.is_empty() && edges.is_empty() && app.session.selection.iter().any(|s| matches!(s, Sel::Face { .. } | Sel::Edge { .. }));
+    d.error = unusable.then(|| tr!("ui.machining.pick_unusable", need = need(&d.kind)));
+    if !(faces.is_empty() && edges.is_empty()) {
+        if d.kind.picks() == Picks::Face && faces.len() > 1 {
+            let last = app.session.selection.iter().rposition(|s| matches!(s, Sel::Face { .. }));
+            let mut i = 0;
+            app.session.selection.retain(|_| {
+                i += 1;
+                Some(i - 1) == last
+            });
+        }
+        d.kind.point_at(faces, edges);
+    }
+    d.seen.clone_from(&app.session.selection);
+}
+
+/// Picks in the design what an operation is pointed at, so that a click adds to it or changes it.
+fn show_picks(app: &mut SolveApp, kind: &Kind) {
+    let mut found = Vec::new();
+    for (items, command, list, edge) in [(kind.faces(), "model.faces", "faces", false), (kind.edges().to_vec(), "model.edges", "edges", true)] {
+        let mut rows: Option<(String, Value)> = None;
+        for item in items {
+            if rows.as_ref().is_none_or(|(body, _)| *body != item.body) {
+                let listed = app.session.execute(command, &json!({"body": item.body})).unwrap_or(Value::Null);
+                rows = Some((item.body.clone(), listed));
             }
+            let all = rows.as_ref().and_then(|(_, r)| r.get(list)).and_then(Value::as_array);
+            // Its name still finds it after a rebuild that numbers the faces anew.
+            let named = item.name.as_deref().filter(|n| !n.is_empty()).and_then(|n| {
+                let row = all?.iter().find(|r| r.get("name").and_then(Value::as_str) == Some(n))?;
+                row.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok())
+            });
+            let (body, index, point) = (item.body, named.unwrap_or(item.index), Default::default());
+            found.push(if edge { Sel::Edge { body, index, point } } else { Sel::Face { body, index, point } });
         }
     }
+    app.session.selection = found;
 }
 
-/// Whether the kind has what it cuts: a face, or at least one hole.
+/// Whether the kind has what it cuts.
 fn has_geometry(kind: &Kind) -> bool {
-    match kind {
-        Kind::Drill(d) => !d.faces.is_empty(),
-        Kind::Contour(Contour { face, .. }) | Kind::Pocket(Pocket { face, .. }) | Kind::Adaptive(Adaptive { face, .. }) => !face.body.is_empty(),
+    !kind.faces().is_empty() || !kind.edges().is_empty()
+}
+
+/// The tool to start `kind` with: `now` when it can cut it, else the library's first that can.
+fn suited(kind: &Kind, now: Option<u32>, library: &[Tool], units: Option<Units>) -> Option<u32> {
+    let current = now.and_then(|id| library.iter().find(|t| t.id == id));
+    if let Some(t) = current.filter(|t| kind.suits(t)) {
+        return Some(t.id);
     }
+    let fits = |t: &&Tool| kind.suits(t);
+    // Holes are drilled when there is a drill.
+    let drill = |t: &&Tool| matches!(kind, Kind::Drill(_)) && matches!(t.shape, Shape::Drill { .. });
+    (library.iter().find(drill))
+        .or_else(|| library.iter().filter(fits).find(|t| units.is_some_and(|u| u == t.units())))
+        .or_else(|| library.iter().find(fits))
+        .or(current)
+        .or(library.first())
+        .map(|t| t.id)
 }
 
 /// Opens the Setup dialog on the setup `id`.
@@ -231,18 +283,15 @@ pub(super) fn open_new_operation(app: &mut SolveApp, kind: &'static str) {
         return;
     };
     app.machining.last_kind = Some(kind);
-    let mut new_kind = new_kind_of(kind);
-    let faces = picked_faces(app);
-    take_faces(&mut new_kind, faces);
-    // A new operation cuts with the chosen operation's tool, else the library's first.
-    let library = tools::library(app);
-    let tool = chosen_operation(app, &setup)
-        .map(|o| o.tool.id)
-        .filter(|id| library.iter().any(|(t, _)| t == id))
-        .or_else(|| library.first().map(|(t, _)| *t));
+    let Some(new_kind) = Kind::new(kind) else { return };
+    // A new operation cuts with the chosen operation's tool when it can, else one that suits it.
+    let library = tools::library_tools(app);
+    let before = chosen_operation(app, &setup).map(|o| o.tool.id);
+    let tool = suited(&new_kind, before, &library, app.machining.units);
+    let units = tool.and_then(|id| library.iter().find(|t| t.id == id)).map(Tool::units).or(app.machining.units).unwrap_or(Units::Metric);
     let (side, direction, numbers) = settings(&new_kind);
     app.machining.setup_dialog = None;
-    app.machining.op_dialog = Some(OpDialog {
+    let mut dialog = OpDialog {
         op: None,
         setup: setup.id,
         setup_name: setup.name,
@@ -254,38 +303,17 @@ pub(super) fn open_new_operation(app: &mut SolveApp, kind: &'static str) {
         side,
         direction,
         numbers,
+        units,
+        seen: Vec::new(),
         passes: None,
         tab: TAB_TOOL,
         error: None,
-    });
+    };
+    take_picked(app, &mut dialog);
+    // What was picked before may be for something else: only a pick made now is refused.
+    dialog.error = None;
+    app.machining.op_dialog = Some(dialog);
     app.machining.open = true;
-}
-
-/// The operation kinds a new operation can be, in the order the dialog offers them.
-const KINDS: [&str; 4] = ["contour", "pocket", "adaptive", "drill"];
-
-/// A new operation of `kind`, with its kind's starting settings.
-fn new_kind_of(kind: &str) -> Kind {
-    match kind {
-        "pocket" => Kind::Pocket(Pocket::default()),
-        "adaptive" => Kind::Adaptive(Adaptive::default()),
-        "drill" => Kind::Drill(Drill::default()),
-        _ => Kind::Contour(Contour::default()),
-    }
-}
-
-/// The faces a kind cuts, to carry over when a new operation's kind is changed.
-fn faces_of(kind: &Kind) -> Vec<FaceRef> {
-    match kind {
-        Kind::Drill(d) => d.faces.clone(),
-        Kind::Contour(Contour { face, .. }) | Kind::Pocket(Pocket { face, .. }) | Kind::Adaptive(Adaptive { face, .. }) => {
-            if face.body.is_empty() {
-                Vec::new()
-            } else {
-                vec![face.clone()]
-            }
-        }
-    }
 }
 
 /// Opens the Operation dialog on the operation `id` of `setup`.
@@ -294,6 +322,7 @@ pub(super) fn open_operation(app: &mut SolveApp, setup: &SetupView, id: u32) {
     let (side, direction, numbers) = settings(&op.kind);
     let passes = app.machining.path.as_ref().filter(|p| p.key.0 == id).and_then(|p| p.summary.as_ref().ok().map(|(n, _, _)| *n));
     app.machining.setup_dialog = None;
+    show_picks(app, &op.kind);
     app.machining.op_dialog = Some(OpDialog {
         op: Some(op.id),
         setup: setup.id,
@@ -301,6 +330,8 @@ pub(super) fn open_operation(app: &mut SolveApp, setup: &SetupView, id: u32) {
         kind: op.kind,
         tool: Some(op.tool.id),
         original_tool: Some(op.tool.id),
+        units: op.tool.units(),
+        seen: app.session.selection.clone(),
         own_tool: Some(op.tool),
         name: op.name,
         side,
@@ -501,16 +532,16 @@ fn apply_setup(app: &mut SolveApp, d: &SetupDialog) -> Result<(), String> {
 
 fn show_operation(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(mut d) = app.machining.op_dialog.take() else { return };
+    // Picking in the design while the dialog is open changes what it cuts.
+    if app.session.selection != d.seen {
+        take_picked(app, &mut d);
+    }
     let text = Texts::new(app);
     let library = tools::library_tools(app);
     let tool: Option<Tool> =
         d.tool.and_then(|id| library.iter().find(|t| t.id == id).cloned().or_else(|| d.own_tool.clone().filter(|own| own.id == id)));
-    let kind_label = match &d.kind {
-        Kind::Contour(_) => &text.kind_contour,
-        Kind::Pocket(_) => &text.kind_pocket,
-        Kind::Drill(_) => &text.kind_drill,
-        Kind::Adaptive(_) => &text.kind_adaptive,
-    };
+    let kinds: Vec<&str> = KIND_IDS.iter().map(|id| kind_label(id)).collect();
+    let kind_label = kind_label(d.kind.id());
     let title = if d.op.is_some() { d.name.clone() } else { text.new_operation.replace("{kind}", kind_label) };
     let valid = tool.is_some() && has_geometry(&d.kind);
     let mut use_picked = false;
@@ -522,10 +553,16 @@ fn show_operation(app: &mut SolveApp, ctx: &egui::Context) {
             ui_kit::text(ui, &text.in_setup.replace("{setup}", &d.setup_name), ui_kit::Text::Note("machining_op_setup"));
             if d.op.is_none() {
                 // A new operation's type: the last one chosen to start with.
-                let names = [text.kind_contour.as_str(), text.kind_pocket.as_str(), text.kind_adaptive.as_str(), text.kind_drill.as_str()];
-                let mut index = KINDS.iter().position(|k| *k == kind_id(&d.kind)).unwrap_or(0);
-                if ui_kit::choice_row(ui, &text.operation_type, "machining_op_kind", &mut index, &names).changed() {
-                    new_kind = KINDS.get(index).copied();
+                let mut index = KIND_IDS.iter().position(|k| *k == d.kind.id()).unwrap_or(0);
+                let chosen = ui_kit::row(ui, &text.operation_type, |ui| {
+                    ui_kit::dropdown_previews(ui, "machining_op_kind", &mut index, &kinds, |ui, i| {
+                        if let Some(id) = KIND_IDS.get(i) {
+                            about(ui, id);
+                        }
+                    })
+                });
+                if chosen.changed() {
+                    new_kind = KIND_IDS.get(index).copied();
                 }
             }
             ui_kit::row(ui, &text.operation_name, |ui| ui_kit::text_field_reserving(ui, &mut d.name, kind_label, 0.0));
@@ -539,7 +576,9 @@ fn show_operation(app: &mut SolveApp, ctx: &egui::Context) {
                 TAB_GEOMETRY => use_picked = geometry_tab(ui, &text, &mut d),
                 TAB_HEIGHTS => {
                     length_row(ui, &text.clearance, &mut d.numbers.clearance, 0.5..=500.0);
-                    length_row(ui, &text.bottom_offset, &mut d.numbers.bottom_offset, -1000.0..=1000.0);
+                    if let Some(offset) = &mut d.numbers.bottom_offset {
+                        length_row(ui, &text.bottom_offset, offset, -1000.0..=1000.0);
+                    }
                     ui_kit::text(ui, &text.heights_note, ui_kit::Text::Note("machining_heights_note"));
                 }
                 TAB_PASSES => passes_tab(ui, &text, &mut d, tool.as_ref()),
@@ -548,26 +587,28 @@ fn show_operation(app: &mut SolveApp, ctx: &egui::Context) {
                 }
             });
             if !has_geometry(&d.kind) {
-                let need = if matches!(d.kind, Kind::Drill(_)) { &text.need_holes } else { &text.need_face };
-                ui_kit::text(ui, need, ui_kit::Text::Note("machining_need_geometry"));
+                ui_kit::text(ui, need(&d.kind), ui_kit::Text::Note("machining_need_geometry"));
             }
             if let Some(error) = &d.error {
                 ui_kit::text(ui, error, ui_kit::Text::Error("machining_op_error"));
             }
         });
-    if let Some(kind) = new_kind {
-        let faces = faces_of(&d.kind);
-        d.kind = new_kind_of(kind);
-        take_faces(&mut d.kind, faces);
+    if let Some(kind) = new_kind
+        && let Some(blank) = Kind::new(kind)
+    {
+        let before = std::mem::replace(&mut d.kind, blank);
+        d.kind.point_at(before.faces(), before.edges().to_vec());
+        take_picked(app, &mut d);
+        d.error = None;
         (d.side, d.direction, d.numbers) = settings(&d.kind);
+        d.tool = suited(&d.kind, d.tool, &library, Some(d.units));
+        d.units = d.tool.and_then(|id| library.iter().find(|t| t.id == id)).map_or(d.units, Tool::units);
         app.machining.last_kind = Some(kind);
     }
     if use_picked {
-        let faces = picked_faces(app);
-        if !faces.is_empty() {
-            take_faces(&mut d.kind, faces);
-        }
+        take_picked(app, &mut d);
     }
+    app.machining.units = Some(d.units);
     match action {
         ui_kit::Action::Ok if valid => match apply_operation(app, &d) {
             Ok(()) => {}
@@ -582,24 +623,83 @@ fn show_operation(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
-/// The Tool tab: the library's tools (plus the operation's own copy when the library no longer
-/// has it), and the chosen tool's sizes and feeds.
-fn tool_tab(ui: &mut egui::Ui, text: &Texts, d: &mut OpDialog, library: &[Tool], tool: Option<&Tool>) {
-    let mut ids: Vec<u32> = library.iter().map(|t| t.id).collect();
-    let mut names: Vec<&str> = library.iter().map(|t| t.name.as_str()).collect();
-    if let Some(own) = d.own_tool.as_ref().filter(|own| !ids.contains(&own.id)) {
-        ids.push(own.id);
-        names.push(own.name.as_str());
+/// What the operation `id` does, as its tooltip shows it: its name, a few words and a picture.
+fn about(ui: &mut egui::Ui, id: &str) {
+    let t = solidcraft_theme::Tokens::get();
+    ui.set_max_width(280.0);
+    ui.label(egui::RichText::new(kind_label(id)).strong());
+    let command = format!("machining.{id}");
+    if let Some(help) = crate::command_help::help(&command) {
+        ui.label(egui::RichText::new(help).color(t.text_dim));
     }
-    if names.is_empty() {
+    super::figures::illustration(ui, &command);
+}
+
+/// The name of the kind `id`.
+pub(super) fn kind_label(id: &str) -> &'static str {
+    match id {
+        "face" => tr!("cmd.machining.face"),
+        "adaptive" => tr!("cmd.machining.adaptive"),
+        "pocket" => tr!("cmd.machining.pocket"),
+        "slot" => tr!("cmd.machining.slot"),
+        "trace" => tr!("cmd.machining.trace"),
+        "thread" => tr!("cmd.machining.thread"),
+        "bore" => tr!("cmd.machining.bore"),
+        "circular" => tr!("cmd.machining.circular"),
+        "engrave" => tr!("cmd.machining.engrave"),
+        "chamfer" => tr!("cmd.machining.chamfer"),
+        "drill" => tr!("cmd.machining.drill"),
+        _ => tr!("cmd.machining.contour"),
+    }
+}
+
+/// What to pick for `kind`, while it has nothing.
+fn need(kind: &Kind) -> &'static str {
+    match kind.picks() {
+        Picks::Face if matches!(kind, Kind::Slot(_)) => tr!("ui.machining.need_slot"),
+        Picks::Face => tr!("ui.machining.need_face"),
+        Picks::Faces => tr!("ui.machining.need_faces"),
+        Picks::Holes => tr!("ui.machining.need_holes"),
+        Picks::Rounds => tr!("ui.machining.need_rounds"),
+        Picks::Edges => tr!("ui.machining.need_edges"),
+    }
+}
+
+/// The Tool tab: the library's tools of the system chosen (plus the operation's own copy when the
+/// library no longer has it), and the chosen tool's sizes, feeds and picture.
+fn tool_tab(ui: &mut egui::Ui, text: &Texts, d: &mut OpDialog, library: &[Tool], tool: Option<&Tool>) {
+    let own = d.own_tool.clone().filter(|own| !library.iter().any(|t| t.id == own.id));
+    let mut all: Vec<&Tool> = library.iter().chain(own.as_ref()).collect();
+    all.sort_by(|a, b| a.list_order(b));
+    if all.is_empty() {
         ui_kit::text(ui, &text.library_empty, ui_kit::Text::Note("machining_library_empty"));
         return;
     }
-    let mut index = d.tool.and_then(|id| ids.iter().position(|t| *t == id)).unwrap_or(0);
-    if ui_kit::choice_row(ui, &text.tool, "machining_op_tool", &mut index, &names).changed() || d.tool.is_none() {
-        d.tool = ids.get(index).copied();
+    let changed = tools::units_row(ui, &mut d.units);
+    let listed: Vec<&Tool> = all.iter().copied().filter(|t| t.units() == d.units).collect();
+    if changed && let Some(t) = tool.filter(|t| t.units() != d.units) {
+        // The nearest tool of the other system, one that can cut this when there is one.
+        let able: Vec<&Tool> = listed.iter().copied().filter(|t| d.kind.suits(t)).collect();
+        d.tool = t.nearest(able).or_else(|| t.nearest(listed.iter().copied())).map(|t| t.id);
+    }
+    if listed.is_empty() {
+        ui_kit::text(ui, tr!("ui.machining.no_tools_in_units"), ui_kit::Text::Note("machining_no_tools_in_units"));
+        return;
+    }
+    let mut index = d.tool.and_then(|id| listed.iter().position(|t| t.id == id)).unwrap_or(usize::MAX);
+    if tools::tool_row(ui, &text.tool, "machining_op_tool", &mut index, &listed) || d.tool.is_none() {
+        d.tool = listed.get(index).or(listed.first()).map(|t| t.id);
     }
     if let Some(t) = tool {
+        if !d.kind.suits(t) {
+            let wants = match &d.kind {
+                Kind::Thread(_) => tr!("ui.machining.wants_thread_mill"),
+                Kind::Engrave(_) | Kind::Chamfer(_) => tr!("ui.machining.wants_v_bit"),
+                Kind::Drill(_) => tr!("ui.machining.wants_drill"),
+                _ => tr!("ui.machining.wants_end_mill"),
+            };
+            ui_kit::text(ui, wants, ui_kit::Text::Error("machining_tool_wrong"));
+        }
         let sizes =
             text.tool_sizes.replace("{diameter}", &mm(t.diameter)).replace("{flutes}", &t.flutes.to_string()).replace("{flute}", &mm(t.flute_length));
         ui_kit::text(ui, &sizes, ui_kit::Text::Note("machining_tool_sizes"));
@@ -609,23 +709,38 @@ fn tool_tab(ui: &mut egui::Ui, text: &Texts, d: &mut OpDialog, library: &[Tool],
             .replace("{feed}", &format!("{:.0}", t.cutting.feed))
             .replace("{plunge}", &format!("{:.0}", t.cutting.plunge_feed));
         ui_kit::text(ui, &feeds, ui_kit::Text::Note("machining_tool_feeds"));
+        super::figures::tool(ui, t, None);
     }
 }
 
 /// The Geometry tab: what it cuts, the side and the holding tabs. Returns whether Use Selected
 /// was clicked.
 fn geometry_tab(ui: &mut egui::Ui, text: &Texts, d: &mut OpDialog) -> bool {
-    match &d.kind {
-        Kind::Drill(drill) => {
-            ui_kit::text(ui, &text.holes.replace("{count}", &drill.faces.len().to_string()), ui_kit::Text::Note("machining_holes"));
+    let (faces, edges) = (d.kind.faces(), d.kind.edges());
+    match (d.kind.picks(), faces.first()) {
+        (Picks::Face, Some(face)) => {
+            let which = face.name.clone().unwrap_or_else(|| (face.index + 1).to_string());
+            ui_kit::text(ui, &text.face_cut.replace("{face}", &which).replace("{body}", &face.body), ui_kit::Text::Note("machining_face"));
         }
-        Kind::Contour(Contour { face, .. }) | Kind::Pocket(Pocket { face, .. }) | Kind::Adaptive(Adaptive { face, .. }) => {
-            if !face.body.is_empty() {
-                let which = face.name.clone().unwrap_or_else(|| (face.index + 1).to_string());
-                ui_kit::text(ui, &text.face_cut.replace("{face}", &which).replace("{body}", &face.body), ui_kit::Text::Note("machining_face"));
-            }
+        (Picks::Face, None) => {}
+        (Picks::Holes, _) => {
+            ui_kit::text(ui, &text.holes.replace("{count}", &faces.len().to_string()), ui_kit::Text::Note("machining_holes"));
+        }
+        (Picks::Rounds, _) => {
+            ui_kit::text(ui, &tr!("ui.machining.rounds", count = &faces.len().to_string()), ui_kit::Text::Note("machining_rounds"));
+        }
+        (Picks::Faces, _) => {
+            ui_kit::text(ui, &tr!("ui.machining.faces_cut", count = &faces.len().to_string()), ui_kit::Text::Note("machining_faces"));
+        }
+        (Picks::Edges, _) => {
+            ui_kit::text(
+                ui,
+                &tr!("ui.machining.edges_cut", edges = &edges.len().to_string(), faces = &faces.len().to_string()),
+                ui_kit::Text::Note("machining_edges"),
+            );
         }
     }
+    ui_kit::text(ui, tr!("ui.machining.pick_any_time"), ui_kit::Text::Note("machining_pick_any_time"));
     let picked = ui_kit::button(ui, text.use_selected.as_str(), ui_kit::Button::Small).clicked();
     if let Some(saved) = d.side {
         let sides: Vec<&str> = text.sides.iter().map(String::as_str).collect();
@@ -641,31 +756,37 @@ fn geometry_tab(ui: &mut egui::Ui, text: &Texts, d: &mut OpDialog) -> bool {
             length_row(ui, &text.tab_height, &mut tabs.height, 0.1..=100.0);
         }
     }
+    super::kinds::geometry(ui, &mut d.kind);
     picked
 }
 
 /// The Passes tab: direction, stock to leave, stepdown, peck and load.
 fn passes_tab(ui: &mut egui::Ui, text: &Texts, d: &mut OpDialog, tool: Option<&Tool>) {
     let directions: Vec<&str> = text.directions.iter().map(String::as_str).collect();
-    let mut direction = DIRECTIONS.iter().position(|x| *x == d.direction).unwrap_or(0);
-    if ui_kit::choice_row(ui, &text.direction, "machining_op_direction", &mut direction, &directions).changed() {
-        d.direction = DIRECTIONS.get(direction).copied().unwrap_or_default();
+    if let Some(saved) = d.direction {
+        let mut direction = DIRECTIONS.iter().position(|x| *x == saved).unwrap_or(0);
+        if ui_kit::choice_row(ui, &text.direction, "machining_op_direction", &mut direction, &directions).changed() {
+            d.direction = DIRECTIONS.get(direction).copied();
+        }
     }
+    super::kinds::passes(ui, &mut d.kind, tool);
     if let Some(leave) = &mut d.numbers.stock_to_leave {
         length_row(ui, &text.stock_to_leave, leave, 0.0..=100.0);
     }
     // The stepdown: automatic, a number of passes or a pass depth.
+    let Some(stepdown) = &mut d.numbers.stepdown else { return };
     let auto_depth = match (&d.kind, tool) {
         (Kind::Adaptive(_), Some(t)) => (2.0 * t.diameter).min(t.flute_length),
+        (Kind::Chamfer(c), Some(_)) => c.width,
         (_, Some(t)) => t.cutting.stepdown,
         (_, None) => 1.0,
     };
-    let mut mode = STEP_MODES.iter().position(|m| *m == d.numbers.stepdown.mode).unwrap_or(0);
+    let mut mode = STEP_MODES.iter().position(|m| *m == stepdown.mode).unwrap_or(0);
     let modes: Vec<&str> = text.step_modes.iter().map(String::as_str).collect();
     let picked = ui_kit::row(ui, &text.stepdown, |ui| ui_kit::segmented(ui, &mut mode, &modes, ui_kit::Segments::default()));
     if picked && let Some(next) = STEP_MODES.get(mode) {
         // A count or depth not typed yet starts at what the operation cuts now.
-        let step = &mut d.numbers.stepdown;
+        let step = &mut *stepdown;
         step.mode = *next;
         if step.passes == 0 {
             step.passes = d.passes.and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0).unwrap_or(1);
@@ -674,11 +795,13 @@ fn passes_tab(ui: &mut egui::Ui, text: &Texts, d: &mut OpDialog, tool: Option<&T
             step.depth = auto_depth;
         }
     }
-    match d.numbers.stepdown.mode {
+    match stepdown.mode {
         StepMode::Auto => {
             let note = match &d.kind {
-                Kind::Adaptive(_) => &text.step_auto_adaptive,
+                Kind::Adaptive(_) => text.step_auto_adaptive.as_str(),
                 Kind::Drill(_) => &text.step_auto_drill,
+                Kind::Bore(_) => &text.step_auto_bore,
+                Kind::Chamfer(_) => tr!("ui.machining.step_auto_chamfer"),
                 _ => &text.step_auto,
             };
             ui_kit::text(ui, &note.replace("{depth}", &format!("{auto_depth:.2}")), ui_kit::Text::Note("machining_step_auto"));
@@ -688,11 +811,11 @@ fn passes_tab(ui: &mut egui::Ui, text: &Texts, d: &mut OpDialog, tool: Option<&T
         }
         StepMode::Passes => {
             ui_kit::row(ui, &text.pass_count, |ui| {
-                numeric::number(ui, &mut d.numbers.stepdown.passes, 1..=solidcraft_feature_machining::operation::MAX_STEP_PASSES, 0.05, "")
+                numeric::number(ui, &mut stepdown.passes, 1..=solidcraft_feature_machining::operation::MAX_STEP_PASSES, 0.05, "")
             });
         }
         StepMode::Depth => {
-            length_row(ui, &text.pass_depth, &mut d.numbers.stepdown.depth, 0.01..=500.0);
+            length_row(ui, &text.pass_depth, &mut stepdown.depth, 0.01..=500.0);
         }
     }
     if let Some(load) = &mut d.numbers.load {
@@ -709,7 +832,7 @@ fn apply_operation(app: &mut SolveApp, d: &OpDialog) -> Result<(), String> {
     match d.op {
         None => {
             p.insert("setup".into(), json!(d.setup));
-            p.insert("kind".into(), json!(kind_id(&d.kind)));
+            p.insert("kind".into(), json!(d.kind.id()));
             p.insert("tool".into(), json!(tool));
         }
         Some(id) => {
@@ -723,20 +846,29 @@ fn apply_operation(app: &mut SolveApp, d: &OpDialog) -> Result<(), String> {
     if !name.is_empty() {
         p.insert("name".into(), json!(name));
     }
-    match &d.kind {
-        Kind::Drill(drill) => {
-            p.insert("faces".into(), json!(drill.faces));
-        }
-        Kind::Contour(Contour { face, .. }) | Kind::Pocket(Pocket { face, .. }) | Kind::Adaptive(Adaptive { face, .. }) => {
-            p.insert("face".into(), json!(face));
-        }
+    let faces = d.kind.faces();
+    if d.kind.picks() == Picks::Face {
+        p.insert("face".into(), json!(faces.first()));
+    } else {
+        p.insert("faces".into(), json!(faces));
+    }
+    if d.kind.picks() == Picks::Edges {
+        p.insert("edges".into(), json!(d.kind.edges()));
+    }
+    let own = super::kinds::options(&d.kind);
+    if !own.is_empty() {
+        p.insert("options".into(), Value::Object(own));
     }
     if let Some(side) = d.side {
         p.insert("side".into(), json!(side));
     }
-    p.insert("direction".into(), json!(d.direction));
+    if let Some(direction) = d.direction {
+        p.insert("direction".into(), json!(direction));
+    }
     let n = &d.numbers;
-    p.insert("bottom_offset".into(), json!(n.bottom_offset));
+    if let Some(offset) = n.bottom_offset {
+        p.insert("bottom_offset".into(), json!(offset));
+    }
     p.insert("clearance".into(), json!(n.clearance));
     if let Some(leave) = n.stock_to_leave {
         p.insert("stock_to_leave".into(), json!(leave));
@@ -750,7 +882,9 @@ fn apply_operation(app: &mut SolveApp, d: &OpDialog) -> Result<(), String> {
     if let Some(load) = n.load {
         p.insert("load".into(), json!(load));
     }
-    p.insert("stepdown".into(), json!(n.stepdown));
+    if let Some(step) = n.stepdown {
+        p.insert("stepdown".into(), json!(step));
+    }
     let id = if d.op.is_some() { "machining.operation.edit" } else { "machining.operation.add" };
     try_run(app, id, &Value::Object(p)).map(|_| ())
 }

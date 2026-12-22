@@ -1051,7 +1051,7 @@ pub fn adaptive(outer: &Profile, islands: &[Profile], a: &Adaptive, tool: &Tool,
     let plunge = tool.cutting.plunge_feed;
     let pitch = tool.cutting.stepdown;
     let anticlockwise = a.direction == Direction::Climb;
-    let mut b = Builder { moves: Vec::new(), at: None, cut: 0.0, rapid: 0.0, minutes: 0.0 };
+    let mut b = Builder::new();
     // Over the top to `p`, down to just above `above` (cleared), then plunge to `z`.
     // Up to `travel` (no lower than the cutter is), over to `p`, down to `drop`, plunge to `z`.
     let hop = |b: &mut Builder, p: [f64; 2], travel: f64, drop: f64, z: f64| -> Result<()> {

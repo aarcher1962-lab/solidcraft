@@ -13,7 +13,17 @@ use crate::tools::Tool;
 use crate::{MachiningError, Result};
 
 mod adaptive;
+mod edges;
+mod engrave;
+mod facing;
+mod round;
+mod slot;
 pub use adaptive::adaptive;
+pub use edges::{chamfer, trace};
+pub use engrave::{Carving, engrave};
+pub use facing::facing;
+pub use round::{bore, circular, thread};
+pub use slot::slot;
 
 /// Most depth passes one operation makes.
 pub const MAX_PASSES: usize = 10_000;
@@ -94,6 +104,38 @@ struct Builder {
 }
 
 impl Builder {
+    fn new() -> Self {
+        Builder { moves: Vec::new(), at: None, cut: 0.0, rapid: 0.0, minutes: 0.0 }
+    }
+
+    /// Lifts to the clearance height and closes the toolpath.
+    fn finish(mut self, heights: Heights, passes: usize) -> Result<Toolpath> {
+        if let Some(a) = self.at {
+            self.rapid([a[0], a[1], heights.clear])?;
+        }
+        Ok(Toolpath { moves: self.moves, passes, cut_length: self.cut, rapid_length: self.rapid, minutes: self.minutes })
+    }
+
+    /// Lifts clear of the stock, moves over `to` and plunges there, unless the cutter is there.
+    fn enter(&mut self, to: [f64; 3], heights: Heights, plunge: f64) -> Result<()> {
+        if self.at.is_some_and(|a| hypot(a[0] - to[0], a[1] - to[1]) < 1e-3 && (a[2] - to[2]).abs() < 1e-3) {
+            return Ok(());
+        }
+        match self.at {
+            None => self.rapid([to[0], to[1], heights.clear])?,
+            Some(a) if a[2] < heights.lift => self.rapid([a[0], a[1], heights.lift])?,
+            Some(_) => {}
+        }
+        self.rapid([to[0], to[1], heights.lift])?;
+        self.line(to, plunge)
+    }
+
+    /// An arc about `centre` to `to`, turning by `sweep` radians, its height changing evenly.
+    fn arc(&mut self, to: [f64; 3], centre: [f64; 2], sweep: f64, feed: f64) -> Result<()> {
+        let (r, rise) = self.at.map_or((0.0, 0.0), |a| (hypot(a[0] - centre[0], a[1] - centre[1]), a[2] - to[2]));
+        self.push(Move::Arc { to, centre, anticlockwise: sweep > 0.0, feed }, hypot(r * sweep.abs(), rise))
+    }
+
     fn push(&mut self, m: Move, length: f64) -> Result<()> {
         if self.moves.len() >= MAX_MOVES {
             return Err(MachiningError::Invalid(format!("the toolpath needs more than {MAX_MOVES} moves")));
@@ -165,6 +207,13 @@ impl Seg {
             }
         }
     }
+}
+
+/// The pieces of a path, the last joining the first when it is closed.
+fn segs_of(pl: &Polyline<f64>) -> Vec<Seg> {
+    let v: Vec<_> = pl.iter_vertexes().collect();
+    let last = if pl.is_closed() { v.first() } else { None };
+    v.iter().enumerate().filter_map(|(i, a)| v.get(i + 1).or(last).map(|b| Seg::new(*a, *b))).filter(|s| s.length > 1e-9).collect()
 }
 
 /// Where the cutter goes over each tab, as distances along the path: `count` spans of `span` mm
@@ -273,9 +322,23 @@ pub fn pocket(outer: &Profile, islands: &[Profile], p: &Pocket, tool: &Tool, sto
         plines.push(pl);
     }
     let shape = Shape::from_plines(plines);
-    let options = ShapeOffsetOptions::new();
-    let radius = tool.diameter / 2.0;
     let step = (tool.diameter * tool.cutting.stepover).max(0.01);
+    let radius = tool.diameter / 2.0;
+    let levels = rings(&shape, radius + p.stock_to_leave, step, 0.9 * radius)?;
+    if levels.is_empty() {
+        return Err(MachiningError::Invalid(format!("a {:.3} mm tool doesn't fit inside this pocket", tool.diameter)));
+    }
+    let mut b = Builder::new();
+    let heights = Heights::new(stock_top, p.clearance);
+    clear_rings(&mut b, levels, p.direction, &depths, stock_top, step, heights, tool)?;
+    b.finish(heights, depths.len())
+}
+
+/// The rings that clear `shape`: the first `first` mm inside its edges, each next one `step`
+/// further in, until none fits. When a step is too long for a last ring to fit, one `last` mm
+/// further in is tried (within the cutter's reach of the middle).
+fn rings(shape: &Shape<f64>, first: f64, step: f64, last: f64) -> Result<Vec<Vec<Polyline<f64>>>> {
+    let options = ShapeOffsetOptions::new();
     let rings_of = |sh: &Shape<f64>| -> Vec<Polyline<f64>> {
         sh.ccw_plines
             .iter()
@@ -284,10 +347,10 @@ pub fn pocket(outer: &Profile, islands: &[Profile], p: &Pocket, tool: &Tool, sto
             .filter(|pl| pl.is_closed() && pl.vertex_count() >= 2 && pl.area().abs() > 1e-9)
             .collect()
     };
-    // Each level's rings, wall first. A level ends the clearing when no ring fits a further 0.9 of
-    // a radius in: then every point inside the last rings is within the cutter's reach.
+    // Each level's rings, wall first. A level ends the clearing when no ring fits a further `last`
+    // in: then every point inside the last rings is within the cutter's reach.
     let mut levels: Vec<Vec<Polyline<f64>>> = Vec::new();
-    let mut current = shape.parallel_offset(radius + p.stock_to_leave, &options);
+    let mut current = shape.parallel_offset(first, &options);
     let mut rings_total = 0;
     loop {
         let rings = rings_of(&current);
@@ -300,17 +363,42 @@ pub fn pocket(outer: &Profile, islands: &[Profile], p: &Pocket, tool: &Tool, sto
         }
         levels.push(rings);
         let mut next = current.parallel_offset(step, &options);
-        if rings_of(&next).is_empty() && step > 0.9 * radius {
-            next = current.parallel_offset(0.9 * radius, &options);
+        if rings_of(&next).is_empty() && step > last {
+            next = current.parallel_offset(last, &options);
         }
         current = next;
     }
-    if levels.is_empty() {
-        return Err(MachiningError::Invalid(format!("a {:.3} mm tool doesn't fit inside this pocket", tool.diameter)));
+    Ok(levels)
+}
+
+/// The heights rapid moves run at: across at `clear`, down to `lift` before a plunge.
+#[derive(Debug, Clone, Copy)]
+struct Heights {
+    clear: f64,
+    lift: f64,
+}
+
+impl Heights {
+    fn new(stock_top: f64, clearance: f64) -> Self {
+        Self { clear: stock_top + clearance, lift: stock_top + FEED_HEIGHT.min(clearance) }
     }
+}
+
+/// Cuts [`rings`] at each of `depths`, from the middle out.
+#[allow(clippy::too_many_arguments)]
+fn clear_rings(
+    b: &mut Builder,
+    levels: Vec<Vec<Polyline<f64>>>,
+    direction: Direction,
+    depths: &[f64],
+    top: f64,
+    step: f64,
+    heights: Heights,
+    tool: &Tool,
+) -> Result<()> {
     // Rings keep the shape's turning: anticlockwise round the walls, clockwise round islands. That
     // is climb milling with a clockwise spindle; conventional turns them all round.
-    let turn = p.direction == Direction::Conventional;
+    let turn = direction == Direction::Conventional;
     let levels: Vec<Vec<Vec<Seg>>> = levels
         .into_iter()
         .map(|rings| {
@@ -320,21 +408,18 @@ pub fn pocket(outer: &Profile, islands: &[Profile], p: &Pocket, tool: &Tool, sto
                     if turn {
                         pl.invert_direction_mut();
                     }
-                    let v: Vec<_> = pl.iter_vertexes().collect();
-                    v.iter().enumerate().filter_map(|(i, v1)| v.get(i + 1).or(v.first()).map(|v2| Seg::new(*v1, *v2))).collect()
+                    segs_of(&pl)
                 })
                 .collect()
         })
         .collect();
 
-    let clear = stock_top + p.clearance;
-    let lift = stock_top + FEED_HEIGHT.min(p.clearance);
+    let Heights { clear, lift } = heights;
     let feed = tool.cutting.feed;
     let plunge = tool.cutting.plunge_feed;
     let reach = 1.5 * step;
-    let mut b = Builder { moves: Vec::new(), at: None, cut: 0.0, rapid: 0.0, minutes: 0.0 };
-    let mut above = stock_top;
-    for &z in &depths {
+    let mut above = top;
+    for &z in depths {
         // Just above the depth already cleared: rapids may drop this far inside the pocket.
         let drop_to = (above + 0.5).min(lift);
         let mut last_level: Option<usize> = None;
@@ -370,16 +455,13 @@ pub fn pocket(outer: &Profile, islands: &[Profile], p: &Pocket, tool: &Tool, sto
                     }
                     b.line([first[0], first[1], z], plunge)?;
                 }
-                cut_round(&mut b, &ring, &[], z, z, feed, plunge)?;
+                cut_round(b, &ring, &[], z, z, feed, plunge)?;
                 last_level = Some(level);
             }
         }
         above = z;
     }
-    if let Some(a) = b.at {
-        b.rapid([a[0], a[1], clear])?;
-    }
-    Ok(Toolpath { moves: b.moves, passes: depths.len(), cut_length: b.cut, rapid_length: b.rapid, minutes: b.minutes })
+    Ok(())
 }
 
 /// How close a tool must be to a hole's size to plunge it rather than bore it (mm of radius).
@@ -431,27 +513,14 @@ pub fn drill(holes: &[Hole], d: &Drill, tool: &Tool, stock_top: f64) -> Result<T
         cut_depths(h.bottom + d.bottom_offset, tool, stock_top, &Stepdown::default())?;
     }
 
-    // Nearest hole next, from the first.
-    let mut order: Vec<Hole> = Vec::with_capacity(holes.len());
-    let mut left: Vec<Hole> = holes.to_vec();
-    let mut here = [holes[0].x, holes[0].y];
-    while !left.is_empty() {
-        let (k, _) = left.iter().enumerate().fold((0, f64::INFINITY), |best, (k, h)| {
-            let dist = hypot(h.x - here[0], h.y - here[1]);
-            if dist < best.1 { (k, dist) } else { best }
-        });
-        let h = left.swap_remove(k);
-        here = [h.x, h.y];
-        order.push(h);
-    }
-
+    let order = nearest_order(holes);
     let clear = stock_top + d.clearance;
     let lift = stock_top + FEED_HEIGHT.min(d.clearance);
     let feed = tool.cutting.feed;
     let plunge = tool.cutting.plunge_feed;
     let step = (tool.diameter * tool.cutting.stepover).max(0.01);
     let anticlockwise = d.direction == Direction::Climb;
-    let mut b = Builder { moves: Vec::new(), at: None, cut: 0.0, rapid: 0.0, minutes: 0.0 };
+    let mut b = Builder::new();
     let mut deepest_passes = 0;
     for h in &order {
         let bottom = h.bottom + d.bottom_offset;
@@ -506,26 +575,11 @@ pub fn drill(holes: &[Hole], d: &Drill, tool: &Tool, stock_top: f64) -> Result<T
                 }
                 deepest_passes = deepest_passes.max(pecks);
             } else {
-                // Helix down half a turn at a time, a full flat turn at the bottom, out by the centre.
                 let pitch = d.stepdown.step(stock_top - bottom, tool.cutting.stepdown);
                 b.line([start[0], start[1], stock_top], plunge)?;
-                let halves = ((stock_top - bottom) / (pitch / 2.0) - 1e-9).ceil().max(1.0);
-                if halves > (2 * MAX_PASSES) as f64 {
-                    return Err(MachiningError::Invalid(format!("the hole needs more than {MAX_PASSES} turns")));
-                }
-                let n = halves as usize;
-                let dz = (stock_top - bottom) / n as f64;
-                let half = std::f64::consts::PI * r;
-                let mut side = 1.0;
-                for i in 1..=n + 2 {
-                    side = -side;
-                    let z = if i >= n { bottom } else { stock_top - dz * i as f64 };
-                    let to = [h.x + side * r, h.y, z];
-                    let rise = b.at.map_or(0.0, |a| a[2] - z);
-                    b.push(Move::Arc { to, centre: [h.x, h.y], anticlockwise, feed }, hypot(half, rise))?;
-                }
+                let turns = helix_down(&mut b, [h.x, h.y], r, bottom, pitch, anticlockwise, feed)?;
                 b.line([h.x, h.y, bottom], feed)?;
-                deepest_passes = deepest_passes.max(n.div_ceil(2));
+                deepest_passes = deepest_passes.max(turns);
             }
         }
         b.rapid([h.x, h.y, lift])?;
@@ -534,6 +588,44 @@ pub fn drill(holes: &[Hole], d: &Drill, tool: &Tool, stock_top: f64) -> Result<T
         b.rapid([a[0], a[1], clear])?;
     }
     Ok(Toolpath { moves: b.moves, passes: deepest_passes, cut_length: b.cut, rapid_length: b.rapid, minutes: b.minutes })
+}
+
+/// The holes in the order they are cut: the nearest next, from the first.
+fn nearest_order(holes: &[Hole]) -> Vec<Hole> {
+    let mut order: Vec<Hole> = Vec::with_capacity(holes.len());
+    let mut left: Vec<Hole> = holes.to_vec();
+    let mut here = holes.first().map_or([0.0, 0.0], |h| [h.x, h.y]);
+    while !left.is_empty() {
+        let (k, _) = left.iter().enumerate().fold((0, f64::INFINITY), |best, (k, h)| {
+            let dist = hypot(h.x - here[0], h.y - here[1]);
+            if dist < best.1 { (k, dist) } else { best }
+        });
+        let h = left.swap_remove(k);
+        here = [h.x, h.y];
+        order.push(h);
+    }
+    order
+}
+
+/// From where the cutter is, a helix about `centre` down to `bottom`, half a turn at a time and
+/// at most `pitch` mm a turn, then a flat turn there. The cutter starts at `centre` + (`r`, 0).
+/// Returns the turns made.
+fn helix_down(b: &mut Builder, centre: [f64; 2], r: f64, bottom: f64, pitch: f64, anticlockwise: bool, feed: f64) -> Result<usize> {
+    let top = b.at.map_or(bottom, |a| a[2]);
+    let halves = ((top - bottom) / (pitch / 2.0) - 1e-9).ceil().max(1.0);
+    if !(halves <= (2 * MAX_PASSES) as f64) {
+        return Err(MachiningError::Invalid(format!("the hole needs more than {MAX_PASSES} turns")));
+    }
+    let n = halves as usize;
+    let dz = (top - bottom) / n as f64;
+    let sweep = if anticlockwise { std::f64::consts::PI } else { -std::f64::consts::PI };
+    let mut side = 1.0;
+    for i in 1..=n + 2 {
+        side = -side;
+        let z = if i >= n { bottom } else { top - dz * i as f64 };
+        b.arc([centre[0] + side * r, centre[1], z], centre, sweep, feed)?;
+    }
+    Ok(n.div_ceil(2))
 }
 
 /// The 2D contour toolpath round `profile`, from the stock top at `stock_top` down to the
@@ -580,7 +672,7 @@ pub fn contour(profile: &Profile, c: &Contour, tool: &Tool, stock_top: f64) -> R
     let feed_height = stock_top + FEED_HEIGHT.min(c.clearance);
     let feed = tool.cutting.feed;
     let plunge = tool.cutting.plunge_feed;
-    let mut b = Builder { moves: Vec::new(), at: None, cut: 0.0, rapid: 0.0, minutes: 0.0 };
+    let mut b = Builder::new();
     for mut path in loops {
         if (path.area() > 0.0) != anticlockwise {
             path.invert_direction_mut();

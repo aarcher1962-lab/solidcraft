@@ -20,8 +20,9 @@ use crate::{MachiningError, Result};
 /// 7: stock as the model's box, the box plus six offsets, or a fixed size centred or at the
 /// model's lower-left corner. 8: setups name the body they cut, and lay out copies of it. 9: stock
 /// placed from its sides, rounded up or taken from a body; work zero anywhere, X along any side;
-/// program name, comment and work offset.
-pub const FORMAT: u32 = 9;
+/// program name, comment and work offset. 10: facing, slots, traces, threads, bores, circular
+/// milling, engraving and chamfers; tools say their units and shank, and can be thread mills.
+pub const FORMAT: u32 = 10;
 
 /// The largest sidecar read (bytes). Projects are small; anything bigger is not ours.
 pub const MAX_SIDECAR_BYTES: usize = 8 * 1024 * 1024;

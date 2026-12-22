@@ -13,6 +13,7 @@ use serde_json::Value;
 use solidcraft_engine::params::bad;
 use solidcraft_engine::{Result, Session};
 use solidcraft_feature_machining::sim::{self, Check, Simulation, WarningKind};
+use solidcraft_feature_machining::{Bounds, Move, Tool};
 
 use crate::post::{Posted, program};
 use crate::reply;
@@ -52,6 +53,9 @@ pub struct CheckReport {
     /// One per `heights` column, row by row: 0 no part there, 1 as designed, 2 gouged (cut below
     /// the design), 3 stock left above the design.
     pub class: Vec<u8>,
+    /// The design's own height (mm) in each of those columns; null where there is no part. Lowered
+    /// where an operation marks the part on purpose: a trace, an engraving, a sharp edge's chamfer.
+    pub design: Vec<Option<f64>>,
     /// The part's area seen from above, and how much of it is gouged or has stock left (mm²).
     pub part_area: f64,
     pub gouge_area: f64,
@@ -137,12 +141,49 @@ struct Kept {
     body: Option<String>,
     /// Why the parts of an array are too close together, if they are.
     too_close: Option<String>,
-    stock: solidcraft_feature_machining::Bounds,
+    stock: Bounds,
     sim: Simulation,
     /// The design's top at the check points of a drawing this many columns on its longer side.
     design: Option<(usize, Vec<Option<f64>>)>,
     /// The whole program's problems, found with a drawing this many columns on its longer side.
     problems: Option<(usize, Vec<sim::Warning>)>,
+    /// The operations that cut the part's surface on purpose where the design shows no cut.
+    marks: Vec<Mark>,
+}
+
+/// An operation that marks the part on purpose.
+struct Mark {
+    tool: Tool,
+    moves: Vec<(usize, Move)>,
+    /// How far below the surface it means to cut (mm), and the heights of the surfaces it marks.
+    depth: f64,
+    levels: Vec<f64>,
+}
+
+/// Lowers the design's tops to where `marks` cut on purpose, so the check doesn't call a groove or
+/// a chamfer that was asked for a gouge. A cut deeper than asked, or in a surface at another
+/// height, still is one.
+fn lower_marked(
+    tops: &mut [Option<f64>],
+    points: &[[f64; 2]],
+    stock: &Bounds,
+    marks: &[Mark],
+    cells: usize,
+) -> solidcraft_feature_machining::Result<()> {
+    for m in marks {
+        let mut alone = Simulation::new(stock, &[&m.tool], &m.moves, cells)?;
+        alone.seek(f64::INFINITY);
+        for (top, [x, y]) in tops.iter_mut().zip(points) {
+            if let (Some(z), Some(cut)) = (*top, alone.height_at(*x, *y))
+                && cut < z
+                && z - cut <= m.depth + sim::CHECK_TOLERANCE
+                && m.levels.iter().any(|l| (l - z).abs() <= sim::CHECK_TOLERANCE)
+            {
+                *top = Some(cut);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn kept() -> &'static Mutex<Option<Kept>> {
@@ -172,10 +213,20 @@ pub(crate) fn simulate(s: &mut Session, p: &Value) -> Result<Value> {
         // One part of an array is enough to see: the others are cut the same.
         let Posted { setup, layout, too_close, program, .. } = program(s, CMD, params.setup, false)?;
         let stock = layout.first_block();
-        let tools: Vec<&solidcraft_feature_machining::Tool> = setup.operations.iter().map(|o| &o.tool).collect();
+        let tools: Vec<&Tool> = setup.operations.iter().map(|o| &o.tool).collect();
+        let mut marks = Vec::new();
+        for (i, op) in setup.operations.iter().enumerate() {
+            if let Some(depth) = op.kind.marks(&op.tool) {
+                let mut levels = crate::ops::mark_levels(s, CMD, op)?;
+                levels.sort_by(f64::total_cmp);
+                levels.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
+                let moves = program.moves.iter().filter(|(at, _)| *at == i).map(|(_, m)| (0, *m)).collect();
+                marks.push(Mark { tool: op.tool.clone(), moves, depth, levels });
+            }
+        }
         let sim = Simulation::new(&stock, &tools, &program.moves, cells).map_err(|e| bad(CMD, e.to_string()))?;
         let names = setup.operations.iter().map(|o| o.name.clone()).collect();
-        *guard = Some(Kept { key, names, body: setup.body.clone(), too_close, stock, sim, design: None, problems: None });
+        *guard = Some(Kept { key, names, body: setup.body.clone(), too_close, stock, sim, design: None, problems: None, marks });
     }
     let Some(k) = guard.as_mut() else {
         return Err(bad(CMD, "the simulation could not be kept"));
@@ -183,7 +234,9 @@ pub(crate) fn simulate(s: &mut Session, p: &Value) -> Result<Value> {
     k.sim.seek(wanted);
     if (params.check || params.problems) && k.design.as_ref().is_none_or(|(s, _)| *s != side) {
         let points = k.sim.check_points(side);
-        k.design = Some((side, design_tops(s, CMD, &k.stock, k.body.as_deref(), &points)?));
+        let mut tops = design_tops(s, CMD, &k.stock, k.body.as_deref(), &points)?;
+        lower_marked(&mut tops, &points, &k.stock, &k.marks, cells).map_err(|e| bad(CMD, e.to_string()))?;
+        k.design = Some((side, tops));
     }
     if params.problems
         && k.problems.as_ref().is_none_or(|(s, _)| *s != side)
@@ -202,13 +255,7 @@ pub(crate) fn simulate(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The design's top at each point (design X, Y): where a ray straight down from above
 /// everything first meets `body` (or any shown body, without one), decided on exact geometry; `None` where it meets none.
-fn design_tops(
-    s: &mut Session,
-    cmd: &str,
-    stock: &solidcraft_feature_machining::Bounds,
-    body: Option<&str>,
-    points: &[[f64; 2]],
-) -> Result<Vec<Option<f64>>> {
+fn design_tops(s: &mut Session, cmd: &str, stock: &Bounds, body: Option<&str>, points: &[[f64; 2]]) -> Result<Vec<Option<f64>>> {
     let above = crate::parts(s).all.map_or(stock.max[2], |m| m.max[2].max(stock.max[2])) + 1.0;
     let mut tops = Vec::with_capacity(points.len());
     for batch in points.chunks(RAYS_PER_CALL) {
@@ -277,6 +324,7 @@ fn report(setup: u32, k: &Kept, side: usize, check: Option<sim::DesignCheck>, pr
                     Check::Left => 3,
                 })
                 .collect(),
+            design: k.design.as_ref().map(|(_, t)| t.iter().map(|z| z.map(|z| (z * 1000.0).round() / 1000.0)).collect()).unwrap_or_default(),
             part_area: c.part_area,
             gouge_area: c.gouge_area,
             left_area: c.left_area,

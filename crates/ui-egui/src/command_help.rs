@@ -164,8 +164,13 @@ pub const DOCUMENTED: &[&str] = &[
     "library.export",
     "library.inspect",
     "machining.adaptive",
+    "machining.bore",
+    "machining.chamfer",
+    "machining.circular",
     "machining.contour",
     "machining.drill",
+    "machining.engrave",
+    "machining.face",
     "machining.operation.add",
     "machining.operation.edit",
     "machining.operation.move",
@@ -178,11 +183,14 @@ pub const DOCUMENTED: &[&str] = &[
     "machining.setup.edit",
     "machining.setup.remove",
     "machining.simulate",
+    "machining.slot",
+    "machining.thread",
     "machining.toolpath",
     "machining.tools.add",
     "machining.tools.edit",
     "machining.tools.list",
     "machining.tools.remove",
+    "machining.trace",
     "material.assign",
     "material.properties.validate",
     "mesh.convert",
@@ -525,6 +533,9 @@ fn band(source: &str, look: Look, px: u32) -> Option<egui::ColorImage> {
 
 /// Show the example picture of `command` when it has one.
 pub fn illustration(ui: &mut egui::Ui, command: &str) {
+    if crate::machining::illustration(ui, command) {
+        return;
+    }
     if let Some(texture) = picture(ui.ctx(), command) {
         let ppp = ui.ctx().pixels_per_point().max(0.5);
         ui.add_space(4.0);

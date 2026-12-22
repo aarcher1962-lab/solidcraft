@@ -106,7 +106,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&TOOLS_ADD_CONTRACT)
         .output(output_schema_for::<tools::ToolChanged>)
-        .params("kind? (flat_end_mill default, ball_end_mill, v_bit, drill), name? → tool (its id), library. Starts from sizes and feeds for a hobby router in wood"),
+        .params("kind? (flat_end_mill default, ball_end_mill, v_bit, drill, thread_mill), units? (metric|imperial), name? → tool (its id), library. Starts from sizes and feeds for a hobby router in wood"),
     CommandSpec::new("machining.tools.edit", "Edit Tool", solidcraft_engine::checked!("machining.tools.edit", tools::edit_tool))
         .icon("edit")
         .read_only()
@@ -115,7 +115,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TOOLS_EDIT_CONTRACT)
         .output(output_schema_for::<tools::ToolChanged>)
         .params(
-            "tool (id), changes ({name?, shape? ({kind: flat_end_mill|ball_end_mill} | {kind: v_bit, tip_angle, tip_diameter} | {kind: drill, point_angle}), \
+            "tool (id), changes ({name?, shape? ({kind: flat_end_mill|ball_end_mill} | {kind: v_bit, tip_angle, tip_diameter} | {kind: drill, point_angle} | {kind: thread_mill, tooth_angle, neck_diameter}), units? (metric|imperial), shank_diameter?, \
              diameter?, flutes?, flute_length?, stickout? (mm), cutting? ({spindle_rpm?, feed?, plunge_feed? (mm/min), stepdown? (mm), stepover? (share of the diameter)})}) \
              → tool, library. Refused, changing nothing, when the tool could not cut",
         ),
@@ -135,8 +135,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&OPERATION_ADD_CONTRACT)
         .output(output_schema_for::<ops::OperationChanged>)
         .params(
-            "setup (id), tool (library tool id; a copy is kept), kind? (contour (default) | pocket: clears inside a floor face's outline, leaving islands | drill: holes by their round walls | adaptive: clears like a pocket in deep levels, each sideways bite kept to about the load), \
-             faces? (drill: [{body, index}] the holes' walls; default: every face picked), peck? (drill: mm between chip-clearing lifts, 0 none), \
+            "setup (id), tool (library tool id; a copy is kept), kind? (contour (default) | pocket: clears inside a floor face's outline, leaving islands | drill: holes by their round walls | adaptive: clears like a pocket in deep levels, each sideways bite kept to about the load | \
+             face: levels the stock down to a face | slot | trace: follows edges | thread | bore | circular | engrave | chamfer), \
+             faces? ([{body, index}] for drill, bore, thread, circular (round walls), engrave, trace and chamfer (flat faces); default: every face picked), edges? ([{body, index}] for trace and chamfer; default: every edge picked), options? (the kind's own settings by name, as machining.project lists them, e.g. {pitch: 1.25} or {width: 1}), peck? (drill: mm between chip-clearing lifts, 0 none), \
              face? ({body, index}; default: the face picked in the design; flat and square to Z; a pocket's floor), \
              name?, side? (contours only: outside|inside|on), direction? (climb|conventional), bottom_offset? (mm below (-) or above the face), \
              stock_to_leave? (mm), clearance? (mm above the stock), tabs? (contours only: {count?, width?, height?}: holding tabs left on the deepest passes; count 0 for none), \
@@ -153,7 +154,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&NEW_OPERATION_CONTRACT)
         .output(output_schema_for::<ops::OperationChanged>)
-        .params("setup? (id; default the last), tool? (library tool id; default the first), face? ({body, index}; default the face picked), name? → operation, project. machining.operation.add with kind contour"),
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), face? ({body, index}; default the face picked), name? → operation, project. machining.operation.add with kind contour"),
     CommandSpec::new("machining.pocket", "Pocket", solidcraft_engine::checked!("machining.pocket", ops::new_pocket))
         .icon("extrude_cut")
         .read_only()
@@ -161,7 +162,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&NEW_OPERATION_CONTRACT)
         .output(output_schema_for::<ops::OperationChanged>)
-        .params("setup? (id; default the last), tool? (library tool id; default the first), face? (the floor; default the face picked), name? → operation, project. machining.operation.add with kind pocket"),
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), face? (the floor; default the face picked), name? → operation, project. machining.operation.add with kind pocket"),
     CommandSpec::new("machining.adaptive", "Adaptive Clearing", solidcraft_engine::checked!("machining.adaptive", ops::new_adaptive))
         .icon("coil")
         .read_only()
@@ -169,7 +170,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&NEW_OPERATION_CONTRACT)
         .output(output_schema_for::<ops::OperationChanged>)
-        .params("setup? (id; default the last), tool? (library tool id; default the first), face? (the floor; default the face picked), name? → operation, project. machining.operation.add with kind adaptive"),
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), face? (the floor; default the face picked), name? → operation, project. machining.operation.add with kind adaptive"),
     CommandSpec::new("machining.drill", "Drill", solidcraft_engine::checked!("machining.drill", ops::new_drill))
         .icon("hole")
         .read_only()
@@ -177,7 +178,71 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&NEW_OPERATION_CONTRACT)
         .output(output_schema_for::<ops::OperationChanged>)
-        .params("setup? (id; default the last), tool? (library tool id; default the first), faces? ([{body, index}] the holes' walls; default every face picked), name? → operation, project. machining.operation.add with kind drill"),
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), faces? ([{body, index}] the holes' walls; default every face picked), name? → operation, project. machining.operation.add with kind drill"),
+    CommandSpec::new("machining.face", "Face", solidcraft_engine::checked!("machining.face", ops::new_face))
+        .icon("offset_face")
+        .read_only()
+        .noundo()
+        .doc_only()
+        .contract(&NEW_OPERATION_CONTRACT)
+        .output(output_schema_for::<ops::OperationChanged>)
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), face? (the flat face to cut down to; default the face picked), name? → operation, project. machining.operation.add with kind face"),
+    CommandSpec::new("machining.slot", "Slot", solidcraft_engine::checked!("machining.slot", ops::new_slot))
+        .icon("slot")
+        .read_only()
+        .noundo()
+        .doc_only()
+        .contract(&NEW_OPERATION_CONTRACT)
+        .output(output_schema_for::<ops::OperationChanged>)
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), face? (the slot's floor, or a wall of a slot that goes right through; default the face picked), name? → operation, project. machining.operation.add with kind slot"),
+    CommandSpec::new("machining.trace", "Trace", solidcraft_engine::checked!("machining.trace", ops::new_trace))
+        .icon("trace")
+        .read_only()
+        .noundo()
+        .doc_only()
+        .contract(&NEW_OPERATION_CONTRACT)
+        .output(output_schema_for::<ops::OperationChanged>)
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), edges? ([{body, index}]), faces? (flat faces, for all their edges); default every edge and face picked, name? → operation, project. machining.operation.add with kind trace"),
+    CommandSpec::new("machining.thread", "Thread", solidcraft_engine::checked!("machining.thread", ops::new_thread))
+        .icon("thread")
+        .read_only()
+        .noundo()
+        .doc_only()
+        .contract(&NEW_OPERATION_CONTRACT)
+        .output(output_schema_for::<ops::OperationChanged>)
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), faces? ([{body, index}] the round walls of holes or bosses; default every face picked), name? → operation, project. machining.operation.add with kind thread"),
+    CommandSpec::new("machining.bore", "Bore", solidcraft_engine::checked!("machining.bore", ops::new_bore))
+        .icon("helix")
+        .read_only()
+        .noundo()
+        .doc_only()
+        .contract(&NEW_OPERATION_CONTRACT)
+        .output(output_schema_for::<ops::OperationChanged>)
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), faces? ([{body, index}] the holes' round walls; default every face picked), name? → operation, project. machining.operation.add with kind bore"),
+    CommandSpec::new("machining.circular", "Circular", solidcraft_engine::checked!("machining.circular", ops::new_circular))
+        .icon("circle")
+        .read_only()
+        .noundo()
+        .doc_only()
+        .contract(&NEW_OPERATION_CONTRACT)
+        .output(output_schema_for::<ops::OperationChanged>)
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), faces? ([{body, index}] the round walls of holes or bosses; default every face picked), name? → operation, project. machining.operation.add with kind circular"),
+    CommandSpec::new("machining.engrave", "Engrave", solidcraft_engine::checked!("machining.engrave", ops::new_engrave))
+        .icon("text")
+        .read_only()
+        .noundo()
+        .doc_only()
+        .contract(&NEW_OPERATION_CONTRACT)
+        .output(output_schema_for::<ops::OperationChanged>)
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), faces? ([{body, index}] flat faces; default every face picked), name? → operation, project. machining.operation.add with kind engrave"),
+    CommandSpec::new("machining.chamfer", "2D Chamfer", solidcraft_engine::checked!("machining.chamfer", ops::new_chamfer))
+        .icon("chamfer")
+        .read_only()
+        .noundo()
+        .doc_only()
+        .contract(&NEW_OPERATION_CONTRACT)
+        .output(output_schema_for::<ops::OperationChanged>)
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), edges? ([{body, index}]), faces? (flat faces, for all their edges); default every edge and face picked, name? → operation, project. machining.operation.add with kind chamfer"),
     CommandSpec::new("machining.operation.edit", "Edit Operation", solidcraft_engine::checked!("machining.operation.edit", ops::edit))
         .icon("edit")
         .read_only()
@@ -185,7 +250,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&OPERATION_EDIT_CONTRACT)
         .output(output_schema_for::<ops::OperationChanged>)
-        .params("operation (id), name?, tool? (library tool id, copied in), face?, side?, direction?, bottom_offset?, stock_to_leave?, clearance?, tabs? ({count?, width?, height?}), faces? (drill), peck? (drill), load? (adaptive), level_depth? (adaptive), stepdown? ({mode?: auto|passes|depth, passes?, depth?}) → operation, project"),
+        .params("operation (id), name?, tool? (library tool id, copied in), face?, side?, direction?, bottom_offset?, stock_to_leave?, clearance?, tabs? ({count?, width?, height?}), faces?, edges?, options? (the kind's own settings by name), peck? (drill), load? (adaptive), level_depth? (adaptive), stepdown? ({mode?: auto|passes|depth, passes?, depth?}) → operation, project"),
     CommandSpec::new("machining.operation.remove", "Remove Operation", solidcraft_engine::checked!("machining.operation.remove", ops::remove))
         .icon("delete")
         .read_only()

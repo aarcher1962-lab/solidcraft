@@ -27,6 +27,14 @@ fn machining_tab_has_setup_the_library_the_operations_and_the_actions() {
             "machining.pocket",
             "machining.adaptive",
             "machining.drill",
+            "machining.face",
+            "machining.slot",
+            "machining.trace",
+            "machining.thread",
+            "machining.bore",
+            "machining.circular",
+            "machining.engrave",
+            "machining.chamfer",
             "machining.simulate",
             "machining.post"
         ]

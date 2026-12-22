@@ -5,7 +5,8 @@
 //! answer: the stock's height map, where the cutter is, and any crash or rub it found. It also
 //! checks the stock against the design: columns cut into the part are drawn red, stock still
 //! standing above the part when the program ends amber. The slider has a red tick at each problem of the whole program.
-//! The stock, simulated or still a box, is green; [`Look`] says whether it shows and is solid.
+//! What an operation has cut down to the design is drawn in the part's own colour, so the finished
+//! surfaces stand out from the stock. The stock, simulated or still a box, is green; [`Look`] says whether it shows and is solid.
 
 use egui::{Color32, Pos2, Shape};
 use serde_json::{Value, json};
@@ -98,12 +99,16 @@ pub(super) struct SimView {
 /// 2 gouged, 3 stock left) and the totals.
 struct CheckView {
     class: Vec<u8>,
+    /// The design's own height in each column, where there is part.
+    design: Vec<Option<f64>>,
     gouge_area: f64,
     gouge_depth: f64,
     left_area: f64,
     left_depth: f64,
 }
 
+/// A column as designed.
+const DONE: u8 = 1;
 /// A column cut into the part.
 const GOUGE: u8 = 2;
 /// A column with stock left above the part.
@@ -282,8 +287,10 @@ fn read_check(c: &Value, columns: usize) -> Option<CheckView> {
     if class.len() != columns {
         return None;
     }
+    let design: Vec<Option<f64>> = c["design"].as_array().into_iter().flatten().map(Value::as_f64).collect();
     Some(CheckView {
         class,
+        design,
         gouge_area: c["gouge_area"].as_f64().unwrap_or(0.0),
         gouge_depth: c["gouge_depth"].as_f64().unwrap_or(0.0),
         left_area: c["left_area"].as_f64().unwrap_or(0.0),
@@ -583,23 +590,24 @@ pub(super) fn paint_edges(look: Look, stock: &Bounds, painter: &egui::Painter, p
     }
 }
 
-/// Draws the stock as cut so far (when [`Look`] shows it), the cutter, and where each problem was.
-pub(super) fn paint(sim: &SimView, look: Look, painter: &egui::Painter, proj: &crate::viewport::Proj) {
+/// Draws the stock as cut so far (when [`Look`] shows it), the finished surfaces in the colour
+/// `part`, the cutter, and where each problem was.
+pub(super) fn paint(sim: &SimView, look: Look, part: Color32, painter: &egui::Painter, proj: &crate::viewport::Proj) {
     if look.show_stock {
-        paint_stock(sim, look, painter, proj);
+        paint_stock(sim, look, part, painter, proj);
     }
     paint_cutter(sim, painter, proj);
 }
 
 /// The stock as cut so far. Columns are drawn farthest first, so nearer ones cover them (a height
 /// map needs no depth buffer).
-fn paint_stock(sim: &SimView, look: Look, painter: &egui::Painter, proj: &crate::viewport::Proj) {
+fn paint_stock(sim: &SimView, look: Look, part: Color32, painter: &egui::Painter, proj: &crate::viewport::Proj) {
     let t = solidcraft_theme::Tokens::get();
     let m = &sim.map;
     let back = proj.cam.basis().2;
     let (alpha, mark_alpha) = if look.translucent { (STOCK_ALPHA, MARK_ALPHA) } else { (255, 255) };
     let shade = |c: Color32, n: [f64; 3], alpha: u8| shaded(c, n, [back.x, back.y, back.z], alpha);
-    // Stock is green; what the cutter has cut is a paler green.
+    // Stock is green; what the cutter has cut is a paler green until it is down to the part.
     let stock = t.sel_face_kept;
     let cut = mix(stock, Color32::WHITE, 0.4);
     let gouge = mix(stock, t.error, 0.9);
@@ -607,9 +615,45 @@ fn paint_stock(sim: &SimView, look: Look, painter: &egui::Painter, proj: &crate:
     let class = |i: usize, j: usize| sim.check.as_ref().and_then(|c| c.class.get(j * m.nx + i).copied()).unwrap_or(0);
     let uncut = (sim.top - 1e-3) as f32;
     let finished = sim.minutes >= sim.total;
+    // The design's height in a column; the stock's bottom where there is no part.
+    let design = |i: usize, j: usize| sim.check.as_ref().and_then(|c| c.design.get(j * m.nx + i).copied().flatten()).unwrap_or(sim.bottom);
     let height = |i: usize, j: usize| m.z.get(j * m.nx + i).copied().filter(|z| z.is_finite()).map_or(sim.bottom, f64::from);
     let mut mesh = egui::Mesh::default();
     let mut quad = |corners: [[f64; 3]; 4], colour: Color32| add_face(&mut mesh, proj, corners, colour);
+    // The design's lowest and highest in a column and those round it: the stock's edge and the
+    // design's can fall a column apart, most of all along a curve.
+    let near = |i: usize, j: usize| {
+        let columns = (j.saturating_sub(1)..=(j + 1).min(m.ny.saturating_sub(1)))
+            .flat_map(|j| (i.saturating_sub(1)..=(i + 1).min(m.nx.saturating_sub(1))).map(move |i| (i, j)));
+        columns.map(|(i, j)| design(i, j)).fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), z| (low.min(z), high.max(z)))
+    };
+    // A wall from `h` down to its neighbour, `next` (none: the stock's own outside, which stays
+    // stock-coloured). The stretch where the design has a wall too is finished; the rest is cut.
+    let wall = |h: f64, at: (usize, usize), next: Option<(usize, usize)>| -> [(f64, f64, Color32, u8); 3] {
+        let Some((ni, nj)) = next else { return [(sim.bottom, h, stock, alpha), (h, h, stock, alpha), (h, h, stock, alpha)] };
+        let below = height(ni, nj);
+        if h <= below {
+            return [(h, h, cut, alpha); 3];
+        }
+        let to = near(at.0, at.1).1.clamp(below, h);
+        let from = near(ni, nj).0.clamp(below, h).min(to);
+        [(below, from, cut, alpha), (from, to, part, 255), (to, h, cut, alpha)]
+    };
+    // How bright a column's walls are, by the way the stock falls away round it: walls stand out
+    // from the level tops, and a round wall shades smoothly though its columns are square.
+    let tone = |i: usize, j: usize| {
+        let (mut fx, mut fy) = (0.0, 0.0);
+        for b in j.saturating_sub(2)..=(j + 2).min(m.ny.saturating_sub(1)) {
+            for a in i.saturating_sub(2)..=(i + 2).min(m.nx.saturating_sub(1)) {
+                let z = height(a, b);
+                fx -= (a as f64 - i as f64) * z;
+                fy -= (b as f64 - j as f64) * z;
+            }
+        }
+        let steep = cad_geom::det::hypot(fx, fy);
+        if steep < 1e-9 { 0.8 } else { (0.78 + 0.16 * (0.8 * fx - 0.6 * fy) / steep) as f32 }
+    };
+    let walls = |c: Color32, i: usize, j: usize| mix(Color32::BLACK, c, tone(i, j));
     // Farthest first. A column can only hide those farther from the eye along both X and Y, so
     // drawing by that distance (in columns, summed over X and Y) never draws one over a column
     // in front of it. Under perspective that is from the eye's own spot; looking along a
@@ -632,28 +676,28 @@ fn paint_stock(sim: &SimView, look: Look, painter: &egui::Painter, proj: &crate:
         let (xa, ya) = (m.x0 + i as f64 * m.cell, m.y0 + j as f64 * m.cell);
         let (xb, yb) = (xa + m.cell, ya + m.cell);
         // The sides that face the eye, down to the neighbour (or the stock bottom).
-        let toward_x = if plus_x(i) { (i + 1 < m.nx).then(|| height(i + 1, j)) } else { i.checked_sub(1).map(|n| height(n, j)) };
+        let toward_x = if plus_x(i) { (i + 1 < m.nx).then_some((i + 1, j)) } else { i.checked_sub(1).map(|n| (n, j)) };
         let x_face = if plus_x(i) { xb } else { xa };
-        let below = toward_x.unwrap_or(sim.bottom);
-        if h > below + 1e-4 {
-            let n = [if plus_x(i) { 1.0 } else { -1.0 }, 0.0, 0.0];
-            // The stock's own outside stays stock-coloured; walls the cutter left are cut.
-            let colour = if toward_x.is_some() { cut } else { stock };
-            quad([[x_face, ya, below], [x_face, yb, below], [x_face, yb, h], [x_face, ya, h]], shade(colour, n, alpha));
+        let n = [if plus_x(i) { 1.0 } else { -1.0 }, 0.0, 0.0];
+        for (low, high, colour, alpha) in wall(h, (i, j), toward_x) {
+            if high > low + 1e-4 {
+                quad([[x_face, ya, low], [x_face, yb, low], [x_face, yb, high], [x_face, ya, high]], shade(walls(colour, i, j), n, alpha));
+            }
         }
-        let toward_y = if plus_y(j) { (j + 1 < m.ny).then(|| height(i, j + 1)) } else { j.checked_sub(1).map(|n| height(i, n)) };
+        let toward_y = if plus_y(j) { (j + 1 < m.ny).then_some((i, j + 1)) } else { j.checked_sub(1).map(|n| (i, n)) };
         let y_face = if plus_y(j) { yb } else { ya };
-        let below = toward_y.unwrap_or(sim.bottom);
-        if h > below + 1e-4 {
-            let n = [0.0, if plus_y(j) { 1.0 } else { -1.0 }, 0.0];
-            let colour = if toward_y.is_some() { cut } else { stock };
-            quad([[xa, y_face, below], [xb, y_face, below], [xb, y_face, h], [xa, y_face, h]], shade(colour, n, alpha));
+        let n = [0.0, if plus_y(j) { 1.0 } else { -1.0 }, 0.0];
+        for (low, high, colour, alpha) in wall(h, (i, j), toward_y) {
+            if high > low + 1e-4 {
+                quad([[xa, y_face, low], [xb, y_face, low], [xb, y_face, high], [xa, y_face, high]], shade(walls(colour, i, j), n, alpha));
+            }
         }
         let (colour, alpha) = match class(i, j) {
             GOUGE => (gouge, mark_alpha),
             // Part way through, stock is still to be cut: what is left counts once the job is done.
             LEFT if finished => (left, alpha),
             _ if (h as f32) >= uncut => (stock, alpha),
+            DONE => (part, 255),
             _ => (cut, alpha),
         };
         quad([[xa, ya, h], [xb, ya, h], [xb, yb, h], [xa, yb, h]], shade(colour, [0.0, 0.0, 1.0], alpha));

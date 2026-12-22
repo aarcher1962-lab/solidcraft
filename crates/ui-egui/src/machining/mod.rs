@@ -9,8 +9,10 @@
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use solidcraft_feature_machining::tools::Units;
 use solidcraft_feature_machining::{
-    Array, Bounds, Direction, Kind, Layout, Offsets, Operation, ProgramOptions, Side, StepMode, Stepdown, Stock, StockPlace, Tabs, Turn, WorkOrigin,
+    Array, Bounds, Direction, KIND_IDS, Kind, Layout, Offsets, Operation, ProgramOptions, Side, StepMode, Stepdown, Stock, StockPlace, Tabs, Turn,
+    WorkOrigin,
 };
 
 use crate::{SolveApp, ui_kit};
@@ -19,7 +21,9 @@ mod body;
 mod browser;
 mod copies;
 mod dialogs;
+mod figures;
 mod form;
+mod kinds;
 mod numeric;
 mod sim;
 mod tools;
@@ -27,6 +31,7 @@ mod tools;
 pub(crate) use body::{hash_focus, hides, on_visibility};
 pub(crate) use browser::{menu_items, menu_valid, rows as browser_rows, run_menu};
 pub(crate) use copies::{bounds as copies_bounds, scene as copies_scene};
+pub(crate) use figures::illustration;
 pub(crate) use sim::showing as simulating;
 
 /// The ribbon tab's registry name.
@@ -50,6 +55,14 @@ pub const OPENS_CARD: &[&str] = &[
     "machining.pocket",
     "machining.adaptive",
     "machining.drill",
+    "machining.face",
+    "machining.slot",
+    "machining.trace",
+    "machining.thread",
+    "machining.bore",
+    "machining.circular",
+    "machining.engrave",
+    "machining.chamfer",
     "machining.simulate",
     "machining.post",
 ];
@@ -134,6 +147,8 @@ pub struct Machining {
     selected: Option<u32>,
     /// The tool library card.
     tools: tools::ToolsCard,
+    /// Metric or imperial tools, as last chosen.
+    units: Option<Units>,
     /// The design (session and file) last seen, so a first save or Save As writes the project too.
     seen_file: Option<(u64, Option<String>)>,
     /// The operation the card edits.
@@ -242,10 +257,6 @@ pub(crate) fn start(app: &mut SolveApp, id: &str) {
         return;
     }
     let kind = match id {
-        "machining.contour" => "contour",
-        "machining.pocket" => "pocket",
-        "machining.adaptive" => "adaptive",
-        "machining.drill" => "drill",
         "machining.simulate" | "machining.post" => {
             refresh(app);
             let report = app.machining.report.clone().unwrap_or(Value::Null);
@@ -266,10 +277,13 @@ pub(crate) fn start(app: &mut SolveApp, id: &str) {
             body::begin_setup(app, None);
             return;
         }
-        _ => {
-            run(app, id, &json!({}));
-            return;
-        }
+        _ => match KIND_IDS.iter().find(|kind| id.strip_prefix("machining.") == Some(**kind)) {
+            Some(kind) => *kind,
+            None => {
+                run(app, id, &json!({}));
+                return;
+            }
+        },
     };
     app.machining.sim = None;
     dialogs::open_new_operation(app, kind);
@@ -1111,15 +1125,9 @@ struct Texts {
     edit_setup: String,
     edit_operation: String,
     new_operation: String,
-    kind_contour: String,
-    kind_pocket: String,
-    kind_adaptive: String,
-    kind_drill: String,
     in_setup: String,
     operation_name: String,
     use_selected: String,
-    need_face: String,
-    need_holes: String,
     library_empty: String,
     stock_size: String,
     origin_at: String,
@@ -1147,6 +1155,7 @@ struct Texts {
     step_auto: String,
     step_auto_adaptive: String,
     step_auto_drill: String,
+    step_auto_bore: String,
     automatic: String,
     peck: String,
     holes: String,
@@ -1199,15 +1208,9 @@ impl Texts {
             edit_setup: tr!(app, "cmd.machining.setup.edit").to_string(),
             edit_operation: tr!(app, "cmd.machining.operation.edit").to_string(),
             new_operation: tr!(app, "ui.machining.new_operation", kind = "{kind}").to_string(),
-            kind_contour: tr!(app, "cmd.machining.contour").to_string(),
-            kind_pocket: tr!(app, "cmd.machining.pocket").to_string(),
-            kind_adaptive: tr!(app, "cmd.machining.adaptive").to_string(),
-            kind_drill: tr!(app, "cmd.machining.drill").to_string(),
             in_setup: tr!(app, "ui.machining.in_setup", setup = "{setup}").to_string(),
             operation_name: tr!(app, "ui.machining.operation_name").to_string(),
             use_selected: tr!(app, "ui.machining.use_selected").to_string(),
-            need_face: tr!(app, "ui.machining.need_face").to_string(),
-            need_holes: tr!(app, "ui.machining.need_holes").to_string(),
             library_empty: tr!(app, "ui.machining.library_empty").to_string(),
             stock_size: tr!(app, "ui.machining.stock_size", x = "{x}", y = "{y}", z = "{z}").to_string(),
             origin_at: tr!(app, "ui.machining.origin_at", x = "{x}", y = "{y}", z = "{z}").to_string(),
@@ -1245,6 +1248,7 @@ impl Texts {
             step_auto: tr!(app, "ui.machining.step_auto_note", depth = "{depth}").to_string(),
             step_auto_adaptive: tr!(app, "ui.machining.step_auto_adaptive", depth = "{depth}").to_string(),
             step_auto_drill: tr!(app, "ui.machining.step_auto_drill", depth = "{depth}").to_string(),
+            step_auto_bore: tr!(app, "ui.machining.step_auto_bore", depth = "{depth}").to_string(),
             automatic: tr!(app, "ui.machining.automatic_note").to_string(),
             peck: tr!(app, "ui.machining.peck").to_string(),
             holes: tr!(app, "ui.machining.holes", count = "{count}").to_string(),
@@ -1368,74 +1372,52 @@ fn read_path(key: (u32, u64, u64), reply: &Value) -> PathView {
 const STEP_MODES: [StepMode; 3] = [StepMode::Auto, StepMode::Passes, StepMode::Depth];
 
 /// An operation's lengths as the card edits them; each `None` is a value its kind doesn't have.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Numbers {
-    bottom_offset: f64,
+    bottom_offset: Option<f64>,
     stock_to_leave: Option<f64>,
     clearance: f64,
     tabs: Option<Tabs>,
     peck: Option<f64>,
     /// Adaptive clearing: the load width (0 = automatic).
     load: Option<f64>,
-    stepdown: Stepdown,
+    stepdown: Option<Stepdown>,
 }
 
-/// An operation's side (contours only), direction and lengths.
-fn settings(kind: &Kind) -> (Option<Side>, Direction, Numbers) {
+/// An operation's side, direction and lengths, each where its kind has one. What only some kinds
+/// have is in [`kinds`].
+fn settings(kind: &Kind) -> (Option<Side>, Option<Direction>, Numbers) {
+    let n = |bottom_offset: Option<f64>, stock_to_leave: Option<f64>| Numbers {
+        bottom_offset,
+        stock_to_leave,
+        clearance: kind.clearance(),
+        stepdown: kind.stepdown(),
+        ..Numbers::default()
+    };
     match kind {
-        Kind::Contour(c) => (
-            Some(c.side),
-            c.direction,
-            Numbers {
-                bottom_offset: c.bottom_offset,
-                stock_to_leave: Some(c.stock_to_leave),
-                clearance: c.clearance,
-                tabs: Some(c.tabs),
-                peck: None,
-                load: None,
-                stepdown: kind.stepdown(),
-            },
-        ),
-        Kind::Pocket(p) => (
-            None,
-            p.direction,
-            Numbers {
-                bottom_offset: p.bottom_offset,
-                stock_to_leave: Some(p.stock_to_leave),
-                clearance: p.clearance,
-                tabs: None,
-                peck: None,
-                load: None,
-                stepdown: kind.stepdown(),
-            },
-        ),
-        Kind::Drill(d) => (
-            None,
-            d.direction,
-            Numbers {
-                bottom_offset: d.bottom_offset,
-                stock_to_leave: None,
-                clearance: d.clearance,
-                tabs: None,
-                peck: Some(d.peck),
-                load: None,
-                stepdown: kind.stepdown(),
-            },
-        ),
-        Kind::Adaptive(a) => (
-            None,
-            a.direction,
-            Numbers {
-                bottom_offset: a.bottom_offset,
-                stock_to_leave: Some(a.stock_to_leave),
-                clearance: a.clearance,
-                tabs: None,
-                peck: None,
-                load: Some(a.load),
-                stepdown: kind.stepdown(),
-            },
-        ),
+        Kind::Contour(c) => (Some(c.side), Some(c.direction), Numbers { tabs: Some(c.tabs), ..n(Some(c.bottom_offset), Some(c.stock_to_leave)) }),
+        Kind::Pocket(p) => (None, Some(p.direction), n(Some(p.bottom_offset), Some(p.stock_to_leave))),
+        Kind::Drill(d) => (None, Some(d.direction), Numbers { peck: Some(d.peck), ..n(Some(d.bottom_offset), None) }),
+        Kind::Adaptive(a) => (None, Some(a.direction), Numbers { load: Some(a.load), ..n(Some(a.bottom_offset), Some(a.stock_to_leave)) }),
+        Kind::Face(f) => (None, Some(f.direction), n(Some(f.bottom_offset), None)),
+        Kind::Slot(s) => (None, Some(s.direction), n(Some(s.bottom_offset), None)),
+        Kind::Trace(t) => (Some(t.side), Some(t.direction), n(None, None)),
+        Kind::Thread(t) => (None, Some(t.direction), n(Some(t.bottom_offset), None)),
+        Kind::Bore(b) => (None, Some(b.direction), n(Some(b.bottom_offset), Some(b.stock_to_leave))),
+        Kind::Circular(c) => (None, Some(c.direction), n(Some(c.bottom_offset), Some(c.stock_to_leave))),
+        Kind::Engrave(_) => (None, None, n(None, None)),
+        Kind::Chamfer(c) => (None, Some(c.direction), n(None, None)),
     }
+}
+
+/// The colour of the part a setup cuts: its body's, else the first body shown.
+fn part_colour(app: &SolveApp, setup: &SetupView) -> egui::Color32 {
+    let world = app.session.world_state().ok();
+    let body = world.as_ref().and_then(|w| w.bodies.iter().find(|b| setup.body.as_ref().map_or_else(|| app.body_visible(&b.name), |n| *n == b.name)));
+    body.map_or(solidcraft_theme::Tokens::get().body, |b| {
+        let ([r, g, b, _], _) = crate::viewport::body_face_rgba(app, b);
+        egui::Color32::from_rgb(r, g, b)
+    })
 }
 
 /// While the card is open: the chosen setup's stock box and its work zero's axes.
@@ -1467,7 +1449,7 @@ pub(crate) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
     let origin = Some(setup.origin.point(&stock, setup.part_box));
     let simulated = app.machining.sim.as_ref().filter(|s| s.setup == setup.id);
     if let Some(sim) = simulated {
-        sim::paint(sim, look, painter, proj);
+        sim::paint(sim, look, part_colour(app, &setup), painter, proj);
         sim::paint_edges(look, &stock, painter, proj);
     } else {
         sim::paint_box(look, &stock, painter, proj);

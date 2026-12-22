@@ -127,7 +127,7 @@ fn a_setup_posts_grbl_code_in_work_coordinates() {
     assert_eq!(posted["operations"], 1);
     assert_eq!(posted["tool_changes"], 0);
     assert!(text.contains("G21 G90 G17 G94\nG54\n"), "{text}");
-    assert!(text.trim_end().ends_with("M5\nM30"));
+    assert!(text.trim_end().ends_with("M5\nG53 G0 Z0\nG53 G0 X0 Y0\nM30"));
     assert!(!text.lines().any(|l| l.starts_with("M6") || l.starts_with("G8")), "GRBL has no tool changer or canned cycles");
     // Zero is on the stock top (1 mm above the plate); the deepest cut is 0.3 mm under the plate.
     let lowest = text
@@ -482,4 +482,99 @@ fn moving_an_operation_changes_the_run_order_and_new_stock_modes_place() {
         .clone();
     assert_eq!(b["min"][0], model_min[0], "{b}");
     assert_eq!(b["min"][1], model_min[1], "{b}");
+}
+
+/// The first of `list` of `reply` that `want` accepts.
+fn index_where(reply: &Value, list: &str, want: impl Fn(&Value) -> bool) -> u64 {
+    reply[list]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .find(|r| want(r))
+        .and_then(|r| r["index"].as_u64())
+        .unwrap_or_else(|| panic!("none of {}", reply[list]))
+}
+
+#[test]
+fn every_2d_operation_cuts_a_real_part_without_harming_it() {
+    let mut s = session();
+    s.execute("solid.box", &json!({"length": 100, "width": 60, "height": 12, "body_name": "Block"})).expect("box");
+    let measured = s.execute("machining.setup.add", &json!({})).expect("setup");
+    let min: [f64; 3] = serde_json::from_value(measured["project"]["model_box"]["min"].clone()).expect("min");
+    let top = min[2] + 12.0;
+    let mut round = |x: f64, y: f64, diameter: f64, deep: f64| {
+        let p = json!({"diameter": diameter, "height": deep, "base": [min[0] + x, min[1] + y, top - deep], "operation": "cut", "targets": ["Block"]});
+        s.execute("solid.cylinder", &p).expect("hole");
+    };
+    // A through hole, a wide shallow one and a slot.
+    round(20.0, 20.0, 16.0, 12.0);
+    round(75.0, 38.0, 30.0, 5.0);
+    let slot =
+        json!({"length": 30, "width": 5, "height": 3, "corner": [min[0] + 10.0, min[1] + 46.0, top - 3.0], "operation": "cut", "targets": ["Block"]});
+    s.execute("solid.box", &slot).expect("slot");
+    let faces = s.execute("model.faces", &json!({"body": "Block"})).expect("faces");
+    let flat_at = |z: f64| {
+        index_where(&faces, "faces", |f| {
+            f["plane_normal"][2].as_f64().is_some_and(|n| n > 0.999) && f["centroid"][2].as_f64().is_some_and(|c| (c - z).abs() < 1e-6)
+        })
+    };
+    let wall = |x: f64| {
+        index_where(&faces, "faces", |f| {
+            f["surface_type"] == "cylinder"
+                && f["centroid"][0].as_f64().is_some_and(|c| (c - min[0] - x).abs() < 6.0)
+                && f["centroid"][1].as_f64().is_some_and(|c| c < min[1] + 40.0)
+        })
+    };
+    let face = |index: u64| json!({"body": "Block", "index": index});
+    let edges = s.execute("model.edges", &json!({"body": "Block"})).expect("edges");
+    let front = index_where(&edges, "edges", |e| {
+        let near = |p: &Value| p[1].as_f64().is_some_and(|y| (y - min[1]).abs() < 1e-6) && p[2].as_f64().is_some_and(|z| (z - top).abs() < 1e-6);
+        near(&e["start"]) && near(&e["end"])
+    });
+
+    let tools = s.execute("machining.tools.list", &json!({})).expect("tools");
+    let tool = |kind: &str, wide: f64| {
+        let all = tools["tools"].as_array().expect("tools");
+        let fits = |t: &&Value| t["shape"]["kind"] == kind && t["diameter"].as_f64().is_some_and(|d| d > wide);
+        all.iter().find(fits).and_then(|t| t["id"].as_u64()).expect(kind)
+    };
+    let (mill, bit, threads) = (tool("flat_end_mill", 5.0), tool("v_bit", 0.0), tool("thread_mill", 0.0));
+    let mut ids = Vec::new();
+    for (kind, tool, more) in [
+        ("face", mill, json!({"face": face(flat_at(top)), "options": {"area": "stock", "angle": 90.0, "one_way": true}})),
+        ("circular", mill, json!({"faces": [face(wall(75.0))]})),
+        ("bore", mill, json!({"faces": [face(wall(20.0))], "bottom_offset": -0.2, "options": {"repeat": true, "clear_middle": true}})),
+        ("slot", 1, json!({"face": face(flat_at(top - 3.0))})),
+        ("thread", threads, json!({"faces": [face(wall(20.0))], "options": {"pitch": 1.5, "passes": 2}})),
+        ("trace", bit, json!({"edges": [face(front)], "options": {"depth": 0.5}})),
+        ("engrave", bit, json!({"faces": [face(flat_at(top - 5.0))], "options": {"max_depth": 1.0}})),
+        ("chamfer", bit, json!({"faces": [face(flat_at(top))], "options": {"width": 0.6, "tip_offset": 0.2}})),
+    ] {
+        let mut p = json!({"setup": 1, "tool": tool, "kind": kind});
+        for (k, v) in more.as_object().expect("object") {
+            p[k] = v.clone();
+        }
+        let added = s.execute("machining.operation.add", &p).unwrap_or_else(|e| panic!("{kind}: {e}"));
+        let op = added["operation"].as_u64().expect("id");
+        match s.execute("machining.toolpath", &json!({"operation": op})) {
+            Ok(path) => assert!(path["minutes"].as_f64().is_some_and(|m| m > 0.0), "{kind}: {path}"),
+            Err(e) => panic!("{kind}: {e}"),
+        }
+        ids.push((kind, op));
+    }
+    let sim = s.execute("machining.simulate", &json!({"setup": 1, "check": true, "problems": true, "side": 120})).expect("simulates");
+    assert_eq!(sim["problems"], json!([]), "nothing is hit or gouged");
+    let check = &sim["check"];
+    assert_eq!(check["class"].as_array().map(Vec::len), check["design"].as_array().map(Vec::len));
+    let posted = s.execute("machining.post", &json!({"setup": 1, "preview": true}));
+    println!("{}", posted.map_or_else(|e| e.to_string(), |p| p.to_string().chars().take(300).collect()));
+
+    // Settings of another kind, or hostile ones, are refused and change nothing.
+    for (kind, op) in &ids {
+        for bad in [json!({"nonsense": 1}), json!({"clearance": -5}), json!({"faces": 3}), json!([])] {
+            assert!(s.execute("machining.operation.edit", &json!({"operation": op, "options": bad})).is_err(), "{kind} {bad}");
+        }
+    }
+    let op = ids[0].1;
+    assert!(s.execute("machining.operation.edit", &json!({"operation": op, "edges": [face(front)]})).is_err(), "facing follows no edges");
 }

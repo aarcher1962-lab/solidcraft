@@ -106,7 +106,8 @@ Or double-click `arlen-pull-and-run.cmd` in `C:\Dev\solidcraft` (it runs the scr
 - **GRBL post** (bite 5): the card's **Post for GRBL** writes `<design>-<setup>.nc` beside the saved design (`machining.post`; `path` writes elsewhere). Maths in `feature-machining/src/post.rs`, tested on its own.
   - Header: a title and the work zero in words, then `G21 G90 G17 G94`, `G54`, and a lift to the safe height (the highest clearance) before any sideways move.
   - Coordinates are work coordinates: design minus the setup's work zero. Three decimals.
-  - `M3 S<rpm>` then a 3 s dwell (`G4 P3`) whenever the speed changes; `M5`, `M30` at the end.
+  - `M3 S<rpm>` then a 3 s dwell (`G4 P3`) whenever the speed changes.
+  - At the end and before each tool change it parks: `M5`, `G53 G0 Z0`, `G53 G0 X0 Y0` (machine zero, Z first), then `M30`, or `M0` and the next tool. `G53` needs a homed machine, which the program's heading says. After a change the next cut's X Y is reached with Z still up.
   - A different cutter (not just different feeds) stops the spindle, lifts, and pauses with `M0` and a comment to fit the cutter and zero Z again. No `M6`, no `T` words, no canned cycles.
   - Rapids never move sideways and down together: a climbing rapid moves Z first, a descending one Z last.
   - Arcs are `G2`/`G3` with `I`/`J` from the start. An arc whose radii differ by over 0.002 mm, or shorter than 0.01 mm, is written as `G1` (GRBL refuses the first and reads the second as a whole circle).
@@ -179,6 +180,14 @@ Or double-click `arlen-pull-and-run.cmd` in `C:\Dev\solidcraft` (it runs the scr
 - **Stock additions** (bite 14): one offset for all four sides or one each; sizes rounded up to a multiple (shared by both sides in X and Y, on top in Z); a fixed block placed from its sides axis by axis; another body's box (`stock_body`; reported as a fixed size, and turned into one by any other stock or array edit).
 - **Turned axes**: only the post turns. `Program::moves` stays in design coordinates, so the simulation and preview need nothing.
 - **Sidecar format 9** adds all of the above to a setup. Older files load with the defaults and post the same program.
+- **The rest of the 2D operations** (bite 15): Face, Slot, Trace, Thread, Bore, Circular, Engrave and 2D Chamfer, twelve kinds in all (`operation/more.rs`, `toolpath/{facing,slot,round,edges,engrave}.rs`). Sidecar format 10.
+  - The Operation dialog follows the design's selection while it is open: a click on another face changes what the operation cuts. Kinds that cut one face keep the last one clicked. A face the kind can't use is refused with what to pick instead. `kinds.rs` holds the fields only some kinds have; they go to the engine in `options`.
+  - Facing is posted once for a whole array; the others once a part.
+  - Trace, Engrave and a sharp edge's Chamfer cut below the design's surface on purpose: the design check expects those cuts (`marks`), so they are no gouges.
+  - Thread mills are simulated by their neck, so the thread itself doesn't show.
+  - Tooltips' pictures and the tool's side view are drawn in `figures.rs`, our own drawings.
+- **Tool library format 2**: tools say whether they are metric or imperial (worked out from the diameter when missing) and may have a shank of another size; thread mills. A format 1 library gains one thread mill when read. Lists are by type, then diameter, and show one system at a time.
+- **Finished surfaces in the part's colour**: while simulating, a floor cut down to the design, and the stretch of a wall the design has too, are drawn solid in the body's own colour. `machining.simulate`'s check gives the design's height in each column (`design`) for this.
 - **Left out**: round and tube stock (the simulation's stock is a box), turning, and setups tilted or flipped over.
 - **Amber "stock left" text** shows only once the simulation is at the end, like the amber drawing.
 - **Sidecar format 3** adds `operations` per setup. Setups and operations share one id sequence. Format 2 files load with no operations.
@@ -198,6 +207,7 @@ Or double-click `arlen-pull-and-run.cmd` in `C:\Dev\solidcraft` (it runs the scr
 12. Browser reordering, shuttle buttons, speeds, problem ticks, green stock with Show/Translucent. *(done)*
 13. A body for each setup, shown alone; Multipart Array on the Stock page. *(done)*
 14. Numbers taken whole and digits only; the Setup dialog's three tabs. *(done)*
+15. The other eight 2D operations, tooltips with pictures, the tool drawing, metric and imperial tools, parking at machine zero, finished surfaces in the part's colour. *(done)*
 
 ## Build notes
 - **Check the real app, not only tests.** The bite 1–3 tests read the ribbon table and passed while the real ribbon was fine, but the user's PC ran an old local `arlen` commit (6ce710c480, never pushed) because `git pull` stopped on the diverged branch. Ask for `git log -1 --oneline` when the app looks wrong.

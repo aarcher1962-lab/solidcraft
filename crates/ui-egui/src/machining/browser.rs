@@ -38,6 +38,14 @@ fn kind_icon(kind: &Kind) -> &'static str {
         Kind::Pocket(_) => "extrude_cut",
         Kind::Adaptive(_) => "coil",
         Kind::Drill(_) => "hole",
+        Kind::Face(_) => "offset_face",
+        Kind::Slot(_) => "slot",
+        Kind::Trace(_) => "trace",
+        Kind::Thread(_) => "thread",
+        Kind::Bore(_) => "helix",
+        Kind::Circular(_) => "circle",
+        Kind::Engrave(_) => "text",
+        Kind::Chamfer(_) => "chamfer",
     }
 }
 

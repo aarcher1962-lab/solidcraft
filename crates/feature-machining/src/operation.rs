@@ -3,8 +3,11 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::tools::Tool;
+use crate::tools::{Shape, Tool};
 use crate::{MachiningError, Result};
+
+mod more;
+pub use more::{Bore, Chamfer, Circular, EdgeRef, Engrave, FaceArea, Facing, MAX_PICKS, MAX_THREAD_PASSES, Slot, Thread, Trace};
 
 /// Longest operation name, in characters.
 pub const MAX_NAME_CHARS: usize = 120;
@@ -360,53 +363,132 @@ pub enum Kind {
     Pocket(Pocket),
     Drill(Drill),
     Adaptive(Adaptive),
+    Face(Facing),
+    Slot(Slot),
+    Trace(Trace),
+    Thread(Thread),
+    Bore(Bore),
+    Circular(Circular),
+    Engrave(Engrave),
+    Chamfer(Chamfer),
 }
 
+/// What an operation is pointed at in the design.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Picks {
+    /// One face.
+    Face,
+    /// Any number of flat faces.
+    Faces,
+    /// The round walls of holes.
+    Holes,
+    /// The round walls of holes or bosses.
+    Rounds,
+    /// Edges, flat faces (for all their edges), or both.
+    Edges,
+}
+
+/// Every kind's id, as commands name it, in the order lists offer them.
+pub const KIND_IDS: [&str; 12] =
+    ["face", "adaptive", "pocket", "contour", "slot", "trace", "thread", "bore", "circular", "engrave", "chamfer", "drill"];
+
 impl Kind {
+    /// A new operation of the kind `id`, with its starting settings and nothing picked.
+    pub fn new(id: &str) -> Option<Kind> {
+        Some(match id {
+            "contour" => Kind::Contour(Default::default()),
+            "pocket" => Kind::Pocket(Default::default()),
+            "drill" => Kind::Drill(Default::default()),
+            "adaptive" => Kind::Adaptive(Default::default()),
+            "face" => Kind::Face(Default::default()),
+            "slot" => Kind::Slot(Default::default()),
+            "trace" => Kind::Trace(Default::default()),
+            "thread" => Kind::Thread(Default::default()),
+            "bore" => Kind::Bore(Default::default()),
+            "circular" => Kind::Circular(Default::default()),
+            "engrave" => Kind::Engrave(Default::default()),
+            "chamfer" => Kind::Chamfer(Default::default()),
+            _ => return None,
+        })
+    }
+
+    /// The kind's id, as commands name it.
+    pub fn id(&self) -> &'static str {
+        match self {
+            Kind::Contour(_) => "contour",
+            Kind::Pocket(_) => "pocket",
+            Kind::Drill(_) => "drill",
+            Kind::Adaptive(_) => "adaptive",
+            Kind::Face(_) => "face",
+            Kind::Slot(_) => "slot",
+            Kind::Trace(_) => "trace",
+            Kind::Thread(_) => "thread",
+            Kind::Bore(_) => "bore",
+            Kind::Circular(_) => "circular",
+            Kind::Engrave(_) => "engrave",
+            Kind::Chamfer(_) => "chamfer",
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         match self {
-            Kind::Contour(c) => c.validate(),
-            Kind::Pocket(p) => p.validate(),
-            Kind::Drill(d) => d.validate(),
-            Kind::Adaptive(a) => a.validate(),
+            Kind::Contour(x) => x.validate(),
+            Kind::Pocket(x) => x.validate(),
+            Kind::Drill(x) => x.validate(),
+            Kind::Adaptive(x) => x.validate(),
+            Kind::Face(x) => x.validate(),
+            Kind::Slot(x) => x.validate(),
+            Kind::Trace(x) => x.validate(),
+            Kind::Thread(x) => x.validate(),
+            Kind::Bore(x) => x.validate(),
+            Kind::Circular(x) => x.validate(),
+            Kind::Engrave(x) => x.validate(),
+            Kind::Chamfer(x) => x.validate(),
         }
     }
 
     /// How far above the stock top its rapids run (mm).
     pub fn clearance(&self) -> f64 {
         match self {
-            Kind::Contour(c) => c.clearance,
-            Kind::Pocket(p) => p.clearance,
-            Kind::Drill(d) => d.clearance,
-            Kind::Adaptive(a) => a.clearance,
+            Kind::Contour(x) => x.clearance,
+            Kind::Pocket(x) => x.clearance,
+            Kind::Drill(x) => x.clearance,
+            Kind::Adaptive(x) => x.clearance,
+            Kind::Face(x) => x.clearance,
+            Kind::Slot(x) => x.clearance,
+            Kind::Trace(x) => x.clearance,
+            Kind::Thread(x) => x.clearance,
+            Kind::Bore(x) => x.clearance,
+            Kind::Circular(x) => x.clearance,
+            Kind::Engrave(x) => x.clearance,
+            Kind::Chamfer(x) => x.clearance,
         }
     }
 
-    /// How its depth is split into passes.
-    pub fn stepdown(&self) -> Stepdown {
-        match self {
-            Kind::Contour(c) => c.stepdown,
-            Kind::Pocket(p) => p.stepdown,
-            Kind::Drill(d) => d.stepdown,
-            Kind::Adaptive(a) => {
-                let mut a = a.clone();
-                a.upgrade();
-                a.stepdown
-            }
-        }
+    /// How its depth is split into passes; a thread's is not.
+    pub fn stepdown(&self) -> Option<Stepdown> {
+        self.clone().stepdown_mut().map(|s| *s)
     }
 
     /// Where its stepdown is kept, to change it.
-    pub fn stepdown_mut(&mut self) -> &mut Stepdown {
-        match self {
-            Kind::Contour(c) => &mut c.stepdown,
-            Kind::Pocket(p) => &mut p.stepdown,
-            Kind::Drill(d) => &mut d.stepdown,
+    pub fn stepdown_mut(&mut self) -> Option<&mut Stepdown> {
+        Some(match self {
             Kind::Adaptive(a) => {
                 a.upgrade();
                 &mut a.stepdown
             }
-        }
+            Kind::Thread(_) => return None,
+            Kind::Contour(x) => &mut x.stepdown,
+            Kind::Pocket(x) => &mut x.stepdown,
+            Kind::Drill(x) => &mut x.stepdown,
+            Kind::Face(x) => &mut x.stepdown,
+            Kind::Slot(x) => &mut x.stepdown,
+            Kind::Trace(x) => &mut x.stepdown,
+            Kind::Bore(x) => &mut x.stepdown,
+            Kind::Circular(x) => &mut x.stepdown,
+            Kind::Engrave(x) => &mut x.stepdown,
+            Kind::Chamfer(x) => &mut x.stepdown,
+        })
     }
 
     /// The kind's name for new operations ("Contour 2").
@@ -416,6 +498,116 @@ impl Kind {
             Kind::Pocket(_) => "Pocket",
             Kind::Drill(_) => "Drill",
             Kind::Adaptive(_) => "Adaptive",
+            Kind::Face(_) => "Face",
+            Kind::Slot(_) => "Slot",
+            Kind::Trace(_) => "Trace",
+            Kind::Thread(_) => "Thread",
+            Kind::Bore(_) => "Bore",
+            Kind::Circular(_) => "Circular",
+            Kind::Engrave(_) => "Engrave",
+            Kind::Chamfer(_) => "Chamfer",
+        }
+    }
+
+    /// What it is pointed at in the design.
+    pub fn picks(&self) -> Picks {
+        match self {
+            Kind::Contour(_) | Kind::Pocket(_) | Kind::Adaptive(_) | Kind::Face(_) | Kind::Slot(_) => Picks::Face,
+            Kind::Drill(_) | Kind::Bore(_) => Picks::Holes,
+            Kind::Thread(_) | Kind::Circular(_) => Picks::Rounds,
+            Kind::Engrave(_) => Picks::Faces,
+            Kind::Trace(_) | Kind::Chamfer(_) => Picks::Edges,
+        }
+    }
+
+    /// It covers the whole stock, so an array's parts share one go.
+    pub fn whole_stock(&self) -> bool {
+        matches!(self, Kind::Face(f) if f.area == FaceArea::Stock)
+    }
+
+    /// The faces it is pointed at.
+    pub fn faces(&self) -> Vec<FaceRef> {
+        let one = |f: &FaceRef| if f.body.is_empty() { Vec::new() } else { vec![f.clone()] };
+        match self {
+            Kind::Contour(x) => one(&x.face),
+            Kind::Pocket(x) => one(&x.face),
+            Kind::Adaptive(x) => one(&x.face),
+            Kind::Face(x) => one(&x.face),
+            Kind::Slot(x) => one(&x.face),
+            Kind::Drill(x) => x.faces.clone(),
+            Kind::Bore(x) => x.faces.clone(),
+            Kind::Thread(x) => x.faces.clone(),
+            Kind::Circular(x) => x.faces.clone(),
+            Kind::Engrave(x) => x.faces.clone(),
+            Kind::Trace(x) => x.faces.clone(),
+            Kind::Chamfer(x) => x.faces.clone(),
+        }
+    }
+
+    /// The edges it is pointed at.
+    pub fn edges(&self) -> &[EdgeRef] {
+        match self {
+            Kind::Trace(x) => &x.edges,
+            Kind::Chamfer(x) => &x.edges,
+            _ => &[],
+        }
+    }
+
+    /// Points it at `faces` and `edges`. A kind that takes one face takes the last, the one picked
+    /// most recently, and keeps what it has when there is none; a kind that takes no edges leaves
+    /// them out.
+    pub fn point_at(&mut self, faces: Vec<FaceRef>, edges: Vec<EdgeRef>) {
+        let one = |face: &mut FaceRef, faces: Vec<FaceRef>| {
+            if let Some(last) = faces.into_iter().next_back() {
+                *face = last;
+            }
+        };
+        match self {
+            Kind::Contour(x) => one(&mut x.face, faces),
+            Kind::Pocket(x) => one(&mut x.face, faces),
+            Kind::Adaptive(x) => one(&mut x.face, faces),
+            Kind::Face(x) => one(&mut x.face, faces),
+            Kind::Slot(x) => one(&mut x.face, faces),
+            Kind::Drill(x) => x.faces = faces,
+            Kind::Bore(x) => x.faces = faces,
+            Kind::Thread(x) => x.faces = faces,
+            Kind::Circular(x) => x.faces = faces,
+            Kind::Engrave(x) => x.faces = faces,
+            Kind::Trace(x) => (x.faces, x.edges) = (faces, edges),
+            Kind::Chamfer(x) => (x.faces, x.edges) = (faces, edges),
+        }
+    }
+
+    /// Whether `tool` can cut it: a V-bit for engraving and chamfers, a thread mill for threads,
+    /// a drill or end mill for holes, and an end mill for the rest (a trace takes any of them).
+    pub fn suits(&self, tool: &Tool) -> bool {
+        let (thread, drill, v) = match tool.shape {
+            Shape::ThreadMill { .. } => (true, false, false),
+            Shape::Drill { .. } => (false, true, false),
+            Shape::VBit { .. } => (false, false, true),
+            Shape::FlatEndMill | Shape::BallEndMill => (false, false, false),
+        };
+        match self {
+            Kind::Thread(_) => thread,
+            Kind::Engrave(_) | Kind::Chamfer(_) => v,
+            Kind::Trace(_) | Kind::Contour(_) => !thread && !drill,
+            Kind::Drill(_) => !thread && !v,
+            _ => !thread && !drill && !v,
+        }
+    }
+
+    /// How far below the design's surface it cuts on purpose (mm), where the design doesn't show
+    /// the cut: a trace's groove, an engraving or a sharp edge's chamfer.
+    pub fn marks(&self, tool: &Tool) -> Option<f64> {
+        let cone = |width: f64| match tool.shape {
+            Shape::VBit { tip_angle, .. } => width / cad_geom::det::tan((tip_angle.clamp(1.0, 179.0) / 2.0).to_radians()),
+            _ => 0.0,
+        };
+        match self {
+            Kind::Trace(x) => Some(x.depth),
+            Kind::Engrave(x) => Some(if x.max_depth > 0.0 { x.max_depth } else { cone(tool.diameter / 2.0) }),
+            Kind::Chamfer(x) => Some(cone(x.width)),
+            _ => None,
         }
     }
 }
