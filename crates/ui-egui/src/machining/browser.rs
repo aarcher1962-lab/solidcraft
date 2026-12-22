@@ -82,7 +82,7 @@ pub(crate) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>) -> Option<(Pos2, Tar
             select_setup(app, setup.id);
         }
         if r.double {
-            dialogs::open_setup(app, Some(setup.id), None);
+            dialogs::open_setup(app, setup.id);
         }
         if let Some(p) = r.secondary {
             menu = Some((p, Target::MachiningSetup { id: setup.id }));
@@ -150,6 +150,7 @@ fn select_setup(app: &mut SolveApp, id: u32) {
         app.machining.stock_draft = None;
     }
     app.machining.selected = Some(id);
+    app.machining.body_pick = None;
     app.machining.open = true;
 }
 
@@ -201,7 +202,7 @@ pub(crate) fn run_menu(app: &mut SolveApp, item: &Item, p: &Value) -> bool {
         EDIT_SETUP => {
             if let Some(id) = number("setup") {
                 select_setup(app, id);
-                dialogs::open_setup(app, Some(id), None);
+                dialogs::open_setup(app, id);
             }
         }
         NEW_OPERATION => {
@@ -267,9 +268,7 @@ pub(super) fn show_confirm(app: &mut SolveApp, ctx: &egui::Context) {
     match answer {
         crate::ui_kit::Action::Ok => {
             app.machining.confirm_delete = None;
-            app.machining.sim = None;
-            app.machining.stock_draft = None;
-            super::run(app, "machining.setup.remove", &json!({"setup": id}));
+            super::remove_setup(app, id);
         }
         crate::ui_kit::Action::Cancel => app.machining.confirm_delete = None,
         _ if closed => app.machining.confirm_delete = None,

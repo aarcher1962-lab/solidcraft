@@ -4,8 +4,10 @@
 //! The Operation dialog is not modal: faces are picked in the design while it is open.
 
 use serde_json::{Map, Value, json};
+use solidcraft_feature_machining::project::default_setup_name;
 use solidcraft_feature_machining::tools::Tool;
 use solidcraft_feature_machining::{Adaptive, Bounds, Contour, Direction, Drill, FaceRef, Kind, Pocket, Side, StepMode, Stock, WorkOrigin};
+use solidcraft_feature_machining::{Array, Layout};
 
 use super::{
     CORNERS, DIRECTIONS, EDITOR_TABS, HEIGHTS, Numbers, SIDES, STEP_MODES, SetupView, TAB_GEOMETRY, TAB_HEIGHTS, TAB_PASSES, TAB_TOOL, Texts, chosen,
@@ -17,6 +19,11 @@ use crate::{SolveApp, ui_kit};
 pub(super) struct SetupDialog {
     /// The setup it edits; `None` makes a new one.
     setup: Option<u32>,
+    /// The body it cuts, and its box.
+    pub(super) body: Option<String>,
+    model: Option<Bounds>,
+    /// The copies laid out in the stock (changed on the Stock page).
+    array: Array,
     name: String,
     /// What a blank name becomes.
     placeholder: String,
@@ -122,32 +129,57 @@ fn has_geometry(kind: &Kind) -> bool {
     }
 }
 
-/// The model's box from a project report.
-pub(super) fn model_box(report: &Value) -> Option<Bounds> {
-    let corner = |k: &str| -> Option<[f64; 3]> { serde_json::from_value(report.get("model_box")?.get(k)?.clone()).ok() };
-    Bounds::new(corner("min")?, corner("max")?)
+/// Opens the Setup dialog on the setup `id`.
+pub(super) fn open_setup(app: &mut SolveApp, id: u32) {
+    refresh(app);
+    let all = setups(app.machining.report.as_ref().unwrap_or(&Value::Null));
+    let Some(s) = all.into_iter().find(|s| s.id == id) else { return };
+    show_setup_dialog(
+        app,
+        SetupDialog {
+            setup: Some(s.id),
+            body: s.body,
+            model: s.part_box,
+            array: s.array,
+            placeholder: s.name.clone(),
+            name: s.name,
+            stock: s.stock,
+            origin: s.origin,
+            error: None,
+            then: None,
+        },
+    );
 }
 
-/// Opens the Setup dialog: on the setup `id`, or on a new setup. `then` opens that operation's
-/// dialog once a new setup is made.
-pub(super) fn open_setup(app: &mut SolveApp, id: Option<u32>, then: Option<&'static str>) {
+/// Opens the Setup dialog on a new setup of `body`. `then` opens that operation's dialog once the
+/// setup is made.
+pub(super) fn open_new_setup(app: &mut SolveApp, body: String, then: Option<&'static str>) {
     refresh(app);
-    let report = app.machining.report.clone().unwrap_or(Value::Null);
-    let all = setups(&report);
-    let existing = id.and_then(|id| all.iter().find(|s| s.id == id).cloned());
-    let placeholder = existing.as_ref().map_or_else(|| format!("Setup {}", all.len() + 1), |s| s.name.clone());
-    let dialog = match existing {
-        Some(s) => SetupDialog { setup: Some(s.id), name: s.name, placeholder, stock: s.stock, origin: s.origin, error: None, then: None },
-        None => SetupDialog {
+    let Some(model) = super::body::measure(app, &body) else {
+        app.machining.error = Some(tr!(app, "ui.machining.body_unmeasured", body = &body).to_string());
+        return;
+    };
+    let count = setups(app.machining.report.as_ref().unwrap_or(&Value::Null)).len();
+    let name = default_setup_name(count + 1, Some(&body));
+    show_setup_dialog(
+        app,
+        SetupDialog {
             setup: None,
-            name: String::new(),
-            placeholder,
+            body: Some(body),
+            model: Some(model),
+            array: Array::Single,
+            placeholder: name.clone(),
+            name,
             stock: Stock::ModelBox,
             origin: WorkOrigin::default(),
             error: then.map(|_| tr!(app, "ui.machining.setup_first").to_string()),
             then,
         },
-    };
+    );
+}
+
+fn show_setup_dialog(app: &mut SolveApp, dialog: SetupDialog) {
+    app.machining.body_pick = None;
     app.machining.op_dialog = None;
     app.machining.setup_dialog = Some(dialog);
     app.machining.open = true;
@@ -158,8 +190,13 @@ pub(super) fn open_setup(app: &mut SolveApp, id: Option<u32>, then: Option<&'sta
 pub(super) fn open_new_operation(app: &mut SolveApp, kind: &'static str) {
     refresh(app);
     let report = app.machining.report.clone().unwrap_or(Value::Null);
-    let Some(setup) = chosen(app, &setups(&report)) else {
-        open_setup(app, None, Some(kind));
+    let all = setups(&report);
+    let Some(setup) = chosen(app, &all) else {
+        if all.is_empty() {
+            super::body::begin_setup(app, Some(kind));
+        } else {
+            super::need_setup(app);
+        }
         return;
     };
     app.machining.last_kind = Some(kind);
@@ -284,11 +321,13 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context) {
 fn show_setup(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(mut d) = app.machining.setup_dialog.take() else { return };
     let text = Texts::new(app);
-    let report = app.machining.report.clone().unwrap_or(Value::Null);
-    let placed = d.stock.place(model_box(&report)).ok();
+    let placed = d.array.layout(&d.stock, d.model).ok().map(|l| l.stock);
     let title = if d.setup.is_some() { text.edit_setup.clone() } else { text.new_setup.clone() };
     let invalid = d.stock.validate().err().map(|e| e.to_string());
     let (close, action) = modal(ctx, egui::Id::unique("sc_machining_setup_dialog"), &title, &text.ok, &text.cancel, invalid.is_none(), |ui| {
+        if d.body.is_some() {
+            super::body_row(ui, &text, d.body.as_deref());
+        }
         ui_kit::row(ui, &text.setup_name, |ui| ui_kit::text_field_reserving(ui, &mut d.name, &d.placeholder, 0.0));
         if let Some(b) = placed {
             let [x, y, z] = b.size();
@@ -349,7 +388,7 @@ fn apply_setup(app: &mut SolveApp, d: &SetupDialog) -> Result<(), String> {
     let (id, added) = match d.setup {
         Some(id) => (id, false),
         None => {
-            let reply = try_run(app, "machining.setup.add", &json!({}))?;
+            let reply = try_run(app, "machining.setup.add", &json!({"body": d.body}))?;
             let id = reply.get("setup").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).ok_or_else(|| "no setup was made".to_string())?;
             (id, true)
         }
@@ -624,10 +663,9 @@ fn apply_operation(app: &mut SolveApp, d: &OpDialog) -> Result<(), String> {
     try_run(app, id, &Value::Object(p)).map(|_| ())
 }
 
-/// While the Setup dialog is open: the stock and work zero it would make, for the viewport.
-pub(super) fn setup_preview(app: &SolveApp) -> Option<(Bounds, [f64; 3])> {
+/// While the Setup dialog is open: the body, stock and work zero it would make, for the viewport.
+pub(super) fn setup_preview(app: &SolveApp) -> Option<(Option<&str>, Layout, [f64; 3])> {
     let d = app.machining.setup_dialog.as_ref()?;
-    let report = app.machining.report.as_ref()?;
-    let stock = d.stock.place(model_box(report)).ok()?;
-    Some((stock, d.origin.point(&stock)))
+    let layout = d.array.layout(&d.stock, d.model).ok()?;
+    Some((d.body.as_deref(), layout, d.origin.point(&layout.stock)))
 }

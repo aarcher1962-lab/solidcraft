@@ -4908,7 +4908,7 @@ impl Entry {
 
     fn is_visible(&self, app: &SolveApp) -> bool {
         match &self.sel {
-            Some(Sel::Body { name }) => !app.session.visibility.hidden_bodies.contains(name),
+            Some(Sel::Body { name }) => !app.session.visibility.hidden_bodies.contains(name) && !crate::machining::hides(app, name),
             Some(Sel::Feature { id }) => sketch_visible(app, *id),
             // Construction planes, axes and points alike: the rows are cached per evaluation, and a
             // visibility change (an eye, Show/Hide Reference Geometry) evaluates nothing.

@@ -115,6 +115,9 @@ pub struct SimulateReport {
     /// Problems so far (at most 100), and how many there were.
     pub warnings: Vec<SimWarning>,
     pub warning_count: usize,
+    /// Why the parts of an array are too close together: a cut round one would cut into the next.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub too_close: Option<String>,
     /// The column size simulated at (mm).
     pub detail: f64,
     pub heights: Heights,
@@ -130,6 +133,10 @@ pub struct SimulateReport {
 struct Kept {
     key: (u64, u64, String, usize),
     names: Vec<String>,
+    /// The body the setup cuts.
+    body: Option<String>,
+    /// Why the parts of an array are too close together, if they are.
+    too_close: Option<String>,
     stock: solidcraft_feature_machining::Bounds,
     sim: Simulation,
     /// The design's top at the check points of a drawing this many columns on its longer side.
@@ -162,11 +169,13 @@ pub(crate) fn simulate(s: &mut Session, p: &Value) -> Result<Value> {
     let wanted = params.minutes.unwrap_or(f64::INFINITY);
     let reusable = guard.as_ref().is_some_and(|k| k.key == key);
     if !reusable {
-        let Posted { setup, stock, program, .. } = program(s, CMD, params.setup)?;
+        // One part of an array is enough to see: the others are cut the same.
+        let Posted { setup, layout, too_close, program, .. } = program(s, CMD, params.setup, false)?;
+        let stock = layout.first_block();
         let tools: Vec<&solidcraft_feature_machining::Tool> = setup.operations.iter().map(|o| &o.tool).collect();
         let sim = Simulation::new(&stock, &tools, &program.moves, cells).map_err(|e| bad(CMD, e.to_string()))?;
         let names = setup.operations.iter().map(|o| o.name.clone()).collect();
-        *guard = Some(Kept { key, names, stock, sim, design: None, problems: None });
+        *guard = Some(Kept { key, names, body: setup.body.clone(), too_close, stock, sim, design: None, problems: None });
     }
     let Some(k) = guard.as_mut() else {
         return Err(bad(CMD, "the simulation could not be kept"));
@@ -174,7 +183,7 @@ pub(crate) fn simulate(s: &mut Session, p: &Value) -> Result<Value> {
     k.sim.seek(wanted);
     if (params.check || params.problems) && k.design.as_ref().is_none_or(|(s, _)| *s != side) {
         let points = k.sim.check_points(side);
-        k.design = Some((side, design_tops(s, CMD, &k.stock, &points)?));
+        k.design = Some((side, design_tops(s, CMD, &k.stock, k.body.as_deref(), &points)?));
     }
     if params.problems
         && k.problems.as_ref().is_none_or(|(s, _)| *s != side)
@@ -192,14 +201,21 @@ pub(crate) fn simulate(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The design's top at each point (design X, Y): where a ray straight down from above
-/// everything first meets a shown body, decided on exact geometry; `None` where it meets none.
-fn design_tops(s: &mut Session, cmd: &str, stock: &solidcraft_feature_machining::Bounds, points: &[[f64; 2]]) -> Result<Vec<Option<f64>>> {
-    let above = crate::model_bounds(s).map_or(stock.max[2], |m| m.max[2].max(stock.max[2])) + 1.0;
+/// everything first meets `body` (or any shown body, without one), decided on exact geometry; `None` where it meets none.
+fn design_tops(
+    s: &mut Session,
+    cmd: &str,
+    stock: &solidcraft_feature_machining::Bounds,
+    body: Option<&str>,
+    points: &[[f64; 2]],
+) -> Result<Vec<Option<f64>>> {
+    let above = crate::parts(s).all.map_or(stock.max[2], |m| m.max[2].max(stock.max[2])) + 1.0;
     let mut tops = Vec::with_capacity(points.len());
     for batch in points.chunks(RAYS_PER_CALL) {
         let rays: Vec<Value> = batch.iter().map(|[x, y]| serde_json::json!({"origin": [x, y, above], "dir": [0.0, 0.0, -1.0]})).collect();
-        let picked =
-            s.execute("view.pick", &serde_json::json!({"rays": rays})).map_err(|e| bad(cmd, format!("the design could not be read: {e}")))?;
+        let picked = s
+            .execute("view.pick", &serde_json::json!({"rays": rays, "bodies": body.map(|b| [b])}))
+            .map_err(|e| bad(cmd, format!("the design could not be read: {e}")))?;
         let hits = picked.get("hits").and_then(Value::as_array).ok_or_else(|| bad(cmd, "the design could not be read"))?;
         if hits.len() != batch.len() {
             return Err(bad(cmd, "the design could not be read"));
@@ -240,6 +256,7 @@ fn report(setup: u32, k: &Kept, side: usize, check: Option<sim::DesignCheck>, pr
         stock_bottom: k.stock.min[2],
         warnings,
         warning_count,
+        too_close: k.too_close.clone(),
         detail: k.sim.cell(),
         heights: Heights {
             x0: map.x0,

@@ -8,7 +8,7 @@ use solidcraft_engine::{Result, Session};
 use solidcraft_feature_machining::toolpath::{self, Move};
 use solidcraft_feature_machining::{Adaptive, Contour, Direction, Drill, FaceRef, Kind, Operation, Pocket, Project, Side, StepMode};
 
-use crate::{ProjectReport, geometry, model_bounds, reply, report, store, tools};
+use crate::{ProjectReport, geometry, parts, reply, report, store, tools};
 
 /// `machining.operation.add`'s parameters.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -265,6 +265,9 @@ pub struct ToolpathReport {
     pub rapid_length: f64,
     /// Estimated running time (minutes).
     pub minutes: f64,
+    /// Why the parts of an array are too close together for this toolpath: it would cut into the next.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub too_close: Option<String>,
     /// The toolpath as strokes to draw, in design coordinates.
     pub preview: Vec<Stroke>,
     /// Every move, when asked for.
@@ -478,11 +481,11 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> Result<Value> {
         stepdown: a.stepdown,
     };
     apply(&mut kind, &changes).map_err(|e| bad(CMD, e))?;
-    let model = model_bounds(s);
+    let parts = parts(s);
     let (operation, entry) = store::edit(s, CMD, |project: &mut Project| {
         project.add_operation(a.setup, a.name.as_deref(), tool, kind).map_err(|e| bad(CMD, e.to_string()))
     })?;
-    reply(CMD, OperationChanged { operation, project: report(&entry, model) })
+    reply(CMD, OperationChanged { operation, project: report(&entry, &parts) })
 }
 
 pub(crate) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
@@ -525,7 +528,7 @@ pub(crate) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         entry.project.operation(e.operation).map(|(_, o)| o.kind.clone()).ok_or_else(|| bad(CMD, format!("no operation {}", e.operation)))
     })?;
     apply(&mut kind, &changes).map_err(|err| bad(CMD, err))?;
-    let model = model_bounds(s);
+    let parts = parts(s);
     let ((), entry) = store::edit(s, CMD, |project: &mut Project| {
         project
             .edit_operation(e.operation, |op| {
@@ -545,25 +548,25 @@ pub(crate) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .map_err(|err| bad(CMD, err.to_string()))
     })?;
-    reply(CMD, OperationChanged { operation: e.operation, project: report(&entry, model) })
+    reply(CMD, OperationChanged { operation: e.operation, project: report(&entry, &parts) })
 }
 
 pub(crate) fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "machining.operation.remove";
     let r: RemoveParams = parse(CMD, p)?;
-    let model = model_bounds(s);
+    let parts = parts(s);
     let ((), entry) = store::edit(s, CMD, |project: &mut Project| project.remove_operation(r.operation).map_err(|e| bad(CMD, e.to_string())))?;
-    reply(CMD, OperationChanged { operation: r.operation, project: report(&entry, model) })
+    reply(CMD, OperationChanged { operation: r.operation, project: report(&entry, &parts) })
 }
 
 /// Moves an operation within its setup's run order.
 pub(crate) fn move_to(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "machining.operation.move";
     let m: MoveParams = parse(CMD, p)?;
-    let model = model_bounds(s);
+    let parts = parts(s);
     let index = usize::try_from(m.index).unwrap_or(usize::MAX);
     let ((), entry) = store::edit(s, CMD, |project: &mut Project| project.move_operation(m.operation, index).map_err(|e| bad(CMD, e.to_string())))?;
-    reply(CMD, OperationChanged { operation: m.operation, project: report(&entry, model) })
+    reply(CMD, OperationChanged { operation: m.operation, project: report(&entry, &parts) })
 }
 
 /// The toolpath of an operation, worked out from the model as it is now.
@@ -573,9 +576,9 @@ pub(crate) fn toolpath(s: &mut Session, p: &Value) -> Result<Value> {
     let (setup, op) = store::with(s, CMD, |entry| {
         entry.project.operation(t.operation).map(|(s, o)| (s.clone(), o.clone())).ok_or_else(|| bad(CMD, format!("no operation {}", t.operation)))
     })?;
-    let model = model_bounds(s);
-    let stock = setup.stock.place(model).map_err(|e| bad(CMD, format!("the setup's stock can't be placed: {e}")))?;
-    let path = compute(s, CMD, &op, stock.max[2])?;
+    let parts = parts(s);
+    let layout = parts.layout(&setup).map_err(|e| bad(CMD, format!("the setup's stock can't be placed: {e}")))?;
+    let path = compute(s, CMD, &op, layout.stock.max[2])?;
     let preview = toolpath::preview(&path, 0.05).into_iter().map(|(rapid, points)| Stroke { rapid, points }).collect();
     reply(
         CMD,
@@ -585,6 +588,7 @@ pub(crate) fn toolpath(s: &mut Session, p: &Value) -> Result<Value> {
             cut_length: path.cut_length,
             rapid_length: path.rapid_length,
             minutes: path.minutes,
+            too_close: crate::post::too_close(&layout, &op, &path),
             preview,
             moves: t.moves.then_some(path.moves),
         },

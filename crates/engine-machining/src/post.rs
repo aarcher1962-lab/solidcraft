@@ -8,12 +8,15 @@ use serde_json::Value;
 use solidcraft_engine::params::bad;
 use solidcraft_engine::{Result, Session};
 use solidcraft_feature_machining::post::{self, PostInput, PostOperation, Program};
-use solidcraft_feature_machining::{Bounds, OriginCorner, OriginHeight, Setup, Toolpath, WorkOrigin};
+use solidcraft_feature_machining::{Layout, Move, Operation, OriginCorner, OriginHeight, Setup, Toolpath, WorkOrigin};
 
-use crate::{model_bounds, ops, reply, store};
+use crate::{ops, parts, reply, store};
 
 /// Largest program written (bytes): far beyond any 2.5D job, and a bound on hostile input.
 const MAX_PROGRAM_BYTES: usize = 64 * 1024 * 1024;
+
+/// Most moves a program is made of, every part's counted; about what the largest program holds.
+const MAX_PROGRAM_MOVES: usize = 4_000_000;
 
 /// `machining.post`'s parameters.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -37,6 +40,11 @@ pub struct PostReport {
     pub lines: usize,
     /// Operations in the program.
     pub operations: usize,
+    /// Parts it cuts: every copy of an array.
+    pub parts: u32,
+    /// Why the parts are too close together: a cut round one would cut into the next.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub too_close: Option<String>,
     /// Pauses for the operator to change the cutter.
     pub tool_changes: usize,
     /// Estimated running time (minutes).
@@ -80,23 +88,51 @@ fn zero_notes(origin: &WorkOrigin, at: [f64; 3]) -> Vec<String> {
 /// A setup's program as the post writes it, with what it was made from.
 pub(crate) struct Posted {
     pub setup: Setup,
-    /// The stock box (design coordinates).
-    pub stock: Bounds,
-    /// Each operation's toolpath, in the setup's order.
+    /// The stock and the parts in it (design coordinates).
+    pub layout: Layout,
+    /// Why the parts are too close together, if they are.
+    pub too_close: Option<String>,
+    /// Each operation's toolpath on the first part, in the setup's order.
     pub paths: Vec<Toolpath>,
     pub program: Program,
 }
 
-/// The setup's program, worked out from the model as it is now.
-pub(crate) fn program(s: &mut Session, cmd: &str, setup: u32) -> Result<Posted> {
+/// `path` moved sideways by `by`, for a copy of the part.
+fn moved(path: &Toolpath, by: [f64; 2]) -> Toolpath {
+    let at = |p: [f64; 3]| [p[0] + by[0], p[1] + by[1], p[2]];
+    let moves = path
+        .moves
+        .iter()
+        .map(|m| match *m {
+            Move::Rapid { to } => Move::Rapid { to: at(to) },
+            Move::Line { to, feed } => Move::Line { to: at(to), feed },
+            Move::Arc { to, centre, anticlockwise, feed } => {
+                Move::Arc { to: at(to), centre: [centre[0] + by[0], centre[1] + by[1]], anticlockwise, feed }
+            }
+        })
+        .collect();
+    Toolpath { moves, ..*path }
+}
+
+/// Why `path`, `op`'s, would cut into a neighbouring part of the array, if it would.
+pub(crate) fn too_close(layout: &Layout, op: &Operation, path: &Toolpath) -> Option<String> {
+    let (axis, need) = layout.too_close(path, op.tool.diameter)?;
+    // Rounded up, so that a gap of what it says is enough.
+    let need = ((need - 1e-6) * 100.0).ceil() / 100.0;
+    Some(format!("{} would cut into the next part: the parts need at least {need:.2} mm between them in {axis}", op.name))
+}
+
+/// The setup's program, worked out from the model as it is now: for every part of its array, or
+/// for the first alone (`every_part` false).
+pub(crate) fn program(s: &mut Session, cmd: &str, setup: u32, every_part: bool) -> Result<Posted> {
     let setup: Setup = store::with(s, cmd, |entry| {
         entry.project.setups.iter().find(|x| x.id == setup).cloned().ok_or_else(|| bad(cmd, format!("no setup {setup}")))
     })?;
     if setup.operations.is_empty() {
         return Err(bad(cmd, format!("{} has no operations", setup.name)));
     }
-    let model = model_bounds(s);
-    let stock = setup.stock.place(model).map_err(|e| bad(cmd, format!("the setup's stock can't be placed: {e}")))?;
+    let layout = parts(s).layout(&setup).map_err(|e| bad(cmd, format!("the setup's stock can't be placed: {e}")))?;
+    let stock = layout.stock;
     let origin = setup.origin.point(&stock);
     let mut paths = Vec::with_capacity(setup.operations.len());
     let mut safe_z = stock.max[2];
@@ -104,20 +140,45 @@ pub(crate) fn program(s: &mut Session, cmd: &str, setup: u32) -> Result<Posted> 
         safe_z = safe_z.max(stock.max[2] + op.kind.clearance());
         paths.push(ops::compute(s, cmd, op, stock.max[2])?);
     }
+    let too_close = setup.operations.iter().zip(&paths).find_map(|(op, path)| too_close(&layout, op, path));
+    let offsets = if every_part { layout.offsets() } else { vec![[0.0; 2]] };
+    let moves: usize = paths.iter().map(|p| p.moves.len()).sum();
+    if moves.saturating_mul(offsets.len()) > MAX_PROGRAM_MOVES {
+        return Err(bad(cmd, format!("a program for all {} parts would be too long: lay out fewer parts", offsets.len())));
+    }
+    // Every part's share of an operation before the next operation, so the cutter is changed least.
+    let copies: Vec<(usize, String, Toolpath)> = setup
+        .operations
+        .iter()
+        .zip(&paths)
+        .enumerate()
+        .flat_map(|(i, (op, path))| {
+            let many = offsets.len() > 1;
+            offsets.iter().enumerate().map(move |(n, by)| {
+                let name = if many { format!("{} part {}", op.name, n + 1) } else { op.name.clone() };
+                (i, name, moved(path, *by))
+            })
+        })
+        .collect();
     let operations: Vec<PostOperation> =
-        setup.operations.iter().zip(&paths).map(|(op, path)| PostOperation { name: &op.name, tool: &op.tool, path }).collect();
+        copies.iter().filter_map(|(i, name, path)| Some(PostOperation { name, tool: &setup.operations.get(*i)?.tool, path })).collect();
     let design = s.path.as_deref().and_then(|d| Path::new(d).file_stem()).and_then(|n| n.to_str()).unwrap_or("unsaved design").to_string();
     let title = format!("{design}, {}", setup.name);
-    let notes = zero_notes(&setup.origin, origin);
+    let mut notes = zero_notes(&setup.origin, origin);
+    if offsets.len() > 1 {
+        let [x, y, z] = stock.size();
+        notes.push(format!("Stock X{} Y{} Z{}", post::number(x), post::number(y), post::number(z)));
+        notes.push(format!("{} parts: {} columns in X, {} rows in Y", layout.parts(), layout.columns, layout.rows));
+    }
     let program =
         post::grbl(&PostInput { title: &title, zero_notes: &notes, origin, safe_z, operations: &operations }).map_err(|e| bad(cmd, e.to_string()))?;
-    Ok(Posted { setup, stock, paths, program })
+    Ok(Posted { setup, layout, too_close, paths, program })
 }
 
 pub(crate) fn post(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "machining.post";
     let params: PostParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
-    let Posted { setup, paths, program, .. } = program(s, CMD, params.setup)?;
+    let Posted { setup, layout, too_close, paths, program } = program(s, CMD, params.setup, true)?;
     let file = match (&params.path, s.path.as_deref()) {
         (Some(path), _) if !path.trim().is_empty() => PathBuf::from(path),
         (_, Some(design)) => default_file(Path::new(design), &setup.name).ok_or_else(|| bad(CMD, "the design's file name can't name a program"))?,
@@ -134,8 +195,10 @@ pub(crate) fn post(s: &mut Session, p: &Value) -> Result<Value> {
             file: file.display().to_string(),
             lines: program.lines,
             operations: setup.operations.len(),
+            parts: layout.parts(),
+            too_close,
             tool_changes: program.tool_changes,
-            minutes: paths.iter().map(|p| p.minutes).sum(),
+            minutes: paths.iter().map(|p| p.minutes).sum::<f64>() * f64::from(layout.parts()),
             text: params.text.then_some(program.text),
         },
     )

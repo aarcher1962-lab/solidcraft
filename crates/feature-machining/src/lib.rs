@@ -12,6 +12,7 @@
 //!
 //! Every function here takes hostile input: a refusal is a [`MachiningError`], never a panic.
 
+pub mod array;
 pub mod operation;
 pub mod post;
 pub mod profile;
@@ -21,6 +22,7 @@ pub mod sim;
 pub mod toolpath;
 pub mod tools;
 
+pub use array::{Array, Layout};
 pub use operation::{Adaptive, Contour, Direction, Drill, FaceRef, Kind, Operation, Pocket, Side, StepMode, Stepdown, Tabs};
 pub use profile::{Hole, Profile, Vertex};
 pub use project::{FORMAT, MAX_SIDECAR_BYTES, Project, Setup, legacy_sidecar_path, sidecar_path};

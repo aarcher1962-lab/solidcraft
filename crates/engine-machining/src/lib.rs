@@ -12,7 +12,7 @@ use solidcraft_engine::cmd::CommandSpec;
 use solidcraft_engine::params::bad;
 use solidcraft_engine::schema::{TypedContract, output_schema_for};
 use solidcraft_engine::{Result, Session};
-use solidcraft_feature_machining::{Bounds, Operation, Project, Stock, WorkOrigin};
+use solidcraft_feature_machining::{Array, Bounds, Layout, Operation, Project, Setup, Stock, WorkOrigin};
 
 pub mod geometry;
 pub mod ops;
@@ -63,7 +63,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&SETUP_ADD_CONTRACT)
         .output(output_schema_for::<SetupChanged>)
-        .params("name? (default Setup N) → setup (its id), project"),
+        .params("name? (default <body>_Setup N), body? (the name of the body it cuts; default every body together, as one part) → setup (its id), project"),
     CommandSpec::new("machining.setup.edit", "Edit Setup", solidcraft_engine::checked!("machining.setup.edit", setup_edit))
         .icon("edit")
         .read_only()
@@ -75,8 +75,10 @@ pub static COMMANDS: &[CommandSpec] = &[
             "setup (id), name?, stock? ({mode: \"model_box\"} the bodies' box, {mode: \"offset\", x_minus?, x_plus?, y_minus?, y_plus?, z_minus?, z_plus?} \
              mm past each side of it, {mode: \"from_model\", side, top, bottom} the older margins form, \
              or {mode: \"fixed\", x, y, z, place?: centre|lower_left} in mm, its bottom on the bodies' bottom), \
+             array? ({mode: \"single\"}, {mode: \"count\", columns, rows, spacing_x, spacing_y} that many copies along X+ and Y+, the stock \
+             growing to hold them, or {mode: \"fill\", spacing_x, spacing_y} as many as a fixed stock holds; mm), \
              origin? ({corner?: front_left|front_right|back_left|back_right|centre, height?: stock_top|stock_bottom}; front is -Y, left is -X) \
-             → setup, project (each setup's stock_box and origin_point in design coordinates, or problem)",
+             → setup, project (each setup's stock_box, layout ({columns, rows, parts, step}) and origin_point in design coordinates, or problem)",
         ),
     CommandSpec::new("machining.setup.remove", "Remove Setup", solidcraft_engine::checked!("machining.setup.remove", setup_remove))
         .icon("delete")
@@ -205,7 +207,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&TOOLPATH_CONTRACT)
         .output(output_schema_for::<ops::ToolpathReport>)
         .params(
-            "operation (id), moves? (bool: every G0/G1/G2/G3 move too) → passes, cut_length, rapid_length (mm), minutes (estimate), \
+            "operation (id), moves? (bool: every G0/G1/G2/G3 move too) → passes, cut_length, rapid_length (mm), minutes (estimate), too_close?, \
              preview (strokes {rapid, points} in design coordinates), moves?. Worked out from the model as it is now",
         ),
     CommandSpec::new("machining.post", "Post for GRBL", solidcraft_engine::checked!("machining.post", post::post))
@@ -217,7 +219,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<post::PostReport>)
         .params(
             "setup (id), path? (file to write; default `<design>-<setup>.nc` beside the saved design), text? (also return the program) \
-             → file, lines, operations, tool_changes, minutes, text?. G-code for GRBL 1.1f in the setup's work coordinates: \
+             → file, lines, operations, parts, too_close?, tool_changes, minutes, text?. An array's every part is cut, each operation on all of them before the next. G-code for GRBL 1.1f in the setup's work coordinates: \
              no M6 (a new cutter pauses with M0), no canned cycles, G2/G3 arcs",
         ),
     CommandSpec::new("machining.simulate", "Simulate", solidcraft_engine::checked!("machining.simulate", simulate::simulate))
@@ -231,11 +233,11 @@ pub static COMMANDS: &[CommandSpec] = &[
             "setup (id), minutes? (into the program; default the end), cells? (height-map columns, default about a million), \
              side? (columns along the returned map's longer side, default 160, at most 1000), check? (bool), problems? (bool) → minutes, total_minutes, operation, \
              operation_name, position (tip), tool_radius, removed, stock_volume (mm³), stock_top, stock_bottom, \
-             warnings ({kind: rapid_into_stock|above_flutes, operation, at, depth, minutes, text}), warning_count, detail (mm), \
+             too_close? (why parts laid out this close would be cut into), warnings ({kind: rapid_into_stock|above_flutes, operation, at, depth, minutes, text}), warning_count, detail (mm), \
              heights ({x0, y0, cell, nx, ny, z: row by row}), check (when check: true; {class: one per heights column, \
              0 no part, 1 as designed, 2 gouge, 3 stock left; part_area, gouge_area, left_area (mm²), gouge_depth, left_depth, \
              tolerance (mm)}), problems (when problems: true; the whole program's, as warnings plus kind gouge, each at the minutes it \
-             starts). Replays the posted program against the stock; check compares it with the design's shown bodies, \
+             starts). Replays the posted program against the stock (of an array, the first part and the stock round it); check compares it with the design's shown bodies, \
              read with exact rays straight down",
         ),
 ];
@@ -254,9 +256,12 @@ pub struct SaveParams {}
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SetupAddParams {
-    /// The setup's name; blank or missing gives "Setup N".
+    /// The setup's name; blank or missing gives "<body>_Setup N".
     #[serde(default)]
     pub name: Option<String>,
+    /// The body it cuts, by name. Missing: every body together, as one part.
+    #[serde(default)]
+    pub body: Option<String>,
 }
 
 /// A box as commands report it (mm).
@@ -283,6 +288,10 @@ pub struct SetupEditParams {
     /// `{mode: "from_model", side, top, bottom}` or `{mode: "fixed", x, y, z}` (mm).
     #[serde(default)]
     pub stock: Option<Value>,
+    /// Copies of the part cut from the same stock: `{mode: "single"}`, `{mode: "count", columns, rows,
+    /// spacing_x, spacing_y}` or `{mode: "fill", spacing_x, spacing_y}` (mm).
+    #[serde(default)]
+    pub array: Option<Value>,
     /// `{corner?, height?}`.
     #[serde(default)]
     pub origin: Option<Value>,
@@ -300,6 +309,18 @@ pub struct SetupRemoveParams {
 pub struct SetupReport {
     pub id: u32,
     pub name: String,
+    /// The body it cuts; missing for every body together.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// The box of the part it cuts, before any copies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part_box: Option<BoxReport>,
+    /// How copies of the part are laid out: `{mode: "single"}`, `{mode: "count", …}` or `{mode: "fill", …}`.
+    #[schemars(with = "Value")]
+    pub array: Array,
+    /// The columns and rows laid out; missing when the stock can't be placed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layout: Option<LayoutReport>,
     /// How the stock is sized: `{mode: "model_box"}`, `{mode: "offset", x_minus, …}`, `{mode: "from_model", side, top, bottom}` or `{mode: "fixed", x, y, z, place}` (mm).
     #[schemars(with = "Value")]
     pub stock: Stock,
@@ -318,6 +339,19 @@ pub struct SetupReport {
     /// Its operations, in cutting order, each with its tool copy.
     #[schemars(with = "Vec<Value>")]
     pub operations: Vec<Operation>,
+}
+
+/// The parts in a setup's stock.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct LayoutReport {
+    /// Along X+, the part itself first.
+    pub columns: u32,
+    /// Along Y+, the part itself first.
+    pub rows: u32,
+    /// Columns times rows.
+    pub parts: u32,
+    /// From one column, and one row, to the next (mm).
+    pub step: [f64; 2],
 }
 
 /// The project as commands report it.
@@ -348,21 +382,56 @@ pub struct SetupRemoved {
     pub project: ProjectReport,
 }
 
-/// The report of a project kept in `entry`, with its stock placed around `model`.
-pub fn report(entry: &store::Entry, model: Option<Bounds>) -> ProjectReport {
+/// The boxes of the design's bodies, as `inspect.measure` gives them from exact geometry.
+#[derive(Debug, Clone, Default)]
+pub struct Parts {
+    /// Every body's box, joined; `None` when there are none or they can't be measured.
+    pub all: Option<Bounds>,
+    by_name: std::collections::BTreeMap<String, Bounds>,
+}
+
+impl Parts {
+    /// The box of what `setup` cuts: its body's, or every body's. Refused when its body is gone.
+    pub fn part(&self, setup: &Setup) -> std::result::Result<Option<Bounds>, String> {
+        match &setup.body {
+            None => Ok(self.all),
+            Some(name) => self.body(name).map(Some),
+        }
+    }
+
+    /// The box of the body called `name`.
+    pub fn body(&self, name: &str) -> std::result::Result<Bounds, String> {
+        self.by_name.get(name).copied().ok_or_else(|| format!("the design has no body called {name} that can be measured"))
+    }
+
+    /// The setup's parts laid out in its stock.
+    pub fn layout(&self, setup: &Setup) -> std::result::Result<Layout, String> {
+        let part = self.part(setup)?;
+        setup.array.layout(&setup.stock, part).map_err(|e| e.to_string())
+    }
+}
+
+/// The report of a project kept in `entry`, with each stock placed around its part.
+pub fn report(entry: &store::Entry, parts: &Parts) -> ProjectReport {
     let setups = entry
         .project
         .setups
         .iter()
         .map(|s| {
-            let placed = s.stock.place(model);
-            let (stock_box, origin_point, problem) = match placed {
-                Ok(b) => (Some(BoxReport::from(b)), Some(s.origin.point(&b)), None),
-                Err(e) => (None, None, Some(e.to_string())),
+            let (stock_box, origin_point, layout, problem) = match parts.layout(s) {
+                Ok(l) => {
+                    let layout = LayoutReport { columns: l.columns, rows: l.rows, parts: l.parts(), step: l.step() };
+                    (Some(BoxReport::from(l.stock)), Some(s.origin.point(&l.stock)), Some(layout), None)
+                }
+                Err(e) => (None, None, None, Some(e)),
             };
             SetupReport {
                 id: s.id,
                 name: s.name.clone(),
+                body: s.body.clone(),
+                part_box: parts.part(s).ok().flatten().map(BoxReport::from),
+                array: s.array,
+                layout,
                 stock: s.stock,
                 origin: s.origin,
                 stock_box,
@@ -374,19 +443,25 @@ pub fn report(entry: &store::Entry, model: Option<Bounds>) -> ProjectReport {
         .collect();
     ProjectReport {
         setups,
-        model_box: model.map(BoxReport::from),
+        model_box: parts.all.map(BoxReport::from),
         sidecar: entry.sidecar.as_ref().map(|p| p.display().to_string()),
         saved: !entry.dirty,
     }
 }
 
-/// The box of every body in the design, from the exact measurements `inspect.measure` gives;
-/// `None` when there are no bodies or they can't be measured.
-pub fn model_bounds(s: &mut Session) -> Option<Bounds> {
-    let measured = s.execute("inspect.measure", &serde_json::json!({})).ok()?;
-    let mut found = None;
-    collect_boxes(&measured, &mut found, 0);
-    found
+/// Measures every body in the design. Bodies that can't be measured are left out.
+pub fn parts(s: &mut Session) -> Parts {
+    let Ok(measured) = s.execute("inspect.measure", &serde_json::json!({})) else {
+        return Parts::default();
+    };
+    let mut out = Parts::default();
+    collect_boxes(&measured, &mut out.all, 0);
+    for body in measured.get("bodies").and_then(Value::as_array).into_iter().flatten() {
+        if let (Some(name), Some(b)) = (body.get("name").and_then(Value::as_str), body.get("bbox").and_then(read_box)) {
+            out.by_name.insert(name.to_string(), b);
+        }
+    }
+    out
 }
 
 /// Every `bbox: {min, max}` in a measurement, joined. Depth-limited: the reply is ours, but a
@@ -437,20 +512,20 @@ fn field<T: serde::de::DeserializeOwned>(cmd: &str, p: &Value, key: &str) -> Res
 }
 
 fn project(s: &mut Session, _p: &Value) -> Result<Value> {
-    let model = model_bounds(s);
-    let r = store::with(s, "machining.project", |entry| Ok(report(entry, model)))?;
+    let parts = parts(s);
+    let r = store::with(s, "machining.project", |entry| Ok(report(entry, &parts)))?;
     reply("machining.project", r)
 }
 
 fn save(s: &mut Session, _p: &Value) -> Result<Value> {
     const CMD: &str = "machining.save";
-    let model = model_bounds(s);
+    let parts = parts(s);
     let r = store::with(s, CMD, |entry| {
         if entry.sidecar.is_none() {
             return Err(bad(CMD, "save the design first: the machining project is kept beside it"));
         }
         store::write(entry, CMD)?;
-        Ok(report(entry, model))
+        Ok(report(entry, &parts))
     })?;
     reply(CMD, r)
 }
@@ -458,9 +533,14 @@ fn save(s: &mut Session, _p: &Value) -> Result<Value> {
 fn setup_add(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "machining.setup.add";
     let name: Option<String> = field(CMD, p, "name")?;
-    let model = model_bounds(s);
-    let (setup, entry) = store::edit(s, CMD, |project: &mut Project| project.add_setup(name.as_deref()).map_err(|e| bad(CMD, e.to_string())))?;
-    reply(CMD, SetupChanged { setup, project: report(&entry, model) })
+    let body: Option<String> = field(CMD, p, "body")?;
+    let parts = parts(s);
+    if let Some(body) = &body {
+        parts.body(body).map_err(|e| bad(CMD, e))?;
+    }
+    let (setup, entry) =
+        store::edit(s, CMD, |project: &mut Project| project.add_setup(name.as_deref(), body.as_deref()).map_err(|e| bad(CMD, e.to_string())))?;
+    reply(CMD, SetupChanged { setup, project: report(&entry, &parts) })
 }
 
 fn setup_edit(s: &mut Session, p: &Value) -> Result<Value> {
@@ -469,20 +549,26 @@ fn setup_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let name: Option<String> = field(CMD, p, "name")?;
     let stock: Option<Stock> = field(CMD, p, "stock")?;
     let origin: Option<WorkOrigin> = field(CMD, p, "origin")?;
-    let model = model_bounds(s);
-    // A stock that can't hold the model (a fixed block too small) is refused, changing nothing.
-    if let (Some(stock), Some(_)) = (&stock, model) {
-        stock.place(model).map_err(|e| bad(CMD, e.to_string()))?;
-    }
-    let ((), entry) =
-        store::edit(s, CMD, |project: &mut Project| project.edit_setup(setup, name.as_deref(), stock, origin).map_err(|e| bad(CMD, e.to_string())))?;
-    reply(CMD, SetupChanged { setup, project: report(&entry, model) })
+    let array: Option<Array> = field(CMD, p, "array")?;
+    let parts = parts(s);
+    let ((), entry) = store::edit(s, CMD, |project: &mut Project| {
+        project.edit_setup(setup, name.as_deref(), stock, array, origin).map_err(|e| bad(CMD, e.to_string()))?;
+        // A stock that can't hold the parts (a fixed block too small) is refused, changing nothing.
+        if (stock.is_some() || array.is_some())
+            && let Some(changed) = project.setup(setup)
+            && parts.part(changed).is_ok_and(|p| p.is_some())
+        {
+            parts.layout(changed).map_err(|e| bad(CMD, e))?;
+        }
+        Ok(())
+    })?;
+    reply(CMD, SetupChanged { setup, project: report(&entry, &parts) })
 }
 
 fn setup_remove(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "machining.setup.remove";
     let setup = setup_id(CMD, p)?;
-    let model = model_bounds(s);
+    let parts = parts(s);
     let ((), entry) = store::edit(s, CMD, |project: &mut Project| project.remove_setup(setup).map_err(|e| bad(CMD, e.to_string())))?;
-    reply(CMD, SetupRemoved { removed: setup, project: report(&entry, model) })
+    reply(CMD, SetupRemoved { removed: setup, project: report(&entry, &parts) })
 }

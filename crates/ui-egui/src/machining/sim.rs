@@ -84,6 +84,8 @@ pub(super) struct SimView {
     removed: f64,
     warnings: Vec<String>,
     warning_count: usize,
+    /// Why the parts of an array are too close together, if they are.
+    too_close: Option<String>,
     /// The whole program's problems: when each starts (minutes), where the tip is and what it is.
     problems: Vec<(f64, [f64; 3], String)>,
     map: Map,
@@ -265,6 +267,7 @@ fn read(setup: u32, design: (u64, u64), motion: Motion, r: &Value) -> Option<Sim
         removed: num(&r["removed"]).unwrap_or(0.0),
         warnings,
         warning_count: r["warning_count"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0),
+        too_close: r["too_close"].as_str().map(str::to_string),
         problems,
         map: Map { x0: num(&h["x0"])?, y0: num(&h["y0"])?, cell: num(&h["cell"])?, nx, ny, z },
         top: num(&r["stock_top"])?,
@@ -451,6 +454,9 @@ fn findings(ui: &mut egui::Ui, text: &SimTexts, sim: &SimView) {
     if sim.warning_count == 0 {
         ui_kit::text(ui, &text.no_problems, ui_kit::Text::Note("machining_sim_ok"));
     }
+    if let Some(why) = &sim.too_close {
+        ui_kit::text(ui, why, ui_kit::Text::Error("machining_sim_too_close"));
+    }
     for warning in sim.warnings.iter().take(LISTED) {
         ui_kit::text(ui, warning, ui_kit::Text::Error("machining_sim_warning"));
     }
@@ -464,6 +470,10 @@ fn findings(ui: &mut egui::Ui, text: &SimTexts, sim: &SimView) {
             ui_kit::text(ui, &fill(&text.gouged, check.gouge_area, check.gouge_depth), ui_kit::Text::Error("machining_check_gouged"));
         } else {
             ui_kit::text(ui, &text.no_gouges, ui_kit::Text::Note("machining_check_no_gouges"));
+        }
+        // What stands above the part is still to be cut until the program ends.
+        if sim.minutes < sim.total {
+            return;
         }
         if check.left_area > 0.0 {
             ui_kit::text(ui, &fill(&text.left, check.left_area, check.left_depth), ui_kit::Text::Note("machining_check_left"));

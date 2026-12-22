@@ -2404,6 +2404,9 @@ impl SolveApp {
         // The rules below name registered ids; a command spelled in another case is the same
         // command (the engine runs it), so it meets the same rules.
         let id = solidcraft_engine_app::find_command(id).map_or(id, |spec| spec.id);
+        if matches!(id, "browser.visibility" | "browser.show_all") {
+            machining::on_visibility(self, id, &params);
+        }
         crate::sketch_view::sync(self)?;
         self.sketch_view_named = params.get("view").is_some_and(|view| !view.is_null());
         let finished_sketch = crate::sketch_view::prepare_edit(self, id, &params)?;
@@ -5100,7 +5103,7 @@ impl SolveApp {
     /// Visibility in the editor's scene: hidden face-profile sources are temporarily shown
     /// without changing the session's visibility or either history stack.
     pub(crate) fn body_visible(&self, name: &str) -> bool {
-        self.session.body_visible(name) || self.edits_source(name)
+        (self.session.body_visible(name) || self.edits_source(name)) && !machining::hides(self, name)
     }
 
     /// How much of its appearance's opacity the modelling view draws a body with, 0 to 1

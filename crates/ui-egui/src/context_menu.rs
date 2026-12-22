@@ -3549,7 +3549,7 @@ pub fn toggle_visibility(app: &mut SolveApp) {
     let origin = selected_origin_names(app);
     let canvases = app.tree.picked_canvases.clone();
     let joint_origins = selected_joint_origins(app);
-    let any_visible = bodies.iter().any(|b| !app.session.visibility.hidden_bodies.contains(b))
+    let any_visible = bodies.iter().any(|b| !app.session.visibility.hidden_bodies.contains(b) && !crate::machining::hides(app, b))
         || app.tree.picked_joints.iter().any(|j| app.session.joint_visible(*j))
         || joint_origins.iter().any(|name| app.session.joint_origin_visible(name))
         || sketches.iter().any(|s| crate::browser::sketch_visible(app, *s))

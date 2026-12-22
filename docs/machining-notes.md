@@ -154,6 +154,17 @@ Or double-click `arlen-pull-and-run.cmd` in `C:\Dev\solidcraft` (it runs the scr
   - Both numbers are kept whichever mode is on, so switching back and forth keeps what was typed. A number not typed yet starts at what the operation cuts now (the toolpath's pass count, or the automatic depth).
   - Commands: `stepdown: {mode?: auto|passes|depth, passes?, depth?}` on `machining.operation.add`/`edit`. Adaptive's old `level_depth` is still accepted and means `{mode: depth, depth}` (0: auto).
   - Sidecar format 6 stores `stepdown` on every operation; an older adaptive operation's `level_depth` is read as its pass depth and no longer written. The card's separate Level depth row is gone.
+- **One body per setup** (bite 13): New Setup asks for a body before anything else (`machining/body.rs`).
+  - The card shows only a "Select body" box until there is one: the only body showing is taken by itself, else the one clicked. Hiding bodies until one is left works too, before or during the wait. The setup is then named `<body>_Setup N`.
+  - While a setup is worked on, the view leaves the other bodies out (`machining::hides`, asked by `SolveApp::body_visible`, the viewport's scene keys, the Browser's eyes and the Show/Hide menu). It is the view's own doing: nothing in the design, its undo steps or its file changes. A body the user shows meanwhile is shown. Closing the card, leaving the workspace or removing the setup brings them back.
+  - After Remove Setup no setup is chosen, even when others are left; the Setup list then offers them. Opening the workspace chooses the first.
+  - The setup's stock, toolpaths and design check use its body only. A setup with no body (from before) still uses every body together.
+- **Multipart Array** (bite 13): `Setup::array` is `single`, `count` (columns, rows, spacings: the stock grows to hold them) or `fill` (spacings: as many as a fixed stock holds). `feature-machining/src/array.rs` lays them out; at most 1,000 parts.
+  - The copies are never bodies. The view draws them see-through (`machining/copies.rs`) in the slot a dialog's preview uses; the renderer keeps the last scene it was given, so taking them away hands it an empty one.
+  - The toolpath and the simulation are the first part's alone; the simulated stock is the part of the block up to its neighbours. The posted program cuts every part, one operation on all of them before the next, so the cutter is changed no more than for one.
+  - `too_close` (toolpath, post and simulation) says when a cut round one part would run into the next.
+  - Sidecar format 8 adds `body` and `array` to a setup.
+- **Amber "stock left" text** shows only once the simulation is at the end, like the amber drawing.
 - **Sidecar format 3** adds `operations` per setup. Setups and operations share one id sequence. Format 2 files load with no operations.
 
 ## Bites
@@ -169,6 +180,7 @@ Or double-click `arlen-pull-and-run.cmd` in `C:\Dev\solidcraft` (it runs the scr
 10. Machining as its own workspace, with the tabbed operation editor. *(done)*
 11. Browser rows with setup and operation menus, operation order by dragging, the Stock page. *(done)*
 12. Browser reordering, shuttle buttons, speeds, problem ticks, green stock with Show/Translucent. *(done)*
+13. A body for each setup, shown alone; Multipart Array on the Stock page. *(done)*
 
 ## Build notes
 - **Check the real app, not only tests.** The bite 1–3 tests read the ribbon table and passed while the real ribbon was fine, but the user's PC ran an old local `arlen` commit (6ce710c480, never pushed) because `git pull` stopped on the diverged branch. Ask for `git log -1 --oneline` when the app looks wrong.

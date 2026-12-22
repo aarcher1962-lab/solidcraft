@@ -990,6 +990,9 @@ pub(crate) fn body_scene_bounds(app: &SolveApp) -> solidcraft_engine::geom::Aabb
     if !app.preview.bounds.is_empty() {
         b = b.union(&app.preview.bounds);
     }
+    if let Some(copies) = crate::machining::copies_bounds(app) {
+        b = b.union(&copies);
+    }
     // Failed sketches drawn are in the depth range, not in what Fit frames.
     let (_, failed) = failed_sketches(app);
     if !failed.is_empty() {
@@ -1357,7 +1360,7 @@ fn shown_body_boxes(app: &SolveApp) -> Vec<solidcraft_engine::geom::Aabb3> {
     let st = crate::open_meshing::shown_world(app);
     body_bounds(app, &st)
         .iter()
-        .filter(|(name, b)| !b.is_empty() && app.session.body_visible(name) && app.display_opacity(name) > 0.0)
+        .filter(|(name, b)| !b.is_empty() && app.session.body_visible(name) && !crate::machining::hides(app, name) && app.display_opacity(name) > 0.0)
         .map(|(_, b)| *b)
         .collect()
 }
@@ -1479,6 +1482,7 @@ fn base_scene_key_with_names(
         (app.preferences.isolate_others, isolated).hash(&mut h);
     }
     app.dialog.as_ref().map(|d| &d.edit_source_bodies).hash(&mut h);
+    crate::machining::hash_focus(app, &mut h);
     app.session.visibility.hidden_occurrences.hash(&mut h);
     app.session.visibility.disabled_occurrences.hash(&mut h);
     app.session.visibility.hidden_sketches.hash(&mut h);
@@ -6898,6 +6902,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     crate::drag_snap::suppressed().hash(&mut h);
     app.session.visibility.hidden_bodies.hash(&mut h);
     app.dialog.as_ref().map(|d| &d.edit_source_bodies).hash(&mut h);
+    crate::machining::hash_focus(app, &mut h);
     app.session.visibility.hidden_occurrences.hash(&mut h);
     app.session.visibility.hidden_sketches.hash(&mut h);
     app.session.visibility.shown_sketches.hash(&mut h);
@@ -10325,6 +10330,7 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     app.session.visibility.hidden_origin.hash(&mut h);
     app.session.visibility.hidden_bodies.hash(&mut h);
     app.dialog.as_ref().map(|d| &d.edit_source_bodies).hash(&mut h);
+    crate::machining::hash_focus(app, &mut h);
     app.session.visibility.hidden_occurrences.hash(&mut h);
     app.session.visibility.disabled_occurrences.hash(&mut h);
     app.session.visibility.hidden_folders.hash(&mut h);
@@ -12822,6 +12828,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         let (clip, clip_hatch) = section_clip(app);
         let mut images = crate::ref_images::gpu_images(app);
         images.extend(crate::plugin_screens::gpu_images(app));
+        // Machining (fork-only): an array's copies, drawn where a preview is when there is none.
+        let copies = crate::machining::copies_scene(app);
         let frame = Frame {
             selection_all: app.session.all_bodies_selected(),
             hover_body: app.viewport.hover_body.clone(),
@@ -12843,10 +12851,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             sketch_slot: app.viewport.sketch_slot.clone(),
             hl_key: app.viewport.hl_key,
             hl_slot: app.viewport.hl_slot.clone(),
-            pv_key: app.preview.key,
-            pv_slot: app.preview.slot.clone(),
-            pv_hide: app.preview.rolled_back,
-            preview_bounds: (app.preview.active && !app.preview.rolled_back).then_some(solidcraft_engine::render::view_bounds(&app.preview.bounds)),
+            pv_key: copies.as_ref().map_or(app.preview.key, |(key, _)| *key),
+            pv_slot: copies.as_ref().map_or_else(|| app.preview.slot.clone(), |(_, slot)| slot.clone()),
+            pv_hide: copies.is_none() && app.preview.rolled_back,
+            preview_bounds: match &copies {
+                Some(_) => crate::machining::copies_bounds(app).map(|b| solidcraft_engine::render::view_bounds(&b)),
+                None => (app.preview.active && !app.preview.rolled_back).then_some(solidcraft_engine::render::view_bounds(&app.preview.bounds)),
+            },
             clip,
             clip_hatch,
             cap: {
@@ -15311,6 +15322,7 @@ fn origin_hidden_key(app: &SolveApp, proj: &Proj) -> u64 {
     app.session.visibility.disabled_occurrences.hash(&mut h);
     app.session.visibility.hidden_folders.hash(&mut h);
     app.dialog.as_ref().map(|d| &d.edit_source_bodies).hash(&mut h);
+    crate::machining::hash_focus(app, &mut h);
     for c in section_planes(app) {
         [c.origin.x, c.origin.y, c.origin.z, c.normal.x, c.normal.y, c.normal.z].map(f64::to_bits).hash(&mut h);
     }

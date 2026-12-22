@@ -14,7 +14,7 @@ pub const MIN_STOCK: f64 = 0.1;
 /// Largest stock dimension (mm): well past any hobby router's travel.
 pub const MAX_STOCK: f64 = 5000.0;
 /// How far a fixed stock may be smaller than the model before it is refused (mm): rounding.
-const FIT_SLACK: f64 = 1e-6;
+pub(crate) const FIT_SLACK: f64 = 1e-6;
 
 /// An axis-aligned box (mm).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -190,7 +190,7 @@ impl Stock {
         let size = m.size();
         for (axis, (want, have)) in ["X", "Y", "Z"].iter().zip([x, y, z].into_iter().zip(size)) {
             if want + FIT_SLACK < have {
-                return Err(MachiningError::Invalid(format!("the stock is {want} mm in {axis} but the model is {have:.3} mm")));
+                return Err(MachiningError::Invalid(format!("the stock is {want} mm in {axis} but needs at least {have:.3} mm")));
             }
         }
         let (x0, y0) = match place {

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::array::Array;
 use crate::operation::{Kind, MAX_OPERATIONS, Operation};
 #[cfg(test)]
 use crate::setup::StockPlace;
@@ -17,8 +18,8 @@ use crate::{MachiningError, Result};
 /// 4: pockets, drilling and holding tabs. 5: adaptive clearing. 6: every operation's stepdown
 /// (automatic, a number of passes or a pass depth); adaptive clearing's level depth moves into it.
 /// 7: stock as the model's box, the box plus six offsets, or a fixed size centred or at the
-/// model's lower-left corner.
-pub const FORMAT: u32 = 7;
+/// model's lower-left corner. 8: setups name the body they cut, and lay out copies of it.
+pub const FORMAT: u32 = 8;
 
 /// The largest sidecar read (bytes). Projects are small; anything bigger is not ours.
 pub const MAX_SIDECAR_BYTES: usize = 8 * 1024 * 1024;
@@ -54,8 +55,13 @@ impl Default for Project {
 pub struct Setup {
     pub id: u32,
     pub name: String,
+    /// The body it cuts, by name. `None` in projects older than format 8: every body together.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
     /// The material it is cut from.
     pub stock: Stock,
+    /// How many copies of the part are cut from the stock.
+    pub array: Array,
     /// Where the machine is zeroed.
     pub origin: WorkOrigin,
     /// Its operations, in cutting order.
@@ -79,7 +85,8 @@ impl Project {
             return Err(MachiningError::BadProject(format!("{} setups, over the limit of {MAX_SETUPS}", project.setups.len())));
         }
         for setup in &project.setups {
-            setup.stock.validate().map_err(|e| MachiningError::BadProject(format!("setup \"{}\": {e}", setup.name)))?;
+            let valid = setup.stock.validate().and_then(|()| setup.array.validate());
+            valid.map_err(|e| MachiningError::BadProject(format!("setup \"{}\": {e}", setup.name)))?;
             if setup.operations.len() > MAX_OPERATIONS {
                 return Err(MachiningError::BadProject(format!("setup \"{}\" has over {MAX_OPERATIONS} operations", setup.name)));
             }
@@ -138,22 +145,31 @@ impl Project {
         Ok(id)
     }
 
-    /// Adds a setup named `name`, or "Setup N" when the name is blank, and returns its id.
-    pub fn add_setup(&mut self, name: Option<&str>) -> Result<u32> {
+    /// Adds a setup that cuts `body`, named `name`, or "<body>_Setup N" when the name is blank,
+    /// and returns its id.
+    pub fn add_setup(&mut self, name: Option<&str>, body: Option<&str>) -> Result<u32> {
         if self.setups.len() >= MAX_SETUPS {
             return Err(MachiningError::Invalid(format!("a project holds at most {MAX_SETUPS} setups")));
         }
         let id = self.take_id()?;
-        let name = name.map(clean_name).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("Setup {}", self.setups.len() + 1));
-        self.setups.push(Setup { id, name, ..Setup::default() });
+        let name = name.map(clean_name).filter(|n| !n.is_empty()).unwrap_or_else(|| self.default_name(body));
+        self.setups.push(Setup { id, name, body: body.map(str::to_string), ..Setup::default() });
         Ok(id)
     }
 
-    /// Renames a setup, or changes its stock or work origin. Nothing changes unless all of it
+    /// The name a new setup of `body` gets: "<body>_Setup N".
+    pub fn default_name(&self, body: Option<&str>) -> String {
+        default_setup_name(self.setups.len() + 1, body)
+    }
+
+    /// Renames a setup, or changes its stock, its array or its work origin. Nothing changes unless all of it
     /// is valid.
-    pub fn edit_setup(&mut self, id: u32, name: Option<&str>, stock: Option<Stock>, origin: Option<WorkOrigin>) -> Result<()> {
+    pub fn edit_setup(&mut self, id: u32, name: Option<&str>, stock: Option<Stock>, array: Option<Array>, origin: Option<WorkOrigin>) -> Result<()> {
         if let Some(stock) = &stock {
             stock.validate()?;
+        }
+        if let Some(array) = &array {
+            array.validate()?;
         }
         let name = match name.map(clean_name) {
             Some(n) if n.is_empty() => return Err(MachiningError::Invalid("a setup needs a name".into())),
@@ -165,6 +181,9 @@ impl Project {
         }
         if let Some(stock) = stock {
             setup.stock = stock;
+        }
+        if let Some(array) = array {
+            setup.array = array;
         }
         if let Some(origin) = origin {
             setup.origin = origin;
@@ -262,6 +281,15 @@ fn op_id_of(p: &Project, setup: u32, index: usize) -> u32 {
     p.setup(setup).and_then(|s| s.operations.get(index)).map_or(0, |o| o.id)
 }
 
+/// The name the `n`th setup gets, cutting `body`: "<body>_Setup N", or "Setup N" without one.
+pub fn default_setup_name(n: usize, body: Option<&str>) -> String {
+    let tail = format!("Setup {n}");
+    match body.map(clean_name).filter(|b| !b.is_empty()) {
+        Some(b) => format!("{}_{tail}", b.chars().take(MAX_NAME_CHARS - tail.len() - 1).collect::<String>()),
+        None => tail,
+    }
+}
+
 /// A name with control characters removed, trimmed and cut to [`MAX_NAME_CHARS`].
 fn clean_name(name: &str) -> String {
     name.chars().filter(|c| !c.is_control()).take(MAX_NAME_CHARS).collect::<String>().trim().to_string()
@@ -294,8 +322,8 @@ mod tests {
     #[test]
     fn round_trip_keeps_setups() {
         let mut p = Project::default();
-        let a = p.add_setup(None).expect("room");
-        let b = p.add_setup(Some("  Back side ")).expect("room");
+        let a = p.add_setup(None, None).expect("room");
+        let b = p.add_setup(Some("  Back side "), None).expect("room");
         assert_eq!((a, b), (1, 2));
         let back = Project::from_json(&p.to_json().expect("writes")).expect("reads");
         assert_eq!(back, p);
@@ -306,17 +334,35 @@ mod tests {
     #[test]
     fn an_older_adaptive_level_depth_becomes_its_pass_depth() {
         let mut p = Project::default();
-        let setup = p.add_setup(None).expect("room");
+        let setup = p.add_setup(None, None).expect("room");
         let tool = crate::Library::starter().tools.into_iter().next().expect("a starter tool");
         let kind = crate::Kind::Adaptive(crate::Adaptive { level_depth: 4.0, ..crate::Adaptive::default() });
         p.add_operation(setup, None, tool, kind).expect("added");
-        let old = p.to_json().expect("writes").replace("\"format\": 7", "\"format\": 5");
+        let old = p.to_json().expect("writes").replace("\"format\": 8", "\"format\": 5");
         assert!(old.contains("level_depth"));
         let read = Project::from_json(&old).expect("reads");
         let crate::Kind::Adaptive(a) = &read.setups[0].operations[0].kind else { panic!("adaptive") };
         assert_eq!(a.level_depth, 0.0);
         assert_eq!(a.stepdown, crate::Stepdown { mode: crate::StepMode::Depth, passes: 0, depth: 4.0 });
         assert!(!read.to_json().expect("writes").contains("level_depth"), "written as the stepdown only");
+    }
+
+    #[test]
+    fn a_setup_keeps_its_body_and_array_and_is_named_after_the_body() {
+        let mut p = Project::default();
+        let id = p.add_setup(None, Some("Plate")).expect("room");
+        let array = Array::Count { columns: 3, rows: 2, spacing_x: 10.0, spacing_y: 5.0 };
+        p.edit_setup(id, None, None, Some(array), None).expect("edited");
+        let back = Project::from_json(&p.to_json().expect("writes")).expect("reads");
+        assert_eq!((back.setups[0].name.as_str(), back.setups[0].body.as_deref()), ("Plate_Setup 1", Some("Plate")));
+        assert_eq!(back.setups[0].array, array);
+        assert!(p.edit_setup(id, None, None, Some(Array::Fill { spacing_x: -1.0, spacing_y: 0.0 }), None).is_err());
+        assert!(
+            Project::from_json(r#"{"setups": [{"array": {"mode": "count", "columns": 0, "rows": 1, "spacing_x": 0, "spacing_y": 0}}]}"#).is_err()
+        );
+        let old = Project::from_json(r#"{"format": 7, "setups": [{"id": 1, "name": "Setup 1"}]}"#).expect("an older project reads");
+        assert_eq!((old.setups[0].body.clone(), old.setups[0].array), (None, Array::Single));
+        assert!(default_setup_name(1, Some(&"é".repeat(500))).chars().count() <= MAX_NAME_CHARS);
     }
 
     #[test]
@@ -353,7 +399,7 @@ mod tests {
     #[test]
     fn ids_run_out_without_panicking() {
         let mut p = Project { next_id: u32::MAX, ..Project::default() };
-        assert!(p.add_setup(None).is_err());
+        assert!(p.add_setup(None, None).is_err());
     }
 
     #[test]
@@ -374,16 +420,17 @@ mod tests {
     fn edit_and_remove_setups() {
         use crate::setup::{OriginCorner, OriginHeight};
         let mut p = Project::default();
-        let id = p.add_setup(None).expect("room");
+        let id = p.add_setup(None, None).expect("room");
         let origin = WorkOrigin { corner: OriginCorner::Centre, height: OriginHeight::StockBottom };
-        p.edit_setup(id, Some("Back"), Some(Stock::Fixed { x: 10.0, y: 10.0, z: 5.0, place: StockPlace::Centre }), Some(origin)).expect("edits");
+        p.edit_setup(id, Some("Back"), Some(Stock::Fixed { x: 10.0, y: 10.0, z: 5.0, place: StockPlace::Centre }), None, Some(origin))
+            .expect("edits");
         let s = p.setup(id).expect("there");
         assert_eq!((s.name.as_str(), s.stock, s.origin), ("Back", Stock::Fixed { x: 10.0, y: 10.0, z: 5.0, place: StockPlace::Centre }, origin));
         // A bad stock changes nothing, not even the name given with it.
-        assert!(p.edit_setup(id, Some("Other"), Some(Stock::Fixed { x: f64::NAN, y: 1.0, z: 1.0, place: StockPlace::Centre }), None).is_err());
+        assert!(p.edit_setup(id, Some("Other"), Some(Stock::Fixed { x: f64::NAN, y: 1.0, z: 1.0, place: StockPlace::Centre }), None, None).is_err());
         assert_eq!(p.setup(id).map(|s| s.name.as_str()), Some("Back"));
-        assert!(p.edit_setup(id, Some("   "), None, None).is_err());
-        assert!(p.edit_setup(99, None, None, None).is_err());
+        assert!(p.edit_setup(id, Some("   "), None, None, None).is_err());
+        assert!(p.edit_setup(99, None, None, None, None).is_err());
         let back = Project::from_json(&p.to_json().expect("writes")).expect("reads");
         assert_eq!(back, p);
         p.remove_setup(id).expect("removes");
@@ -396,7 +443,7 @@ mod tests {
         use crate::operation::{Contour, Side};
         let tool = crate::tools::Library::starter().tools.first().cloned().expect("starter tool");
         let mut p = Project::default();
-        let s = p.add_setup(None).expect("room");
+        let s = p.add_setup(None, None).expect("room");
         let a = p.add_operation(s, None, tool.clone(), Kind::Contour(Contour::default())).expect("adds");
         let b = p.add_operation(s, Some("Cut out"), tool.clone(), Kind::Contour(Contour::default())).expect("adds");
         assert_eq!((s, a, b), (1, 2, 3));

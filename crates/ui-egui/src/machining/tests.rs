@@ -3,14 +3,15 @@ use super::*;
 #[test]
 fn ribbon_setup_opens_the_card() {
     let mut h = crate::scenario::Harness::new();
+    h.app.session.execute("solid.box", &json!({"length": 100, "width": 60, "height": 8, "body_name": "Plate"})).expect("box");
     h.app.start("machining.project");
     assert!(h.app.machining.is_open());
     let report = h.app.machining.report.clone().expect("reported");
     assert!(setup_names(&report).is_empty(), "opening the card adds nothing");
-    assert!(h.app.machining.setup_dialog.is_some(), "Setup opens the Setup dialog on a new setup");
-    run(&mut h.app, "machining.setup.add", &json!({}));
+    assert!(h.app.machining.setup_dialog.is_some(), "the only body showing is taken, and its Setup dialog opens");
+    run(&mut h.app, "machining.setup.add", &json!({"body": "Plate"}));
     let report = h.app.machining.report.clone().expect("reported");
-    assert_eq!(setup_names(&report), vec!["Setup 1".to_string()]);
+    assert_eq!(setup_names(&report), vec!["Plate_Setup 1".to_string()]);
     h.frame();
 }
 
