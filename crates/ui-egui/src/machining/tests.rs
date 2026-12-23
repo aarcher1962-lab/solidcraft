@@ -1,3 +1,4 @@
+use super::paths::{read_path, wanted_paths};
 use super::*;
 
 #[test]
