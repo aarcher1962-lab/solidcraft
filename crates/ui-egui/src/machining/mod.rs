@@ -15,6 +15,7 @@ use solidcraft_feature_machining::{
     WorkOrigin,
 };
 
+use crate::context_menu::Target;
 use crate::{SolveApp, ui_kit};
 
 mod body;
@@ -31,7 +32,7 @@ mod tools;
 pub(crate) use body::{hash_focus, hides, on_visibility};
 pub(crate) use browser::{menu_items, menu_valid, rows as browser_rows, run_menu};
 pub(crate) use copies::{bounds as copies_bounds, scene as copies_scene};
-pub(crate) use figures::illustration;
+pub(crate) use figures::{illustration, tip_picture};
 pub(crate) use sim::showing as simulating;
 
 /// The ribbon tab's registry name.
@@ -130,6 +131,46 @@ const ENGLISH_ONLY_KEYS: &[&str] = &["ACTIONS", "MACHINING", "Machining", "McMas
 /// Whether `key` is a fork-only message that has no translations by design.
 pub fn english_only(key: &str) -> bool {
     ENGLISH_ONLY_PREFIXES.iter().any(|p| key.starts_with(p)) || ENGLISH_ONLY_KEYS.contains(&key)
+}
+
+/// Whether the menu of `target` stays shut here: in the Machining workspace the design's bodies,
+/// faces, features and sketches are only picked, so the design tools' menus don't open on them.
+/// Machining's own menus, and those of the window (toolbar, views, units), still do.
+pub(crate) fn blocks_menu(app: &SolveApp, target: &Target) -> bool {
+    active(app)
+        && matches!(
+            target,
+            Target::Viewport
+                | Target::Body { .. }
+                | Target::Sketch { .. }
+                | Target::Plane { .. }
+                | Target::Feature { .. }
+                | Target::OriginPlane { .. }
+                | Target::OriginAxis { .. }
+                | Target::OriginPoint { .. }
+                | Target::Origin
+                | Target::Component { .. }
+                | Target::Occurrence { .. }
+                | Target::Group { .. }
+                | Target::Folder { .. }
+                | Target::Joint { .. }
+                | Target::JointOrigin { .. }
+                | Target::Link { .. }
+                | Target::HistoryControls
+                | Target::HistoryFolder
+                | Target::Timeline { .. }
+                | Target::NamedSelection { .. }
+                | Target::Canvas { .. }
+                | Target::PointCloud { .. }
+                | Target::Weld { .. }
+                | Target::WeldSymbol { .. }
+                | Target::SketchLink { .. }
+                | Target::SketchGroup { .. }
+                | Target::Note { .. }
+                | Target::Annotation { .. }
+                | Target::AnnotationPlane { .. }
+                | Target::PlaneDimension { .. }
+        )
 }
 
 /// The card's state, kept on the app.

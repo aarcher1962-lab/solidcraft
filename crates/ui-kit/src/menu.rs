@@ -131,6 +131,16 @@ impl MenuActivation {
     }
 }
 
+/// Draws a picture under a menu row's tip, from the row's id.
+#[derive(Clone, Copy, Debug)]
+pub struct TipPicture(pub fn(&mut egui::Ui, &str));
+
+impl PartialEq for TipPicture {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::fn_addr_eq(self.0, other.0)
+    }
+}
+
 /// One menu entry: a command id (run with `params` when given, else started like a toolbar
 /// click) or a `ui.*` action. `-` is a separator, `#…` a section heading.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -149,6 +159,9 @@ pub struct Item {
     /// Why the entry is off: shown on hover, and in the control channel's report.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tip: Option<String>,
+    /// Drawn below `tip`; without a tip it isn't shown.
+    #[serde(skip)]
+    pub tip_picture: Option<TipPicture>,
     /// Explicit checkbox or radio state; None is an ordinary action.
     pub checked: Option<bool>,
     pub radio: bool,
@@ -203,6 +216,7 @@ impl Default for Item {
             children: Vec::new(),
             swatch: None,
             tip: None,
+            tip_picture: None,
             checked: None,
             radio: false,
             selected: false,

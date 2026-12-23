@@ -199,6 +199,7 @@ pub use menu::MenuAnchor;
 pub use menu::MenuItem;
 pub use menu::MenuNumber;
 pub use menu::MenuOutput;
+pub use menu::TipPicture;
 pub use menu::rename_menu;
 pub use metrics::ContentWidth;
 pub use metrics::TableDensity;

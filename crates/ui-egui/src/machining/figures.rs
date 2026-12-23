@@ -19,6 +19,14 @@ pub(crate) fn illustration(ui: &mut egui::Ui, command: &str) -> bool {
     true
 }
 
+/// The same picture for the command's row in a ribbon drop-down.
+pub(crate) fn tip_picture(command: &str) -> Option<crate::ui_kit::TipPicture> {
+    command.strip_prefix("machining.").and_then(Kind::new)?;
+    Some(crate::ui_kit::TipPicture(|ui, command| {
+        illustration(ui, command);
+    }))
+}
+
 /// What the operation `kind` cuts: a block, the cut in it, the cutter and its path.
 pub(super) fn operation(ui: &mut egui::Ui, kind: &Kind) {
     let t = Tokens::get();

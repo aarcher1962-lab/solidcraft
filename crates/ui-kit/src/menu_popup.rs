@@ -320,7 +320,10 @@ fn draw_level(
             Menu::lock_row(&response);
         }
         if let Some(tip) = &item.tip {
-            response.clone().backing_on_hover_text(tip);
+            match item.tip_picture {
+                Some(picture) => response.clone().backing_on_hover_drawn_beside(rect, tip, |ui| (picture.0)(ui, &item.id)),
+                None => response.clone().backing_on_hover_text(tip),
+            };
         }
         if response.hovered() {
             output.hovered = Some(item.clone());

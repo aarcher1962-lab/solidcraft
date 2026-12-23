@@ -3768,6 +3768,10 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
     if crate::viewport::view_gizmo_at(app, at) {
         return open_for(app, at, Target::ViewGizmo);
     }
+    // Before anything is selected for a menu that won't open.
+    if crate::machining::blocks_menu(app, &Target::Viewport) {
+        return;
+    }
     // A note's callout lies over the model: the menu is the note's, and the note is selected.
     if app.session.active_sketch.is_none()
         && let Some(id) = crate::model_notes::callout_at(app, at)
@@ -3931,6 +3935,9 @@ pub(crate) fn open_while_placing_radial(app: &SolveApp) -> bool {
 }
 
 fn open_target(app: &mut SolveApp, at: Pos2, target: Target) {
+    if crate::machining::blocks_menu(app, &target) {
+        return;
+    }
     app.menu.radial = target == Target::Viewport && app.preferences.radial_context_menu && !crate::mouse_gesture::active(app);
     app.menu.wheel = None;
     app.menu.target = target;

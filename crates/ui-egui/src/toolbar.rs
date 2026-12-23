@@ -2817,6 +2817,7 @@ fn catalog_item(app: &SolveApp, node: &Node) -> Option<ui_kit::Item> {
 fn command_item(app: &SolveApp, command: &solidcraft_engine::CommandSpec, data: RowData<'_>) -> ui_kit::Item {
     let mut item = ui_kit::Item::action(command.id, &data.label, data.icon).key(&data.shortcut).on_if(data.enabled);
     item.checked = data.checked;
+    item.tip_picture = crate::machining::tip_picture(command.id).filter(|_| !data.hint);
     item.tip = match (data.tip, data.help.filter(|_| !data.hint)) {
         (Some(tip), Some(help)) => Some(format!("{tip}\n\n{help}")),
         (tip, help) => tip.or(help),

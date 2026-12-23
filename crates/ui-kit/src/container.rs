@@ -189,6 +189,9 @@ pub trait BackingTooltipExt: Sized {
     /// The tooltip opens beside `beside` (left of it, else right), not over the widget: for a row of
     /// a list that must stay readable while one of its rows is hovered.
     fn backing_on_hover_text_beside(self, beside: egui::Rect, text: impl Into<WidgetText>) -> Self;
+    /// A menu row's tip with something drawn under its text. It opens beside `beside` (right of
+    /// it, else left), so a tall one doesn't cover the rows below.
+    fn backing_on_hover_drawn_beside(self, beside: egui::Rect, text: impl Into<WidgetText>, draw: impl FnOnce(&mut egui::Ui)) -> Self;
     fn backing_show_tooltip_ui(&self, body: impl FnOnce(&mut egui::Ui));
     fn backing_show_tooltip_text(&self, text: impl Into<WidgetText>);
     /// A feature's status tooltip ([`crate::StatusTip`]), given to a screen reader as plain text.
@@ -334,6 +337,22 @@ impl BackingTooltipExt for egui::Response {
         show_backing_tooltip(self.id, tip, |ui| {
             ui.set_max_width(ui.spacing().tooltip_width);
             ui.label(text);
+        });
+        self
+    }
+    fn backing_on_hover_drawn_beside(self, beside: egui::Rect, text: impl Into<WidgetText>, draw: impl FnOnce(&mut egui::Ui)) -> Self {
+        let text = text.into();
+        describe_for_accessibility(&self, text.text());
+        let mut tip = egui::Tooltip::for_enabled(&self).gap(10.0);
+        tip.popup = tip.popup.anchor(beside).align(egui::RectAlign::RIGHT_START).align_alternatives(&[
+            egui::RectAlign::RIGHT_END,
+            egui::RectAlign::LEFT_START,
+            egui::RectAlign::LEFT_END,
+        ]);
+        show_backing_tooltip(self.id, tip, |ui| {
+            ui.set_max_width(300.0);
+            ui.label(text);
+            draw(ui);
         });
         self
     }
