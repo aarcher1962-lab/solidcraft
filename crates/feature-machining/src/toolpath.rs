@@ -18,12 +18,14 @@ mod engrave;
 mod facing;
 mod round;
 mod slot;
+mod surfacing;
 pub use adaptive::adaptive;
 pub use edges::{chamfer, trace};
 pub use engrave::{Carving, engrave};
 pub use facing::facing;
 pub use round::{bore, circular, thread};
 pub use slot::{is_slot, slot};
+pub use surfacing::{Flow, surfacing};
 
 /// Most depth passes one operation makes.
 pub const MAX_PASSES: usize = 10_000;
@@ -366,7 +368,7 @@ pub fn pocket(outer: &Profile, islands: &[Profile], p: &Pocket, tool: &Tool, sto
     }
     let mut b = Builder::new();
     let heights = Heights::new(stock_top, p.clearance);
-    clear_rings(&mut b, levels, p.direction, &depths, stock_top, step, heights, tool)?;
+    clear_rings(&mut b, levels, p.direction, &depths, stock_top, step, heights, tool, |_, _| true)?;
     b.finish(heights, depths.len())
 }
 
@@ -375,14 +377,7 @@ pub fn pocket(outer: &Profile, islands: &[Profile], p: &Pocket, tool: &Tool, sto
 /// further in is tried (within the cutter's reach of the middle).
 fn rings(shape: &Shape<f64>, first: f64, step: f64, last: f64) -> Result<Vec<Vec<Polyline<f64>>>> {
     let options = ShapeOffsetOptions::new();
-    let rings_of = |sh: &Shape<f64>| -> Vec<Polyline<f64>> {
-        sh.ccw_plines
-            .iter()
-            .chain(sh.cw_plines.iter())
-            .map(|ip| ip.polyline.clone())
-            .filter(|pl| pl.is_closed() && pl.vertex_count() >= 2 && pl.area().abs() > 1e-9)
-            .collect()
-    };
+    let rings_of = usable_rings;
     // Each level's rings, wall first. A level ends the clearing when no ring fits a further `last`
     // in: then every point inside the last rings is within the cutter's reach.
     let mut levels: Vec<Vec<Polyline<f64>>> = Vec::new();
@@ -405,6 +400,12 @@ fn rings(shape: &Shape<f64>, first: f64, step: f64, last: f64) -> Result<Vec<Vec
         current = next;
     }
     Ok(levels)
+}
+
+/// The outlines of a shape that are worth cutting along.
+fn usable_rings(sh: &Shape<f64>) -> Vec<Polyline<f64>> {
+    let usable = |pl: &Polyline<f64>| pl.is_closed() && pl.vertex_count() >= 2 && pl.area().abs() > 1e-9;
+    sh.ccw_plines.iter().chain(sh.cw_plines.iter()).map(|ip| ip.polyline.clone()).filter(usable).collect()
 }
 
 /// The heights rapid moves run at: across at `clear`, down to `lift` before a plunge.
@@ -431,6 +432,7 @@ fn clear_rings(
     step: f64,
     heights: Heights,
     tool: &Tool,
+    open: impl Fn([f64; 3], [f64; 3]) -> bool,
 ) -> Result<()> {
     // Rings keep the shape's turning: anticlockwise round the walls, clockwise round islands. That
     // is climb milling with a clockwise spindle; conventional turns them all round.
@@ -473,7 +475,10 @@ fn clear_rings(
                 let mut ring: Vec<Seg> = segs[start..].to_vec();
                 ring.extend_from_slice(&segs[..start]);
                 let Some(first) = ring.first().map(|sg| sg.from) else { continue };
-                let joins = b.at.is_some_and(|a| (a[2] - z).abs() < 1e-9) && last_level.is_some_and(|l| l == level + 1 || l == level) && gap <= reach;
+                let joins = b.at.is_some_and(|a| (a[2] - z).abs() < 1e-9)
+                    && last_level.is_some_and(|l| l == level + 1 || l == level)
+                    && gap <= reach
+                    && b.at.is_some_and(|a| open(a, [first[0], first[1], z]));
                 if joins {
                     b.line([first[0], first[1], z], feed)?;
                 } else {

@@ -2,15 +2,16 @@
 //! the Passes tab, how. Each edits the dialog's copy of the kind.
 
 use serde_json::{Map, Value};
-use solidcraft_feature_machining::operation::MAX_THREAD_PASSES;
+use solidcraft_feature_machining::operation::{MAX_SIDE_PASSES, MAX_THREAD_PASSES};
 use solidcraft_feature_machining::tools::{Shape, Tool};
-use solidcraft_feature_machining::{FaceArea, Kind};
+use solidcraft_feature_machining::{FaceArea, Kind, Strategy, Surfacing};
 
 use super::{length_row, mm, numeric};
 use crate::ui_kit;
 
 /// What a kind is pointed at, and the settings the dialog sends by names of their own.
-const SENT_APART: [&str; 10] = ["kind", "face", "faces", "edges", "side", "direction", "bottom_offset", "stock_to_leave", "clearance", "stepdown"];
+const SENT_APART: [&str; 11] =
+    ["kind", "strategy", "face", "faces", "edges", "side", "direction", "bottom_offset", "stock_to_leave", "clearance", "stepdown"];
 
 /// Common threads: the name and the pitch (mm).
 const THREADS: &[(&str, f64)] = &[
@@ -95,8 +96,79 @@ pub(super) fn geometry(ui: &mut egui::Ui, kind: &mut Kind) {
         Kind::Slot(_) => {
             ui_kit::text(ui, tr!("ui.machining.slot_note"), ui_kit::Text::Note("machining_slot_note"));
         }
+        Kind::Surface(x) => {
+            if x.strategy.centred() {
+                check(ui, tr!("ui.machining.own_centre"), &mut x.own_centre);
+                if x.own_centre {
+                    length_row(ui, tr!("ui.machining.centre_x"), &mut x.centre_x, -1e5..=1e5);
+                    length_row(ui, tr!("ui.machining.centre_y"), &mut x.centre_y, -1e5..=1e5);
+                }
+            }
+            if matches!(x.strategy, Strategy::Spiral | Strategy::Radial) {
+                length_row(ui, tr!("ui.machining.inner_radius"), &mut x.inner_radius, 0.0..=1e4);
+            }
+            if x.strategy.slopes() {
+                degrees(ui, tr!("ui.machining.slope_from"), &mut x.slope_from, 0.0..=89.0);
+                degrees(ui, tr!("ui.machining.slope_to"), &mut x.slope_to, 1.0..=90.0);
+                ui_kit::text(ui, tr!("ui.machining.slope_note"), ui_kit::Text::Note("machining_slope_note"));
+            }
+            match x.strategy {
+                Strategy::SteepShallow => {
+                    degrees(ui, tr!("ui.machining.threshold"), &mut x.threshold, 1.0..=89.0);
+                    degrees(ui, tr!("ui.machining.overlap"), &mut x.overlap, 0.0..=45.0);
+                    ui_kit::text(ui, tr!("ui.machining.threshold_note"), ui_kit::Text::Note("machining_threshold_note"));
+                }
+                Strategy::Project => {
+                    length_row(ui, tr!("ui.machining.project_depth"), &mut x.depth, 0.0..=200.0);
+                }
+                Strategy::Corner => {
+                    length_row(ui, tr!("ui.machining.previous_tool"), &mut x.previous_diameter, 0.0..=500.0);
+                    ui_kit::text(ui, tr!("ui.machining.previous_tool_note"), ui_kit::Text::Note("machining_previous_tool_note"));
+                }
+                _ => {}
+            }
+        }
         Kind::Contour(_) | Kind::Pocket(_) | Kind::Adaptive(_) | Kind::Drill(_) | Kind::Bore(_) => {}
     }
+}
+
+fn degrees(ui: &mut egui::Ui, label: &str, value: &mut f64, range: std::ops::RangeInclusive<f64>) {
+    ui_kit::row(ui, label, |ui| numeric::number(ui, value, range, 1.0, "°"));
+}
+
+/// A 3D operation's fields on the Passes tab.
+fn surface_passes(ui: &mut egui::Ui, x: &mut Surfacing, tool: Option<&Tool>) {
+    let s = x.strategy;
+    if s == Strategy::Parallel {
+        degrees(ui, tr!("ui.machining.pass_angle"), &mut x.angle, -360.0..=360.0);
+        check(ui, tr!("ui.machining.one_way"), &mut x.one_way);
+        check(ui, tr!("ui.machining.cross_passes"), &mut x.cross);
+    }
+    if matches!(s, Strategy::Blend | Strategy::Flow) {
+        check(ui, tr!("ui.machining.across"), &mut x.across);
+    }
+    if s == Strategy::SteepShallow {
+        check(ui, tr!("ui.machining.shallow_lines"), &mut x.shallow_lines);
+    }
+    if s == Strategy::Pencil {
+        ui_kit::row(ui, tr!("ui.machining.side_passes"), |ui| numeric::number(ui, &mut x.side_passes, 0..=MAX_SIDE_PASSES, 0.05, ""));
+    }
+    if s.steps_over() && (s != Strategy::Pencil || x.side_passes > 0) {
+        length_row(ui, tr!("ui.machining.stepover_mm"), &mut x.stepover, 0.0..=100.0);
+        if x.stepover == 0.0
+            && let Some(t) = tool
+        {
+            let note = tr!("ui.machining.stepover_auto_3d", step = &mm(x.step_over(t)));
+            ui_kit::text(ui, &note, ui_kit::Text::Note("machining_stepover_auto"));
+        }
+    }
+    if s == Strategy::Adaptive3d {
+        length_row(ui, tr!("ui.machining.load_3d"), &mut x.load, 0.0..=100.0);
+    }
+    if !s.clears() && s != Strategy::Flat {
+        ui_kit::row(ui, tr!("ui.machining.tolerance"), |ui| numeric::length(ui, &mut x.tolerance, 3, 0.002..=0.5, 0.001));
+    }
+    length_row(ui, tr!("ui.machining.floor_to_leave"), &mut x.floor_to_leave, 0.0..=10.0);
 }
 
 /// The Passes tab's fields.
@@ -111,6 +183,7 @@ pub(super) fn passes(ui: &mut egui::Ui, kind: &mut Kind, tool: Option<&Tool>) {
         }
     };
     match kind {
+        Kind::Surface(x) => surface_passes(ui, x, tool),
         Kind::Face(f) => {
             check(ui, tr!("ui.machining.one_way"), &mut f.one_way);
             ui_kit::row(ui, tr!("ui.machining.pass_angle"), |ui| numeric::number(ui, &mut f.angle, 0.0..=180.0, 1.0, "°"));

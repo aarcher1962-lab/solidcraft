@@ -27,6 +27,7 @@ mod form;
 mod kinds;
 mod numeric;
 mod sim;
+mod solid_figures;
 mod tools;
 
 pub(crate) use body::{hash_focus, hides, on_visibility};
@@ -64,6 +65,24 @@ pub const OPENS_CARD: &[&str] = &[
     "machining.circular",
     "machining.engrave",
     "machining.chamfer",
+    "machining.adaptive3d",
+    "machining.pocket3d",
+    "machining.steep_shallow",
+    "machining.flat",
+    "machining.parallel",
+    "machining.scallop",
+    "machining.contour3d",
+    "machining.ramp",
+    "machining.pencil",
+    "machining.spiral",
+    "machining.radial",
+    "machining.morphed_spiral",
+    "machining.project_curves",
+    "machining.blend",
+    "machining.morph",
+    "machining.flow",
+    "machining.geodesic",
+    "machining.corner",
     "machining.simulate",
     "machining.post",
 ];
@@ -126,7 +145,7 @@ fn close_card(app: &mut SolveApp) {
 /// Fork-only messages kept in English alone: the translation checks skip them (other languages
 /// fall back to English). Machining's own keys, and the fork's compact ribbon labels.
 const ENGLISH_ONLY_PREFIXES: &[&str] = &["cmd.machining.", "help.machining.", "ui.machining."];
-const ENGLISH_ONLY_KEYS: &[&str] = &["ACTIONS", "MACHINING", "Machining", "McMaster", "Post", "Setup"];
+const ENGLISH_ONLY_KEYS: &[&str] = &["3D", "ACTIONS", "MACHINING", "Machining", "McMaster", "Post", "Setup"];
 
 /// Whether `key` is a fork-only message that has no translations by design.
 pub fn english_only(key: &str) -> bool {
@@ -667,6 +686,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                         Some(Ok(line)) => {
                             ui_kit::text(ui, line, ui_kit::Text::Note("machining_path_summary"));
                         }
+                        Some(Err(why)) if error.as_ref() == Some(why) => {}
                         Some(Err(why)) => {
                             ui_kit::text(ui, why, ui_kit::Text::Error("machining_path_problem"));
                         }
@@ -1527,6 +1547,12 @@ fn settings(kind: &Kind) -> (Option<Side>, Option<Direction>, Numbers) {
         Kind::Circular(c) => (None, Some(c.direction), n(Some(c.bottom_offset), Some(c.stock_to_leave))),
         Kind::Engrave(_) => (None, None, n(None, None)),
         Kind::Chamfer(c) => (None, Some(c.direction), n(None, None)),
+        Kind::Surface(x) => {
+            use solidcraft_feature_machining::Strategy;
+            // These run as they are picked or lie, whichever way that is.
+            let either = matches!(x.strategy, Strategy::Pencil | Strategy::Project | Strategy::Blend | Strategy::Morph | Strategy::Flow);
+            (None, (!either).then_some(x.direction), n(Some(x.bottom_offset), Some(x.stock_to_leave)))
+        }
     }
 }
 

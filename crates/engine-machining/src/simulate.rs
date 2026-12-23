@@ -155,7 +155,8 @@ struct Kept {
 struct Mark {
     tool: Tool,
     moves: Vec<(usize, Move)>,
-    /// How far below the surface it means to cut (mm), and the heights of the surfaces it marks.
+    /// How far below the surface it means to cut (mm), and the heights of the surfaces it marks
+    /// (none for any).
     depth: f64,
     levels: Vec<f64>,
 }
@@ -177,7 +178,7 @@ fn lower_marked(
             if let (Some(z), Some(cut)) = (*top, alone.height_at(*x, *y))
                 && cut < z
                 && z - cut <= m.depth + sim::CHECK_TOLERANCE
-                && m.levels.iter().any(|l| (l - z).abs() <= sim::CHECK_TOLERANCE)
+                && (m.levels.is_empty() || m.levels.iter().any(|l| (l - z).abs() <= sim::CHECK_TOLERANCE))
             {
                 *top = Some(cut);
             }

@@ -28,7 +28,7 @@ Or double-click `arlen-pull-and-run.cmd` in `C:\Dev\solidcraft` (it runs the scr
   - It runs on the design's model, like Design: entering goes to Design first, then swaps the ribbon for Machining's one tab and opens the card. Leaving brings back the design tab that was showing and closes the card.
   - The Machining tab is no longer in the Design ribbon; any Machining command started elsewhere (the search, a shortcut) switches to the workspace first, so there is one way in.
   - It is a built-in-style workspace, not a plugin workspace: no layout switch, just a flag on `app.machining` that `visible_tabs`, the switcher and the app bar read. Render, Drawing or a plugin workspace win over the flag, and entering any of them clears it.
-  - Ribbon: Setup | Tool Library | 2D (2D Contour, Pocket, Adaptive Clearing, Drill) | Actions (Simulate, Post). The switcher icon reuses `extrude_cut`, so no new icon or attribution row.
+  - Ribbon: Setup | Tool Library | 2D | 3D | Actions (Simulate, Post). The switcher icon reuses `extrude_cut`, so no new icon or attribution row.
   - The 2D buttons are commands too (`machining.contour`, `.pocket`, `.adaptive`, `.drill`): `machining.operation.add` with the kind fixed and the setup (default the last) and tool (default the library's first) optional. From the ribbon they use the card's setup and tool, and add a setup when there is none.
 - **Dialogs, OK and Cancel** (`crates/ui-egui/src/machining/dialogs.rs`): nothing is sent until OK; Cancel, Esc or the close button drop the copy.
   - The Machining card is the project's browser: setups (New Setup, Edit Setup, Remove Setup) and the chosen setup's operations (Edit Operation, Remove Operation), the toolpath summary, Post for GRBL and Simulation.
@@ -203,6 +203,17 @@ Or double-click `arlen-pull-and-run.cmd` in `C:\Dev\solidcraft` (it runs the scr
 - **Left out**: round and tube stock (the simulation's stock is a box), turning, and setups tilted or flipped over.
 - **Amber "stock left" text** shows only once the simulation is at the end, like the amber drawing.
 - **Sidecar format 3** adds `operations` per setup. Setups and operations share one id sequence. Format 2 files load with no operations.
+- **3D operations** (bite 17, sidecar format 12: older builds can't open a project saved with it). Eighteen kinds behind one `Kind::Surface(Surfacing)`, told apart by `Strategy` (`operation/surfacing.rs`): Adaptive, Pocket, Steep and Shallow, Flat, Parallel, Scallop, Contour, Ramp, Pencil, Spiral, Radial, Morphed Spiral, Project, Blend, Morph, Flow, Geodesic, Corner. Same set as Fusion's 3D menu; how each works is our own. 3-axis only: the tool stays upright, so nothing is cut under an overhang.
+  - The engine reads the setup's body as triangles (0.005 mm chord) and drops the cutter's real end onto them (`feature-machining/src/surface.rs`); every kind builds on that one height, so none can cut into the body. Picked faces only bound where passes run; the rest of the body is still kept clear of.
+  - No pick means the whole body. Flow needs faces; Project, Blend and Morph need edges (Blend and Morph exactly two curves; edges that meet end to end are joined). Any shape of face can be picked, and there is no Same Plane box for these.
+  - The project command's kind id is `project_curves`, as `machining.project` is the Setup command.
+  - Toolpaths are kept in memory for each design revision, operation and stock (`engine-machining/src/surfacing.rs`), as they can take seconds.
+  - Rings of a clearing pass are joined at depth only where the straight way between them is clear of the body; else the tool lifts.
+  - The 2D adaptive planner could come back to the same sliver for ever; it now gives up on one that yields nothing.
+  - Simulating is two to three times faster: moves over the stock and columns already below the tip are passed over.
+  - An operation that can't be cut as set (often too short a tool) says why at the top of the card as soon as OK is pressed.
+  - The engine tests use a tool library of their own in the temp folder; before, they read the user's.
+  - Pictures: `ui-egui/src/machining/solid_figures.rs`. Icons are ones the app already had.
 
 ## Bites
 1. Machining tab, card, sidecar project, New Setup. *(done)*
@@ -221,6 +232,7 @@ Or double-click `arlen-pull-and-run.cmd` in `C:\Dev\solidcraft` (it runs the scr
 14. Numbers taken whole and digits only; the Setup dialog's three tabs. *(done)*
 15. The other eight 2D operations, tooltips with pictures, the tool drawing, metric and imperial tools, parking at machine zero, finished surfaces in the part's colour. *(done)*
 16. Several faces or holes in one operation, all on the same plane or of the same diameter, tools shown in their own units. *(done)*
+17. The 3D operations. *(done)*
 
 ## Build notes
 - **Check the real app, not only tests.** The bite 1–3 tests read the ribbon table and passed while the real ribbon was fine, but the user's PC ran an old local `arlen` commit (6ce710c480, never pushed) because `git pull` stopped on the diverged branch. Ask for `git log -1 --oneline` when the app looks wrong.

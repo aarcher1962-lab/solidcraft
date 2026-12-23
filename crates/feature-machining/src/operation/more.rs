@@ -12,12 +12,12 @@ pub const MAX_PICKS: usize = 2000;
 /// An edge of a body: like a face, by its place in the body's list and its name when it has one.
 pub type EdgeRef = FaceRef;
 
-fn within(what: &str, v: f64, lo: f64, hi: f64) -> Result<()> {
+pub(super) fn within(what: &str, v: f64, lo: f64, hi: f64) -> Result<()> {
     if v.is_finite() && (lo..=hi).contains(&v) { Ok(()) } else { Err(MachiningError::Invalid(format!("{what} must be between {lo} and {hi}"))) }
 }
 
 /// The checks every kind shares: its heights, stock to leave and stepdown.
-fn shared(bottom_offset: f64, stock_to_leave: f64, clearance: f64, stepdown: Stepdown) -> Result<()> {
+pub(super) fn shared(bottom_offset: f64, stock_to_leave: f64, clearance: f64, stepdown: Stepdown) -> Result<()> {
     Contour { bottom_offset, stock_to_leave, clearance, stepdown, ..Contour::default() }.validate()
 }
 

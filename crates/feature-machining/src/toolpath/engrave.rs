@@ -117,7 +117,7 @@ pub fn engrave(shapes: &[Carving], e: &Engrave, tool: &Tool, stock_top: f64) -> 
                 deepest
             };
             if !depths.is_empty() {
-                clear_rings(&mut b, clear, Direction::Climb, &depths, shape.top, step, heights, tool)?;
+                clear_rings(&mut b, clear, Direction::Climb, &depths, shape.top, step, heights, tool, |_, _| true)?;
             }
         }
     }

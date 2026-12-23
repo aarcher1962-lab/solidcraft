@@ -19,6 +19,7 @@ pub mod ops;
 pub mod post;
 pub mod simulate;
 pub mod store;
+mod surfacing;
 pub mod tools;
 
 const PROJECT_CONTRACT: TypedContract<ProjectParams> = TypedContract::new();
@@ -137,7 +138,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<ops::OperationChanged>)
         .params(
             "setup (id), tool (library tool id; a copy is kept), kind? (contour (default) | pocket: clears inside a floor face's outline, leaving islands | drill: holes by their round walls | adaptive: clears like a pocket in deep levels, each sideways bite kept to about the load | \
-             face: levels the stock down to a face | slot | trace: follows edges | thread | bore | circular | engrave | chamfer), \
+             face: levels the stock down to a face | slot | trace: follows edges | thread | bore | circular | engrave | chamfer; 3D, over the setup's whole body or the faces picked: adaptive3d | pocket3d | steep_shallow | flat | parallel | scallop | contour3d | ramp | pencil | spiral | radial | morphed_spiral | project_curves | blend | morph | flow | geodesic | corner), \
              faces? ([{body, index}] for drill, bore, thread, circular (round walls), engrave, trace and chamfer (flat faces); default: every face picked), edges? ([{body, index}] for trace and chamfer; default: every edge picked), options? (the kind's own settings by name, as machining.project lists them, e.g. {pitch: 1.25} or {width: 1}), peck? (drill: mm between chip-clearing lifts, 0 none), \
              face? ({body, index}; default: the face picked in the design; flat and square to Z; a pocket's floor), \
              name?, side? (contours only: outside|inside|on), direction? (climb|conventional), bottom_offset? (mm below (-) or above the face), \
@@ -244,6 +245,150 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&NEW_OPERATION_CONTRACT)
         .output(output_schema_for::<ops::OperationChanged>)
         .params("setup? (id; default the last), tool? (library tool id; default the first that suits), edges? ([{body, index}]), faces? (flat faces, for all their edges); default every edge and face picked, name? → operation, project. machining.operation.add with kind chamfer"),
+    CommandSpec::new("machining.adaptive3d", "3D Adaptive Clearing", solidcraft_engine::checked!("machining.adaptive3d", ops::new_adaptive3d))
+        .icon("boundary_fill")
+        .read_only()
+        .noundo()
+        .doc_only()
+        .contract(&NEW_OPERATION_CONTRACT)
+        .output(output_schema_for::<ops::OperationChanged>)
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), faces? ([{body, index}] of any shape, to keep to; default every face picked, none for the whole body), name? → operation, project. machining.operation.add with kind adaptive3d"),
+    CommandSpec::new("machining.pocket3d", "3D Pocket Clearing", solidcraft_engine::checked!("machining.pocket3d", ops::new_pocket3d))
+        .icon("shell")
+        .read_only()
+        .noundo()
+        .doc_only()
+        .contract(&NEW_OPERATION_CONTRACT)
+        .output(output_schema_for::<ops::OperationChanged>)
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), faces? ([{body, index}] of any shape, to keep to; default every face picked, none for the whole body), name? → operation, project. machining.operation.add with kind pocket3d"),
+    CommandSpec::new("machining.steep_shallow", "Steep and Shallow", solidcraft_engine::checked!("machining.steep_shallow", ops::new_steep_shallow))
+        .icon("draft")
+        .read_only()
+        .noundo()
+        .doc_only()
+        .contract(&NEW_OPERATION_CONTRACT)
+        .output(output_schema_for::<ops::OperationChanged>)
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), faces? ([{body, index}] of any shape, to keep to; default every face picked, none for the whole body), name? → operation, project. machining.operation.add with kind steep_shallow"),
+    CommandSpec::new("machining.flat", "Flat", solidcraft_engine::checked!("machining.flat", ops::new_flat))
+        .icon("plane")
+        .read_only()
+        .noundo()
+        .doc_only()
+        .contract(&NEW_OPERATION_CONTRACT)
+        .output(output_schema_for::<ops::OperationChanged>)
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), faces? ([{body, index}] of any shape, to keep to; default every face picked, none for the whole body), name? → operation, project. machining.operation.add with kind flat"),
+    CommandSpec::new("machining.parallel", "Parallel", solidcraft_engine::checked!("machining.parallel", ops::new_parallel))
+        .icon("drawing_hatch")
+        .read_only()
+        .noundo()
+        .doc_only()
+        .contract(&NEW_OPERATION_CONTRACT)
+        .output(output_schema_for::<ops::OperationChanged>)
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), faces? ([{body, index}] of any shape, to keep to; default every face picked, none for the whole body), name? → operation, project. machining.operation.add with kind parallel"),
+    CommandSpec::new("machining.scallop", "Scallop", solidcraft_engine::checked!("machining.scallop", ops::new_scallop))
+        .icon("offset_surface")
+        .read_only()
+        .noundo()
+        .doc_only()
+        .contract(&NEW_OPERATION_CONTRACT)
+        .output(output_schema_for::<ops::OperationChanged>)
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), faces? ([{body, index}] of any shape, to keep to; default every face picked, none for the whole body), name? → operation, project. machining.operation.add with kind scallop"),
+    CommandSpec::new("machining.contour3d", "3D Contour", solidcraft_engine::checked!("machining.contour3d", ops::new_contour3d))
+        .icon("iso_curve")
+        .read_only()
+        .noundo()
+        .doc_only()
+        .contract(&NEW_OPERATION_CONTRACT)
+        .output(output_schema_for::<ops::OperationChanged>)
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), faces? ([{body, index}] of any shape, to keep to; default every face picked, none for the whole body), name? → operation, project. machining.operation.add with kind contour3d"),
+    CommandSpec::new("machining.ramp", "Ramp", solidcraft_engine::checked!("machining.ramp", ops::new_ramp))
+        .icon("wedge")
+        .read_only()
+        .noundo()
+        .doc_only()
+        .contract(&NEW_OPERATION_CONTRACT)
+        .output(output_schema_for::<ops::OperationChanged>)
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), faces? ([{body, index}] of any shape, to keep to; default every face picked, none for the whole body), name? → operation, project. machining.operation.add with kind ramp"),
+    CommandSpec::new("machining.pencil", "Pencil", solidcraft_engine::checked!("machining.pencil", ops::new_pencil))
+        .icon("fillet")
+        .read_only()
+        .noundo()
+        .doc_only()
+        .contract(&NEW_OPERATION_CONTRACT)
+        .output(output_schema_for::<ops::OperationChanged>)
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), faces? ([{body, index}] of any shape, to keep to; default every face picked, none for the whole body), name? → operation, project. machining.operation.add with kind pencil"),
+    CommandSpec::new("machining.spiral", "Spiral", solidcraft_engine::checked!("machining.spiral", ops::new_spiral))
+        .icon("equation_curve")
+        .read_only()
+        .noundo()
+        .doc_only()
+        .contract(&NEW_OPERATION_CONTRACT)
+        .output(output_schema_for::<ops::OperationChanged>)
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), faces? ([{body, index}] of any shape, to keep to; default every face picked, none for the whole body), name? → operation, project. machining.operation.add with kind spiral"),
+    CommandSpec::new("machining.radial", "Radial", solidcraft_engine::checked!("machining.radial", ops::new_radial))
+        .icon("pattern_circ")
+        .read_only()
+        .noundo()
+        .doc_only()
+        .contract(&NEW_OPERATION_CONTRACT)
+        .output(output_schema_for::<ops::OperationChanged>)
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), faces? ([{body, index}] of any shape, to keep to; default every face picked, none for the whole body), name? → operation, project. machining.operation.add with kind radial"),
+    CommandSpec::new("machining.morphed_spiral", "Morphed Spiral", solidcraft_engine::checked!("machining.morphed_spiral", ops::new_morphed_spiral))
+        .icon("ellipse")
+        .read_only()
+        .noundo()
+        .doc_only()
+        .contract(&NEW_OPERATION_CONTRACT)
+        .output(output_schema_for::<ops::OperationChanged>)
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), faces? ([{body, index}] of any shape, to keep to; default every face picked, none for the whole body), name? → operation, project. machining.operation.add with kind morphed_spiral"),
+    CommandSpec::new("machining.project_curves", "Project", solidcraft_engine::checked!("machining.project_curves", ops::new_project_curves))
+        .icon("project")
+        .read_only()
+        .noundo()
+        .doc_only()
+        .contract(&NEW_OPERATION_CONTRACT)
+        .output(output_schema_for::<ops::OperationChanged>)
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), edges? ([{body, index}]), faces? (flat faces, for all their edges); default every edge and face picked, name? → operation, project. machining.operation.add with kind project_curves"),
+    CommandSpec::new("machining.blend", "Blend", solidcraft_engine::checked!("machining.blend", ops::new_blend))
+        .icon("blend")
+        .read_only()
+        .noundo()
+        .doc_only()
+        .contract(&NEW_OPERATION_CONTRACT)
+        .output(output_schema_for::<ops::OperationChanged>)
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), edges? ([{body, index}] of the two curves), faces? (to keep to); default every edge and face picked, name? → operation, project. machining.operation.add with kind blend"),
+    CommandSpec::new("machining.morph", "Morph", solidcraft_engine::checked!("machining.morph", ops::new_morph))
+        .icon("morph")
+        .read_only()
+        .noundo()
+        .doc_only()
+        .contract(&NEW_OPERATION_CONTRACT)
+        .output(output_schema_for::<ops::OperationChanged>)
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), edges? ([{body, index}] of the two curves), faces? (to keep to); default every edge and face picked, name? → operation, project. machining.operation.add with kind morph"),
+    CommandSpec::new("machining.flow", "Flow", solidcraft_engine::checked!("machining.flow", ops::new_flow))
+        .icon("iso_analysis")
+        .read_only()
+        .noundo()
+        .doc_only()
+        .contract(&NEW_OPERATION_CONTRACT)
+        .output(output_schema_for::<ops::OperationChanged>)
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), faces? ([{body, index}]; default every face picked), name? → operation, project. machining.operation.add with kind flow"),
+    CommandSpec::new("machining.geodesic", "Geodesic", solidcraft_engine::checked!("machining.geodesic", ops::new_geodesic))
+        .icon("sphere")
+        .read_only()
+        .noundo()
+        .doc_only()
+        .contract(&NEW_OPERATION_CONTRACT)
+        .output(output_schema_for::<ops::OperationChanged>)
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), edges? ([{body, index}] to spread out from; none for the boundary), faces? (to keep to); default every edge and face picked, name? → operation, project. machining.operation.add with kind geodesic"),
+    CommandSpec::new("machining.corner", "Corner", solidcraft_engine::checked!("machining.corner", ops::new_corner))
+        .icon("corner_join")
+        .read_only()
+        .noundo()
+        .doc_only()
+        .contract(&NEW_OPERATION_CONTRACT)
+        .output(output_schema_for::<ops::OperationChanged>)
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), faces? ([{body, index}] of any shape, to keep to; default every face picked, none for the whole body), name? → operation, project. machining.operation.add with kind corner"),
     CommandSpec::new("machining.operation.edit", "Edit Operation", solidcraft_engine::checked!("machining.operation.edit", ops::edit))
         .icon("edit")
         .read_only()

@@ -6,9 +6,10 @@
 use serde_json::{Map, Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_feature_machining::project::default_setup_name;
-use solidcraft_feature_machining::tools::{Shape, Tool, Units};
+use solidcraft_feature_machining::tools::{Tool, Units};
 use solidcraft_feature_machining::{
-    Array, Bounds, Direction, EdgeRef, FaceRef, KIND_IDS, Kind, Layout, OriginFrom, Picks, ProgramOptions, Side, StepMode, Stock, Turn, WorkOrigin,
+    Array, Bounds, Direction, EdgeRef, FaceRef, KIND_IDS, Kind, Layout, OriginFrom, Picks, ProgramOptions, Side, StepMode, Stock, Strategy, Turn,
+    WorkOrigin,
 };
 
 use super::{
@@ -109,6 +110,7 @@ fn usable(kind: &Kind, face: &Value) -> bool {
         // A slot that goes right through has no floor: its walls stand for it.
         Picks::Faces if matches!(kind, Kind::Slot(_)) => flat || round,
         Picks::Faces | Picks::Edges => flat,
+        Picks::Surfaces | Picks::Curves => true,
     }
 }
 
@@ -129,7 +131,7 @@ fn picked(app: &mut SolveApp, kind: &Kind) -> (Vec<FaceRef>, Vec<EdgeRef>) {
             .take(solidcraft_feature_machining::operation::MAX_PICKS)
             .collect()
     };
-    (of("face"), if kind.picks() == Picks::Edges { of("edge") } else { Vec::new() })
+    (of("face"), if kind.picks().edges() { of("edge") } else { Vec::new() })
 }
 
 /// Takes up a change of what is picked in the design.
@@ -211,19 +213,23 @@ fn show_picks(app: &mut SolveApp, faces: Vec<FaceRef>, edges: Vec<EdgeRef>) {
 
 /// Whether the kind has what it cuts.
 fn has_geometry(kind: &Kind) -> bool {
-    !kind.faces().is_empty() || !kind.edges().is_empty()
+    kind.has_picks()
 }
 
 /// The tool to start `kind` with: `now` when it can cut it, else the library's first that can.
 fn suited(kind: &Kind, now: Option<u32>, library: &[Tool], units: Option<Units>) -> Option<u32> {
     let current = now.and_then(|id| library.iter().find(|t| t.id == id));
-    if let Some(t) = current.filter(|t| kind.suits(t)) {
+    if let Some(t) = current.filter(|t| kind.suits(t) && (!matches!(kind, Kind::Surface(_)) || kind.prefers(t))) {
         return Some(t.id);
     }
     let fits = |t: &&Tool| kind.suits(t);
     // Holes are drilled when there is a drill.
-    let drill = |t: &&Tool| matches!(kind, Kind::Drill(_)) && matches!(t.shape, Shape::Drill { .. });
+    let drill = |t: &&Tool| matches!(kind, Kind::Drill(_)) && kind.prefers(t);
+    // A 3D operation starts with the usual end for it: square to clear, round to follow a surface.
+    let usual = |t: &&Tool| matches!(kind, Kind::Surface(_)) && kind.suits(t) && kind.prefers(t);
     (library.iter().find(drill))
+        .or_else(|| library.iter().filter(usual).find(|t| units.is_some_and(|u| u == t.units())))
+        .or_else(|| library.iter().find(usual))
         .or_else(|| library.iter().filter(fits).find(|t| units.is_some_and(|u| u == t.units())))
         .or_else(|| library.iter().find(fits))
         .or(current)
@@ -623,7 +629,8 @@ fn show_operation(app: &mut SolveApp, ctx: &egui::Context) {
                     if let Some(offset) = &mut d.numbers.bottom_offset {
                         length_row(ui, &text.bottom_offset, offset, -1000.0..=1000.0);
                     }
-                    ui_kit::text(ui, &text.heights_note, ui_kit::Text::Note("machining_heights_note"));
+                    let note = if matches!(d.kind, Kind::Surface(_)) { tr!("ui.machining.heights_note_3d") } else { text.heights_note.as_str() };
+                    ui_kit::text(ui, note, ui_kit::Text::Note("machining_heights_note"));
                 }
                 TAB_PASSES => passes_tab(ui, &text, &mut d, tool.as_ref()),
                 _ => {
@@ -698,6 +705,24 @@ pub(super) fn kind_label(id: &str) -> &'static str {
         "engrave" => tr!("cmd.machining.engrave"),
         "chamfer" => tr!("cmd.machining.chamfer"),
         "drill" => tr!("cmd.machining.drill"),
+        "adaptive3d" => tr!("cmd.machining.adaptive3d"),
+        "pocket3d" => tr!("cmd.machining.pocket3d"),
+        "steep_shallow" => tr!("cmd.machining.steep_shallow"),
+        "flat" => tr!("cmd.machining.flat"),
+        "parallel" => tr!("cmd.machining.parallel"),
+        "scallop" => tr!("cmd.machining.scallop"),
+        "contour3d" => tr!("cmd.machining.contour3d"),
+        "ramp" => tr!("cmd.machining.ramp"),
+        "pencil" => tr!("cmd.machining.pencil"),
+        "spiral" => tr!("cmd.machining.spiral"),
+        "radial" => tr!("cmd.machining.radial"),
+        "morphed_spiral" => tr!("cmd.machining.morphed_spiral"),
+        "project_curves" => tr!("cmd.machining.project_curves"),
+        "blend" => tr!("cmd.machining.blend"),
+        "morph" => tr!("cmd.machining.morph"),
+        "flow" => tr!("cmd.machining.flow"),
+        "geodesic" => tr!("cmd.machining.geodesic"),
+        "corner" => tr!("cmd.machining.corner"),
         _ => tr!("cmd.machining.contour"),
     }
 }
@@ -710,6 +735,8 @@ fn need(kind: &Kind) -> &'static str {
         Picks::Holes => tr!("ui.machining.need_holes"),
         Picks::Rounds => tr!("ui.machining.need_rounds"),
         Picks::Edges => tr!("ui.machining.need_edges"),
+        Picks::Curves => tr!("ui.machining.need_curves"),
+        Picks::Surfaces => tr!("ui.machining.need_surfaces"),
     }
 }
 
@@ -744,6 +771,7 @@ fn tool_tab(ui: &mut egui::Ui, text: &Texts, d: &mut OpDialog, library: &[Tool],
                 Kind::Thread(_) => tr!("ui.machining.wants_thread_mill"),
                 Kind::Engrave(_) | Kind::Chamfer(_) => tr!("ui.machining.wants_v_bit"),
                 Kind::Drill(_) => tr!("ui.machining.wants_drill"),
+                Kind::Surface(x) if x.strategy == Strategy::Flat => tr!("ui.machining.wants_flat"),
                 _ => tr!("ui.machining.wants_end_mill"),
             };
             ui_kit::text(ui, wants, ui_kit::Text::Error("machining_tool_wrong"));
@@ -791,6 +819,16 @@ fn geometry_tab(ui: &mut egui::Ui, text: &Texts, d: &mut OpDialog) -> GeometryEd
         (Picks::Faces, _) => {
             ui_kit::text(ui, &tr!("ui.machining.faces_cut", count = &faces.len().to_string()), ui_kit::Text::Note("machining_faces"));
         }
+        (Picks::Surfaces, []) if has_geometry(&d.kind) => {
+            ui_kit::text(ui, tr!("ui.machining.whole_body"), ui_kit::Text::Note("machining_whole_body"));
+        }
+        (Picks::Surfaces, _) => {
+            ui_kit::text(ui, &tr!("ui.machining.surfaces_cut", count = &faces.len().to_string()), ui_kit::Text::Note("machining_surfaces"));
+        }
+        (Picks::Curves, _) => {
+            let line = tr!("ui.machining.curves_cut", edges = &edges.len().to_string(), faces = &faces.len().to_string());
+            ui_kit::text(ui, &line, ui_kit::Text::Note("machining_curves"));
+        }
         (Picks::Edges, _) => {
             ui_kit::text(
                 ui,
@@ -800,20 +838,31 @@ fn geometry_tab(ui: &mut egui::Ui, text: &Texts, d: &mut OpDialog) -> GeometryEd
         }
     }
     let mut edit = GeometryEdit::default();
+    // A 3D operation takes faces of any shape, which have no others like them.
     let label = match d.kind.picks() {
-        Picks::Faces | Picks::Edges => tr!("ui.machining.same_plane"),
-        Picks::Holes => tr!("ui.machining.same_diameter"),
-        Picks::Rounds => tr!("ui.machining.same_diameter_rounds"),
+        _ if matches!(d.kind, Kind::Surface(_)) => None,
+        Picks::Faces | Picks::Edges => Some(tr!("ui.machining.same_plane")),
+        Picks::Holes => Some(tr!("ui.machining.same_diameter")),
+        Picks::Rounds => Some(tr!("ui.machining.same_diameter_rounds")),
+        Picks::Surfaces | Picks::Curves => None,
     };
     let before = d.alike;
-    ui_kit::checkbox(ui, label, &mut d.alike);
+    if let Some(label) = label {
+        ui_kit::checkbox(ui, label, &mut d.alike);
+    }
     edit.alike = d.alike != before;
     if d.alike {
         ui_kit::text(ui, tr!("ui.machining.alike_note"), ui_kit::Text::Note("machining_alike_note"));
     }
-    let how = if d.kind.picks() == Picks::Edges { tr!("ui.machining.pick_any_time_edges") } else { tr!("ui.machining.pick_any_time") };
+    let how = match d.kind.picks() {
+        Picks::Edges => tr!("ui.machining.pick_any_time_edges"),
+        Picks::Curves => tr!("ui.machining.pick_any_time_curves"),
+        Picks::Surfaces => tr!("ui.machining.pick_any_time_surfaces"),
+        _ => tr!("ui.machining.pick_any_time"),
+    };
     ui_kit::text(ui, how, ui_kit::Text::Note("machining_pick_any_time"));
-    ui.add_enabled_ui(has_geometry(&d.kind), |ui| edit.clear = ui_kit::button(ui, tr!("ui.machining.clear_picks"), ui_kit::Button::Small).clicked());
+    let any = !d.kind.faces().is_empty() || !d.kind.edges().is_empty();
+    ui.add_enabled_ui(any, |ui| edit.clear = ui_kit::button(ui, tr!("ui.machining.clear_picks"), ui_kit::Button::Small).clicked());
     if let Some(saved) = d.side {
         let sides: Vec<&str> = text.sides.iter().map(String::as_str).collect();
         let mut side = SIDES.iter().position(|s| *s == saved).unwrap_or(0);
@@ -843,13 +892,14 @@ fn passes_tab(ui: &mut egui::Ui, text: &Texts, d: &mut OpDialog, tool: Option<&T
     }
     super::kinds::passes(ui, &mut d.kind, tool);
     if let Some(leave) = &mut d.numbers.stock_to_leave {
-        length_row(ui, &text.stock_to_leave, leave, 0.0..=100.0);
+        length_row(ui, &text.stock_to_leave, leave, 0.0..=if matches!(d.kind, Kind::Surface(_)) { 10.0 } else { 100.0 });
     }
     // The stepdown: automatic, a number of passes or a pass depth.
     let Some(stepdown) = &mut d.numbers.stepdown else { return };
     let auto_depth = match (&d.kind, tool) {
         (Kind::Adaptive(_), Some(t)) => (2.0 * t.diameter).min(t.flute_length),
         (Kind::Chamfer(c), Some(_)) => c.width,
+        (Kind::Surface(x), Some(t)) => x.auto_layer(t),
         (_, Some(t)) => t.cutting.stepdown,
         (_, None) => 1.0,
     };
@@ -869,11 +919,13 @@ fn passes_tab(ui: &mut egui::Ui, text: &Texts, d: &mut OpDialog, tool: Option<&T
     }
     match stepdown.mode {
         StepMode::Auto => {
+            let layers = tr!("ui.machining.step_auto_3d", depth = &mm(auto_depth));
             let note = match &d.kind {
                 Kind::Adaptive(_) => text.step_auto_adaptive.as_str(),
                 Kind::Drill(_) => &text.step_auto_drill,
                 Kind::Bore(_) => &text.step_auto_bore,
                 Kind::Chamfer(_) => tr!("ui.machining.step_auto_chamfer"),
+                Kind::Surface(x) if x.strategy != Strategy::Project => &layers,
                 _ => &text.step_auto,
             };
             ui_kit::text(ui, &note.replace("{depth}", &format!("{auto_depth:.2}")), ui_kit::Text::Note("machining_step_auto"));
@@ -920,7 +972,7 @@ fn apply_operation(app: &mut SolveApp, d: &OpDialog) -> Result<(), String> {
     }
     p.insert("faces".into(), json!(d.kind.faces()));
     p.insert("alike".into(), json!(d.alike));
-    if d.kind.picks() == Picks::Edges {
+    if d.kind.picks().edges() {
         p.insert("edges".into(), json!(d.kind.edges()));
     }
     let own = super::kinds::options(&d.kind);
@@ -954,7 +1006,14 @@ fn apply_operation(app: &mut SolveApp, d: &OpDialog) -> Result<(), String> {
         p.insert("stepdown".into(), json!(step));
     }
     let id = if d.op.is_some() { "machining.operation.edit" } else { "machining.operation.add" };
-    try_run(app, id, &Value::Object(p)).map(|_| ())
+    try_run(app, id, &Value::Object(p))?;
+    // One that can't be cut as set, such as with too short a tool, says so at once.
+    super::ensure_paths(app, app.machining.operation);
+    let made = app.machining.operation.and_then(|id| app.machining.path_of(id));
+    if let Some(why) = made.and_then(|path| path.summary.as_ref().err().cloned()) {
+        app.machining.error = Some(why);
+    }
+    Ok(())
 }
 
 /// While the Setup dialog is open: the body, stock and work zero it would make, for the viewport.

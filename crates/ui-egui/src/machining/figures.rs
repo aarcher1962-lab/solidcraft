@@ -51,44 +51,57 @@ pub(super) fn operation(ui: &mut egui::Ui, kind: &Kind) {
         Kind::Circular(_) => circular(&s),
         Kind::Engrave(_) => engrave(&s),
         Kind::Chamfer(_) => chamfer(&s),
+        Kind::Surface(x) => super::solid_figures::draw(&s, x.strategy),
         Kind::Drill(_) | Kind::Thread(_) => drill(&s),
     }
 }
 
 /// A block seen from above one corner: X runs down to the right, Y down to the left, Z up.
-struct Scene<'a> {
+pub(super) struct Scene<'a> {
     p: &'a egui::Painter,
-    t: &'a Tokens,
+    pub(super) t: &'a Tokens,
     /// Where the block's far top corner (0, 0, 0) is.
     at: Pos2,
     k: f32,
 }
 
 /// The block's size.
-const BLOCK: [f32; 3] = [118.0, 88.0, 26.0];
+pub(super) const BLOCK: [f32; 3] = [118.0, 88.0, 26.0];
 
-type P3 = [f32; 3];
+pub(super) type P3 = [f32; 3];
 
 impl Scene<'_> {
     fn on(&self, [x, y, z]: P3) -> Pos2 {
         self.at + vec2((x - y) * 0.87, (x + y) * 0.44 - z) * self.k
     }
 
-    fn fill(&self, points: &[P3], colour: Color32) {
+    pub(super) fn fill(&self, points: &[P3], colour: Color32) {
         self.p.add(Shape::convex_polygon(points.iter().map(|q| self.on(*q)).collect(), colour, Stroke::new(1.0, self.t.figure_line)));
     }
 
-    fn line(&self, points: &[P3], stroke: Stroke) {
+    /// A patch of a curved surface. A mesh, as the outline of a patch seen edge on would streak.
+    pub(super) fn plain(&self, points: &[P3], colour: Color32) {
+        let mut mesh = egui::Mesh::default();
+        for q in points {
+            mesh.colored_vertex(self.on(*q), colour);
+        }
+        for i in 2..points.len() as u32 {
+            mesh.add_triangle(0, i - 1, i);
+        }
+        self.p.add(Shape::mesh(mesh));
+    }
+
+    pub(super) fn line(&self, points: &[P3], stroke: Stroke) {
         self.p.add(Shape::line(points.iter().map(|q| self.on(*q)).collect(), stroke));
     }
 
     /// The cutter's path.
-    fn path(&self, points: &[P3]) {
+    pub(super) fn path(&self, points: &[P3]) {
         self.line(points, Stroke::new(2.0, self.t.figure_accent));
     }
 
     /// A box from `min` to `max`: its top and the two sides that show.
-    fn block(&self, min: P3, max: P3) {
+    pub(super) fn block(&self, min: P3, max: P3) {
         let ([x0, y0, z0], [x1, y1, z1]) = (min, max);
         self.fill(&[[x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0]], self.t.figure_face_left);
         self.fill(&[[x1, y0, z1], [x1, y1, z1], [x1, y1, z0], [x1, y0, z0]], self.t.figure_face_right);
@@ -100,7 +113,7 @@ impl Scene<'_> {
     }
 
     /// A cut floor's colour.
-    fn floor(&self) -> Color32 {
+    pub(super) fn floor(&self) -> Color32 {
         blend(self.t.figure_face_top, self.t.figure_accent, 0.3)
     }
 
@@ -140,7 +153,7 @@ impl Scene<'_> {
     }
 
     /// The cutter, its tip at `tip`.
-    fn cutter(&self, tip: P3, r: f32, end: Tip) {
+    pub(super) fn cutter(&self, tip: P3, r: f32, end: Tip) {
         let steel = blend(self.t.figure_warn, self.t.figure_highlight, 0.25);
         let dark = blend(self.t.figure_warn, self.t.figure_shadow, 0.35);
         let at = self.on(tip);
@@ -174,19 +187,19 @@ impl Scene<'_> {
 
 /// How a pictured cutter ends; a cone by its height over its radius.
 #[derive(Clone, Copy)]
-enum Tip {
+pub(super) enum Tip {
     Flat,
     Ball,
     Cone(f32),
 }
 
 /// The cosine and sine of `f` of a turn.
-fn turn(f: f32) -> (f32, f32) {
+pub(super) fn turn(f: f32) -> (f32, f32) {
     let (s, c) = cad_geom::det::sin_cos(std::f64::consts::TAU * f64::from(f));
     (c as f32, s as f32)
 }
 
-fn blend(a: Color32, b: Color32, k: f32) -> Color32 {
+pub(super) fn blend(a: Color32, b: Color32, k: f32) -> Color32 {
     let m = |x: u8, y: u8| (f32::from(x) * (1.0 - k) + f32::from(y) * k) as u8;
     Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
 }

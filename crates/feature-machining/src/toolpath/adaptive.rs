@@ -24,7 +24,7 @@ use cavalier_contours::core::math::Vector2;
 use cavalier_contours::polyline::{PlineSource, PlineSourceMut, Polyline};
 use cavalier_contours::shape_algorithms::{Shape, ShapeOffsetOptions};
 
-use super::{Builder, FEED_HEIGHT, MAX_ISLANDS, MAX_MOVES, MAX_PASSES, MAX_RINGS, Move, Seg, Toolpath, cut_depths, cut_round, pass_depths};
+use super::{Builder, Heights, MAX_ISLANDS, MAX_MOVES, MAX_PASSES, MAX_RINGS, Move, Seg, Toolpath, cut_depths, cut_round, pass_depths};
 use crate::operation::{Adaptive, Direction, Stepdown};
 use crate::profile::Profile;
 use crate::tools::{Shape as ToolShape, Tool};
@@ -263,7 +263,7 @@ fn capsule_span(a: [f64; 2], b: [f64; 2], r: f64, y: f64) -> Option<(f64, f64)> 
 
 /// One step of the plan, cut the same way at every level.
 #[derive(Debug, Clone)]
-enum Step {
+pub(super) enum Step {
     /// Enter: a helix of `radius` about `centre` from the level above down to the level (a plunge
     /// when the radius is 0), ending at `centre + (radius, 0)`.
     Enter { centre: [f64; 2], radius: f64 },
@@ -752,17 +752,29 @@ fn merge(points: &[[f64; 2]], from: [f64; 2], tol: f64) -> Vec<[f64; 2]> {
     all.iter().zip(&keep).skip(1).filter(|(_, k)| **k).map(|(p, _)| *p).collect()
 }
 
-/// Plans the clearing of the region (`plines`: the floor's outline anticlockwise, islands
-/// clockwise) for a cutter of radius `r` leaving `leave`.
-fn plan(plines: Vec<Polyline<f64>>, r: f64, leave: f64, load: f64, direction: Direction) -> Result<Vec<Step>> {
-    let offset = Shape::from_plines(plines.clone()).parallel_offset(r + leave, &ShapeOffsetOptions::new());
-    let outline: Vec<Polyline<f64>> = offset
-        .ccw_plines
-        .into_iter()
-        .chain(offset.cw_plines)
-        .map(|ip| ip.polyline)
-        .filter(|pl| pl.is_closed() && pl.vertex_count() >= 2 && pl.area().abs() > 1e-9)
-        .collect();
+/// The region a plan clears: outlines anticlockwise, the islands in them clockwise.
+pub(super) enum Area<'a> {
+    /// Walls, the cutter kept off them.
+    Walls(Vec<Polyline<f64>>),
+    /// Outlines of where the cutter's centre may go, a distance inside the furthest it can.
+    Centres(&'a dyn Fn(f64) -> Vec<Polyline<f64>>),
+}
+
+/// Plans the clearing of `area` for a cutter of radius `r` leaving `leave`.
+pub(super) fn plan(area: &Area<'_>, r: f64, leave: f64, load: f64, direction: Direction) -> Result<Vec<Step>> {
+    let from_walls = matches!(area, Area::Walls(_));
+    // The outlines `distance` inside the walls.
+    let within = |distance: f64| -> Vec<Polyline<f64>> {
+        match area {
+            Area::Walls(plines) => {
+                let shape = Shape::from_plines(plines.clone()).parallel_offset(distance, &ShapeOffsetOptions::new());
+                shape.ccw_plines.into_iter().chain(shape.cw_plines).map(|ip| ip.polyline).collect()
+            }
+            Area::Centres(inside) => inside((distance - r - leave).max(0.0)),
+        }
+    };
+    let outline: Vec<Polyline<f64>> =
+        within(r + leave).into_iter().filter(|pl| pl.is_closed() && pl.vertex_count() >= 2 && pl.area().abs() > 1e-9).collect();
     if outline.is_empty() {
         return Err(MachiningError::Invalid(format!("a {:.3} mm tool doesn't fit inside this area", 2.0 * r)));
     }
@@ -771,7 +783,7 @@ fn plan(plines: Vec<Polyline<f64>>, r: f64, leave: f64, load: f64, direction: Di
     }
 
     // The grid: fine enough to see a tenth of the load, and a 24th of the tool.
-    let wall: Vec<Vec<[f64; 2]>> = plines.iter().map(|pl| flatten(pl, 0.005)).collect();
+    let wall: Vec<Vec<[f64; 2]>> = if let Area::Walls(plines) = area { plines } else { &outline }.iter().map(|pl| flatten(pl, 0.005)).collect();
     let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
     for p in wall.iter().flatten() {
         x0 = x0.min(p[0]);
@@ -782,10 +794,13 @@ fn plan(plines: Vec<Polyline<f64>>, r: f64, leave: f64, load: f64, direction: Di
     if !(x1 > x0 && y1 > y0) {
         return Err(MachiningError::Invalid("the area has no size".into()));
     }
+    if !from_walls {
+        (x0, y0, x1, y1) = (x0 - r, y0 - r, x1 + r, y1 + r);
+    }
     let mut h = (2.0 * r / 24.0).min(load / 6.0);
-    let area = (x1 - x0 + 4.0 * h) * (y1 - y0 + 4.0 * h);
-    if area / (h * h) > MAX_CELLS as f64 {
-        h = (area / MAX_CELLS as f64).sqrt() * 1.01;
+    let size = (x1 - x0 + 4.0 * h) * (y1 - y0 + 4.0 * h);
+    if size / (h * h) > MAX_CELLS as f64 {
+        h = (size / MAX_CELLS as f64).sqrt() * 1.01;
     }
     if !(h > 1e-4 && h <= r / 6.0) {
         return Err(MachiningError::Invalid("the area is too big to plan for this small a tool: use a larger tool, or clear it in parts".into()));
@@ -802,13 +817,15 @@ fn plan(plines: Vec<Polyline<f64>>, r: f64, leave: f64, load: f64, direction: Di
     let out_sq = distance_sq(&g, &in_reach);
     // Material: inside the walls less the stock to leave, and within a cell of the cutter's reach
     // from the allowed centres the grid holds (which may stop up to a cell short of the outline).
-    let kept: Vec<Vec<[f64; 2]>> = if leave > 0.0 {
+    let kept: Vec<Vec<[f64; 2]>> = if let Area::Walls(plines) = area
+        && leave > 0.0
+    {
         let shape = Shape::from_plines(plines.clone()).parallel_offset(leave, &ShapeOffsetOptions::new());
         shape.ccw_plines.iter().chain(shape.cw_plines.iter()).map(|ip| flatten(&ip.polyline, h / 8.0)).collect()
     } else {
         wall.clone()
     };
-    let inside = fill(&g, &kept);
+    let inside = if from_walls { fill(&g, &kept) } else { vec![true; g.len()] };
     let material: Vec<u8> = out_sq.iter().zip(&inside).map(|(d, i)| u8::from(*i && *d <= sq(r / h + 1.5))).collect();
     let edge: Vec<bool> = material.iter().map(|m| *m == 0).collect();
     let band = load;
@@ -842,8 +859,11 @@ fn plan(plines: Vec<Polyline<f64>>, r: f64, leave: f64, load: f64, direction: Di
     let coarse = Coarse::new(&pl, (step / h).floor().max(1.0) as usize);
     coarse.count(&mut pl);
     let mut tried = vec![false; coarse.g.len()];
+    // Material an entry was made for but no walk from it could reach; the rings round the walls take it.
+    let mut barren = vec![false; coarse.g.len()];
     for _ in 0..MAX_WALKS {
-        let (remaining, wanted) = coarse.occupancy(&pl);
+        let (remaining, mut wanted) = coarse.occupancy(&pl);
+        wanted.iter_mut().zip(&barren).for_each(|(w, b)| *w &= !b);
         if !wanted.iter().any(|&m| m) {
             break;
         }
@@ -910,7 +930,13 @@ fn plan(plines: Vec<Polyline<f64>>, r: f64, leave: f64, load: f64, direction: Di
             {
                 *t = true;
             }
-            if !entered {
+            if entered {
+                let spread = r + 2.0 * step;
+                for (k, b) in barren.iter_mut().enumerate() {
+                    let c = cg.centre(k);
+                    *b |= hypot(c[0] - start[0], c[1] - start[1]) <= spread;
+                }
+            } else {
                 (pl.material, pl.any, pl.want) = snapshot;
                 steps.truncate(mark);
                 continue;
@@ -926,14 +952,8 @@ fn plan(plines: Vec<Polyline<f64>>, r: f64, leave: f64, load: f64, direction: Di
     // Round each wall and island. Where that would bite wider than the load (corners the walks
     // couldn't reach into), first go round rings a load width further in, outermost last.
     let ring_set = |distance: f64| -> Vec<Polyline<f64>> {
-        let shape = Shape::from_plines(plines.clone()).parallel_offset(distance, &ShapeOffsetOptions::new());
-        let mut rings: Vec<Polyline<f64>> = shape
-            .ccw_plines
-            .into_iter()
-            .chain(shape.cw_plines)
-            .map(|ip| ip.polyline)
-            .filter(|pl| pl.is_closed() && pl.vertex_count() >= 2 && pl.area().abs() > 1e-9)
-            .collect();
+        let mut rings: Vec<Polyline<f64>> =
+            within(distance).into_iter().filter(|pl| pl.is_closed() && pl.vertex_count() >= 2 && pl.area().abs() > 1e-9).collect();
         if direction == Direction::Conventional {
             for ring in &mut rings {
                 ring.invert_direction_mut();
@@ -1043,15 +1063,25 @@ pub fn adaptive(outer: &Profile, islands: &[Profile], a: &Adaptive, tool: &Tool,
         plines.push(pl);
     }
     let r = d / 2.0;
-    let steps = plan(plines, r, a.stock_to_leave, load, a.direction)?;
+    let steps = plan(&Area::Walls(plines), r, a.stock_to_leave, load, a.direction)?;
 
-    let clear = stock_top + a.clearance;
-    let lift = stock_top + FEED_HEIGHT.min(a.clearance);
+    let heights = Heights::new(stock_top, a.clearance);
+    let mut b = Builder::new();
+    let mut above = stock_top;
+    for &z in &depths {
+        cut_level(&mut b, &steps, above, z, a.direction, heights, tool)?;
+        above = z;
+    }
+    b.finish(heights, depths.len())
+}
+
+/// Cuts a plan at the level `z`; everything it covers is already cleared down to `above`.
+pub(super) fn cut_level(b: &mut Builder, steps: &[Step], above: f64, z: f64, direction: Direction, heights: Heights, tool: &Tool) -> Result<()> {
+    let Heights { clear, lift } = heights;
     let feed = tool.cutting.feed;
     let plunge = tool.cutting.plunge_feed;
     let pitch = tool.cutting.stepdown;
-    let anticlockwise = a.direction == Direction::Climb;
-    let mut b = Builder::new();
+    let anticlockwise = direction == Direction::Climb;
     // Over the top to `p`, down to just above `above` (cleared), then plunge to `z`.
     // Up to `travel` (no lower than the cutter is), over to `p`, down to `drop`, plunge to `z`.
     let hop = |b: &mut Builder, p: [f64; 2], travel: f64, drop: f64, z: f64| -> Result<()> {
@@ -1078,63 +1108,56 @@ pub fn adaptive(outer: &Profile, islands: &[Profile], a: &Adaptive, tool: &Tool,
         }
         Ok(())
     };
-    let mut above = stock_top;
-    for &z in &depths {
-        for step in &steps {
-            match step {
-                Step::Enter { centre, radius } => {
-                    let (c, rad) = (*centre, *radius);
-                    if rad <= 0.0 {
-                        hop(&mut b, c, lift, above + 0.5, z)?;
-                        continue;
-                    }
-                    hop(&mut b, [c[0] + rad, c[1]], lift, above + 0.5, above)?;
-                    let turns = ((above - z) / pitch - 1e-9).ceil().max(1.0);
-                    if turns > MAX_PASSES as f64 {
-                        return Err(MachiningError::Invalid(format!("an entry needs more than {MAX_PASSES} turns")));
-                    }
-                    let halves = 2 * turns as usize;
-                    let dz = (above - z) / halves as f64;
-                    let half = std::f64::consts::PI * rad;
-                    let mut side = 1.0;
-                    for i in 1..=halves + 2 {
-                        side = -side;
-                        let zi = if i >= halves { z } else { above - dz * i as f64 };
-                        let to = [c[0] + side * rad, c[1], zi];
-                        let fall = b.at.map_or(0.0, |p| p[2] - zi);
-                        b.push(Move::Arc { to, centre: c, anticlockwise, feed }, hypot(half, fall))?;
-                    }
+    for step in steps {
+        match step {
+            Step::Enter { centre, radius } => {
+                let (c, rad) = (*centre, *radius);
+                if rad <= 0.0 {
+                    hop(b, c, lift, above + 0.5, z)?;
+                    continue;
                 }
-                Step::Cut(points) => {
-                    for p in points {
-                        b.line([p[0], p[1], z], feed)?;
-                    }
+                hop(b, [c[0] + rad, c[1]], lift, above + 0.5, above)?;
+                let turns = ((above - z) / pitch - 1e-9).ceil().max(1.0);
+                if turns > MAX_PASSES as f64 {
+                    return Err(MachiningError::Invalid(format!("an entry needs more than {MAX_PASSES} turns")));
                 }
-                Step::Hop { to, clear: fast, low } => {
-                    let travel = if *low { (above + 0.5).min(lift) } else { lift };
-                    let drop = if *fast { z + 0.5 } else { above + 0.5 };
-                    hop(&mut b, *to, travel, drop, z)?;
+                let halves = 2 * turns as usize;
+                let dz = (above - z) / halves as f64;
+                let half = std::f64::consts::PI * rad;
+                let mut side = 1.0;
+                for i in 1..=halves + 2 {
+                    side = -side;
+                    let zi = if i >= halves { z } else { above - dz * i as f64 };
+                    let to = [c[0] + side * rad, c[1], zi];
+                    let fall = b.at.map_or(0.0, |p| p[2] - zi);
+                    b.push(Move::Arc { to, centre: c, anticlockwise, feed }, hypot(half, fall))?;
                 }
-                Step::Ring { segs, deep } => {
-                    if *deep {
-                        let Some(first) = segs.first().map(|s| s.from) else { continue };
-                        hop(&mut b, first, lift, above + 0.5, above)?;
-                        for sub in pass_depths(above, z, pitch)? {
-                            b.line([first[0], first[1], sub], plunge)?;
-                            cut_round(&mut b, segs, &[], sub, sub, feed, plunge)?;
-                        }
-                    } else {
-                        cut_round(&mut b, segs, &[], z, z, feed, plunge)?;
+            }
+            Step::Cut(points) => {
+                for p in points {
+                    b.line([p[0], p[1], z], feed)?;
+                }
+            }
+            Step::Hop { to, clear: fast, low } => {
+                let travel = if *low { (above + 0.5).min(lift) } else { lift };
+                let drop = if *fast { z + 0.5 } else { above + 0.5 };
+                hop(b, *to, travel, drop, z)?;
+            }
+            Step::Ring { segs, deep } => {
+                if *deep {
+                    let Some(first) = segs.first().map(|s| s.from) else { continue };
+                    hop(b, first, lift, above + 0.5, above)?;
+                    for sub in pass_depths(above, z, pitch)? {
+                        b.line([first[0], first[1], sub], plunge)?;
+                        cut_round(b, segs, &[], sub, sub, feed, plunge)?;
                     }
+                } else {
+                    cut_round(b, segs, &[], z, z, feed, plunge)?;
                 }
             }
         }
-        above = z;
     }
-    if let Some(p) = b.at {
-        b.rapid([p[0], p[1], clear])?;
-    }
-    Ok(Toolpath { moves: b.moves, passes: depths.len(), cut_length: b.cut, rapid_length: b.rapid, minutes: b.minutes })
+    Ok(())
 }
 
 #[cfg(test)]

@@ -259,7 +259,7 @@ fn wall_arcs(body: &solidcraft_kernel::Body, query: &Query<'_>, face: usize) -> 
 }
 
 /// A row's index in its list.
-fn index_of(row: &Value, cmd: &str) -> Result<usize> {
+pub fn index_of(row: &Value, cmd: &str) -> Result<usize> {
     row.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(cmd, "the picked item has no index"))
 }
 
@@ -270,7 +270,7 @@ fn edge_row(s: &mut Session, cmd: &str, edge: &EdgeRef) -> Result<Value> {
 }
 
 /// The row of `listed[key]` with the item's name, else its index.
-fn find_row(listed: &Value, key: &str, item: &FaceRef) -> Option<Value> {
+pub fn find_row(listed: &Value, key: &str, item: &FaceRef) -> Option<Value> {
     let rows = listed.get(key).and_then(Value::as_array)?;
     let by_name = item.name.as_deref().filter(|n| !n.is_empty()).and_then(|n| rows.iter().find(|r| r.get("name").and_then(Value::as_str) == Some(n)));
     let by_index = || rows.iter().find(|r| r.get("index").and_then(Value::as_u64) == u64::try_from(item.index).ok());
@@ -285,7 +285,7 @@ fn face_row(s: &mut Session, cmd: &str, face: &FaceRef) -> Result<Value> {
 }
 
 /// `model.faces` for a body.
-fn face_list(s: &mut Session, cmd: &str, body: &str) -> Result<Value> {
+pub fn face_list(s: &mut Session, cmd: &str, body: &str) -> Result<Value> {
     s.execute("model.faces", &json!({ "body": body })).map_err(|e| bad(cmd, format!("the body \"{body}\" is gone: {e}")))
 }
 

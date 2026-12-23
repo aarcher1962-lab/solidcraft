@@ -7,7 +7,9 @@ use crate::tools::{Shape, Tool};
 use crate::{MachiningError, Result};
 
 mod more;
+mod surfacing;
 pub use more::{Bore, Chamfer, Circular, EdgeRef, Engrave, FaceArea, Facing, MAX_PICKS, MAX_THREAD_PASSES, Slot, Thread, Trace};
+pub use surfacing::{MAX_SIDE_PASSES, STRATEGIES, Strategy, Surfacing};
 
 /// Longest operation name, in characters.
 pub const MAX_NAME_CHARS: usize = 120;
@@ -398,6 +400,8 @@ pub enum Kind {
     Circular(Circular),
     Engrave(Engrave),
     Chamfer(Chamfer),
+    /// Any 3D operation; its strategy says which.
+    Surface(Surfacing),
 }
 
 /// What an operation is pointed at in the design.
@@ -411,11 +415,52 @@ pub enum Picks {
     Rounds,
     /// Edges, flat faces (for all their edges), or both.
     Edges,
+    /// Faces of any shape; none for the whole body.
+    Surfaces,
+    /// Edges, and faces of any shape to keep to.
+    Curves,
+}
+
+impl Picks {
+    /// Whether edges can be picked.
+    pub fn edges(self) -> bool {
+        matches!(self, Picks::Edges | Picks::Curves)
+    }
 }
 
 /// Every kind's id, as commands name it, in the order lists offer them.
-pub const KIND_IDS: [&str; 12] =
-    ["face", "adaptive", "pocket", "contour", "slot", "trace", "thread", "bore", "circular", "engrave", "chamfer", "drill"];
+pub const KIND_IDS: &[&str] = &[
+    "face",
+    "adaptive",
+    "pocket",
+    "contour",
+    "slot",
+    "trace",
+    "thread",
+    "bore",
+    "circular",
+    "engrave",
+    "chamfer",
+    "drill",
+    "adaptive3d",
+    "pocket3d",
+    "steep_shallow",
+    "flat",
+    "parallel",
+    "scallop",
+    "contour3d",
+    "ramp",
+    "pencil",
+    "spiral",
+    "radial",
+    "morphed_spiral",
+    "project_curves",
+    "blend",
+    "morph",
+    "flow",
+    "geodesic",
+    "corner",
+];
 
 impl Kind {
     /// A new operation of the kind `id`, with its starting settings and nothing picked.
@@ -433,7 +478,7 @@ impl Kind {
             "circular" => Kind::Circular(Default::default()),
             "engrave" => Kind::Engrave(Default::default()),
             "chamfer" => Kind::Chamfer(Default::default()),
-            _ => return None,
+            _ => Kind::Surface(Surfacing::new(STRATEGIES.iter().copied().find(|s| s.id() == id)?)),
         })
     }
 
@@ -452,6 +497,7 @@ impl Kind {
             Kind::Circular(_) => "circular",
             Kind::Engrave(_) => "engrave",
             Kind::Chamfer(_) => "chamfer",
+            Kind::Surface(x) => x.strategy.id(),
         }
     }
 
@@ -469,6 +515,7 @@ impl Kind {
             Kind::Circular(x) => x.validate(),
             Kind::Engrave(x) => x.validate(),
             Kind::Chamfer(x) => x.validate(),
+            Kind::Surface(x) => x.validate(),
         }
     }
 
@@ -487,10 +534,11 @@ impl Kind {
             Kind::Circular(x) => x.clearance,
             Kind::Engrave(x) => x.clearance,
             Kind::Chamfer(x) => x.clearance,
+            Kind::Surface(x) => x.clearance,
         }
     }
 
-    /// How its depth is split into passes; a thread's is not.
+    /// How its depth is split into passes; a thread's, or passes over a surface, are not.
     pub fn stepdown(&self) -> Option<Stepdown> {
         self.clone().stepdown_mut().map(|s| *s)
     }
@@ -503,6 +551,8 @@ impl Kind {
                 &mut a.stepdown
             }
             Kind::Thread(_) => return None,
+            Kind::Surface(x) if !x.strategy.layered() => return None,
+            Kind::Surface(x) => &mut x.stepdown,
             Kind::Contour(x) => &mut x.stepdown,
             Kind::Pocket(x) => &mut x.stepdown,
             Kind::Drill(x) => &mut x.stepdown,
@@ -531,6 +581,7 @@ impl Kind {
             Kind::Circular(_) => "Circular",
             Kind::Engrave(_) => "Engrave",
             Kind::Chamfer(_) => "Chamfer",
+            Kind::Surface(x) => x.strategy.label(),
         }
     }
 
@@ -540,6 +591,9 @@ impl Kind {
             Kind::Drill(_) | Kind::Bore(_) => Picks::Holes,
             Kind::Thread(_) | Kind::Circular(_) => Picks::Rounds,
             Kind::Trace(_) | Kind::Chamfer(_) => Picks::Edges,
+            Kind::Surface(x) if x.strategy == Strategy::Project => Picks::Edges,
+            Kind::Surface(x) if x.strategy.takes_edges() => Picks::Curves,
+            Kind::Surface(_) => Picks::Surfaces,
             _ => Picks::Faces,
         }
     }
@@ -564,6 +618,7 @@ impl Kind {
             Kind::Engrave(x) => x.faces.clone(),
             Kind::Trace(x) => x.faces.clone(),
             Kind::Chamfer(x) => x.faces.clone(),
+            Kind::Surface(x) => x.faces.clone(),
         }
     }
 
@@ -572,6 +627,7 @@ impl Kind {
         match self {
             Kind::Trace(x) => &x.edges,
             Kind::Chamfer(x) => &x.edges,
+            Kind::Surface(x) => &x.edges,
             _ => &[],
         }
     }
@@ -591,6 +647,10 @@ impl Kind {
             Kind::Engrave(x) => x.faces = faces,
             Kind::Trace(x) => (x.faces, x.edges) = (faces, edges),
             Kind::Chamfer(x) => (x.faces, x.edges) = (faces, edges),
+            Kind::Surface(x) => {
+                x.faces = faces;
+                x.edges = if x.strategy.takes_edges() { edges } else { Vec::new() };
+            }
         }
     }
 
@@ -604,11 +664,30 @@ impl Kind {
             Shape::FlatEndMill | Shape::BallEndMill => (false, false, false),
         };
         match self {
+            Kind::Surface(x) => x.suits(tool),
             Kind::Thread(_) => thread,
             Kind::Engrave(_) | Kind::Chamfer(_) => v,
             Kind::Trace(_) | Kind::Contour(_) => !thread && !drill,
             Kind::Drill(_) => !thread && !v,
             _ => !thread && !drill && !v,
+        }
+    }
+
+    /// Whether `tool` is the first choice for it, of those that suit.
+    pub fn prefers(&self, tool: &Tool) -> bool {
+        match self {
+            Kind::Surface(x) => x.prefers(tool),
+            Kind::Drill(_) => matches!(tool.shape, Shape::Drill { .. }),
+            _ => true,
+        }
+    }
+
+    /// Whether it has what it needs picked: a 3D operation that needs nothing cuts the whole body.
+    pub fn has_picks(&self) -> bool {
+        match self {
+            Kind::Surface(x) if !x.strategy.needs_picks() => true,
+            Kind::Surface(x) if matches!(x.strategy, Strategy::Blend | Strategy::Morph) => x.edges.len() >= 2,
+            _ => !self.faces().is_empty() || !self.edges().is_empty(),
         }
     }
 
@@ -623,6 +702,7 @@ impl Kind {
             Kind::Trace(x) => Some(x.depth),
             Kind::Engrave(x) => Some(if x.max_depth > 0.0 { x.max_depth } else { cone(tool.diameter / 2.0) }),
             Kind::Chamfer(x) => Some(cone(x.width)),
+            Kind::Surface(x) if x.strategy == Strategy::Project => Some(x.depth),
             _ => None,
         }
     }

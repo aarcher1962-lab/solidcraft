@@ -188,7 +188,8 @@ pub(crate) fn program(s: &mut Session, cmd: &str, setup: u32, every_part: bool) 
     let mut safe_z = stock.max[2];
     for op in &setup.operations {
         safe_z = safe_z.max(stock.max[2] + op.kind.clearance());
-        paths.push(ops::compute(s, cmd, op, &block)?);
+        let stock = crate::surfacing::stock_for(&layout, op, &block);
+        paths.push(ops::compute(s, cmd, op, &stock, setup.body.as_deref())?);
     }
     let too_close = setup.operations.iter().zip(&paths).find_map(|(op, path)| too_close(&layout, op, path));
     let offsets = if every_part { layout.offsets() } else { vec![[0.0; 2]] };

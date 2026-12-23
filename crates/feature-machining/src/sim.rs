@@ -122,12 +122,13 @@ impl Cutter {
         Ok(Self { radius, flutes, end })
     }
 
-    /// Height of the cutter's surface above its tip at `d` mm from the axis (`d <= radius`).
-    fn height(&self, d: f64) -> f64 {
+    /// Height of the cutter's surface above its tip at a distance from the axis, given squared
+    /// (at most the radius squared).
+    fn height(&self, d2: f64) -> f64 {
         match self.end {
             End::Flat => 0.0,
-            End::Ball => self.radius - sqrt((self.radius * self.radius - d * d).max(0.0)),
-            End::Cone { flat, rise } => (d - flat).max(0.0) * rise,
+            End::Ball => self.radius - sqrt((self.radius * self.radius - d2).max(0.0)),
+            End::Cone { flat, rise } => (sqrt(d2) - flat).max(0.0) * rise,
         }
     }
 }
@@ -530,15 +531,25 @@ impl Simulation {
         };
         // The thickest over all of them, and where and when the first met any.
         let mut worst: Option<(f64, [f64; 3], f64)> = None;
-        for p in pieces {
-            let (taken, above) = self.sweep(p, s.operation, &cutter, false);
+        // A step on its own is checked as it cuts. Nothing is there to find where a cut's flutes
+        // reach past the stock's own top, and a move over that top touches nothing.
+        let alone = pieces.len() == 1;
+        let finds = |p: &Piece| {
+            let z = p.a[2].min(p.b[2]);
+            self.ceiling > if s.rapid { z } else { z + cutter.flutes }
+        };
+        let looks: Vec<bool> = pieces.iter().map(finds).collect();
+        for (p, _) in pieces.iter().zip(&looks).filter(|(_, l)| **l) {
+            let (taken, above) = self.sweep(p, s.operation, &cutter, alone);
             if let Some(c) = if s.rapid { taken } else { above } {
                 let (_, at, minutes) = worst.unwrap_or_else(|| (0.0, p.tip(c.along), self.just_after(p.moment(c.along))));
                 worst = Some((worst.map_or(c.depth, |(d, ..)| d.max(c.depth)), at, minutes));
             }
         }
-        for p in pieces {
-            self.sweep(p, s.operation, &cutter, true);
+        for (p, looked) in pieces.iter().zip(&looks) {
+            if !(alone && *looked) && p.a[2].min(p.b[2]) < self.ceiling {
+                self.sweep(p, s.operation, &cutter, true);
+            }
         }
         if let Some((depth, at, minutes)) = worst {
             let kind = if s.rapid { WarningKind::RapidIntoStock } else { WarningKind::AboveFlutes };
@@ -650,21 +661,26 @@ impl Simulation {
             let hi = (hi as usize).min(self.nx.saturating_sub(1));
             for i in lo..=hi {
                 let x = self.x0 + (i as f64 + 0.5) * self.cell;
-                let d = distance_to_segment([x, y], p, q);
-                if d > r {
-                    continue;
-                }
                 let Some(column) = self.top.get_mut(j * self.nx + i) else {
                     continue;
                 };
                 let was = f64::from(*column);
-                let surface = (z + cutter.height(d)).max(self.bottom);
-                if d <= inner && was > reach_top + REPORT_DEPTH {
+                // Already below the tip: nothing there to cut or to meet.
+                if was <= z {
+                    continue;
+                }
+                let d2 = distance_squared([x, y], p, q);
+                if d2 > r * r {
+                    continue;
+                }
+                let surface = (z + cutter.height(d2)).max(self.bottom);
+                let well_in = d2 <= inner * inner;
+                if well_in && was > reach_top + REPORT_DEPTH {
                     Contact::add(&mut above, was - reach_top, along([x, y], p, q));
                 }
                 if was > surface {
                     let depth = was - surface;
-                    if d <= inner && depth > REPORT_DEPTH {
+                    if well_in && depth > REPORT_DEPTH {
                         Contact::add(&mut taken, depth, along([x, y], p, q));
                     }
                     if cut {
@@ -848,9 +864,11 @@ fn along(x: [f64; 2], p: [f64; 2], q: [f64; 2]) -> f64 {
     if len_sq > 0.0 { (((x[0] - p[0]) * dx + (x[1] - p[1]) * dy) / len_sq).clamp(0.0, 1.0) } else { 0.0 }
 }
 
-fn distance_to_segment(x: [f64; 2], p: [f64; 2], q: [f64; 2]) -> f64 {
+/// The square of the distance from `x` to the segment `p`→`q`.
+fn distance_squared(x: [f64; 2], p: [f64; 2], q: [f64; 2]) -> f64 {
     let t = along(x, p, q);
-    hypot(x[0] - (p[0] + (q[0] - p[0]) * t), x[1] - (p[1] + (q[1] - p[1]) * t))
+    let (dx, dy) = (x[0] - (p[0] + (q[0] - p[0]) * t), x[1] - (p[1] + (q[1] - p[1]) * t));
+    dx * dx + dy * dy
 }
 
 /// The X range of the row at `y` within `r` of the segment `p`→`q` (a capsule, so one range).
@@ -1121,7 +1139,7 @@ mod tests {
         moves.extend([rapid([39.0, 3.0, 15.0]), rapid([39.0, 3.0, 9.0]), rapid([1.0, 3.0, 9.0])]);
         let sim = run(&t, &moves);
         // Designed: the groove only 4 deep from x = 25 on.
-        let slot = |x: f64, y: f64| Some(if distance_to_segment([x, y], [5.0, 10.0], [35.0, 10.0]) > 1.0 || x > 25.0 { 6.0 } else { 5.0 });
+        let slot = |x: f64, y: f64| Some(if distance_squared([x, y], [5.0, 10.0], [35.0, 10.0]) > 1.0 || x > 25.0 { 6.0 } else { 5.0 });
         let tops = design(&sim, 200, slot);
         let found = sim.problems(200, &tops).expect("finds");
         assert_eq!(found.len(), 2, "{found:?}");
@@ -1165,7 +1183,7 @@ mod tests {
         let t = tool(Shape::FlatEndMill, 2.0, 20.0);
         let sim = run(&t, &groove(5.0));
         // The design is the groove itself: its walls fall between columns, which must not count.
-        let slot = |x: f64, y: f64| Some(if distance_to_segment([x, y], [5.0, 10.0], [35.0, 10.0]) <= 1.0 { 5.0 } else { 10.0 });
+        let slot = |x: f64, y: f64| Some(if distance_squared([x, y], [5.0, 10.0], [35.0, 10.0]) <= 1.0 { 5.0 } else { 10.0 });
         let check = sim.check(200, &design(&sim, 200, slot)).expect("checks");
         assert_eq!((check.nx, check.ny), (sim.heights(200).nx, sim.heights(200).ny));
         assert_eq!(check.gouge_area, 0.0);

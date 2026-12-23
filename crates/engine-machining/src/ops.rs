@@ -7,10 +7,10 @@ use solidcraft_engine::params::bad;
 use solidcraft_engine::{Result, Session};
 use solidcraft_feature_machining::toolpath::{self, Carving, Move};
 use solidcraft_feature_machining::{
-    Bounds, Direction, EdgeRef, FaceArea, FaceRef, Hole, KIND_IDS, Kind, Operation, Picks, Profile, Project, Run, Side, StepMode,
+    Bounds, Direction, EdgeRef, FaceArea, FaceRef, Hole, KIND_IDS, Kind, Operation, Picks, Profile, Project, Run, Side, StepMode, Strategy,
 };
 
-use crate::{ProjectReport, geometry, parts, reply, report, store, tools};
+use crate::{ProjectReport, geometry, parts, reply, report, store, surfacing, tools};
 
 /// `machining.operation.add`'s parameters.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -22,12 +22,13 @@ pub struct AddParams {
     #[serde(default)]
     pub alike: bool,
     /// The faces it cuts: the round walls of holes (drill, bore, thread, circular) or bosses
-    /// (thread, circular), or flat faces at any height (the rest).
+    /// (thread, circular), or flat faces at any height (the rest). A 3D operation cuts the setup's whole body, or
+    /// only where it touches the faces given, of any shape.
     /// Missing: every face picked in the design.
     #[serde(default)]
     #[schemars(with = "Option<Vec<Value>>")]
     pub faces: Option<Vec<FaceRef>>,
-    /// The edges a trace or chamfer follows. Missing: every edge picked in the design.
+    /// The edges a trace, chamfer, project, blend, morph or geodesic follows. Missing: every edge picked in the design.
     #[serde(default)]
     #[schemars(with = "Option<Vec<Value>>")]
     pub edges: Option<Vec<EdgeRef>>,
@@ -39,7 +40,9 @@ pub struct AddParams {
     #[serde(default)]
     pub peck: Option<f64>,
     /// What it cuts: contour (default), pocket, drill, adaptive, face, slot, trace, thread, bore,
-    /// circular, engrave or chamfer.
+    /// circular, engrave or chamfer; or a 3D one: adaptive3d, pocket3d, steep_shallow,
+    /// flat, parallel, scallop, contour3d, ramp, pencil, spiral, radial, morphed_spiral,
+    /// project_curves, blend, morph, flow, geodesic or corner.
     #[serde(default)]
     pub kind: Option<String>,
     /// The library tool it cuts with; a copy is kept in the operation.
@@ -96,7 +99,7 @@ pub struct NewParams {
     #[serde(default)]
     #[schemars(with = "Option<Vec<Value>>")]
     pub faces: Option<Vec<FaceRef>>,
-    /// The edges a trace or chamfer follows. Missing: every edge picked in the design.
+    /// The edges a trace, chamfer, project, blend, morph or geodesic follows. Missing: every edge picked in the design.
     #[serde(default)]
     #[schemars(with = "Option<Vec<Value>>")]
     pub edges: Option<Vec<EdgeRef>>,
@@ -116,7 +119,9 @@ fn add_kind(s: &mut Session, p: &Value, cmd: &str, kind: &str) -> Result<Value> 
         Some(id) => id,
         None => {
             let blank = Kind::new(kind).ok_or_else(|| bad(cmd, format!("no operation kind {kind}")))?;
-            tools::first_tool(cmd, |t| blank.suits(t))?.ok_or_else(|| bad(cmd, format!("add {} to the tool library first", needs(&blank))))?
+            let best = tools::first_tool(cmd, |t| blank.suits(t) && blank.prefers(t))?;
+            best.map_or_else(|| tools::first_tool(cmd, |t| blank.suits(t)), |t| Ok(Some(t)))?
+                .ok_or_else(|| bad(cmd, format!("add {} to the tool library first", needs(&blank))))?
         }
     };
     let mut params = serde_json::json!({"setup": setup, "tool": tool, "kind": kind});
@@ -143,8 +148,40 @@ fn needs(kind: &Kind) -> &'static str {
         Kind::Thread(_) => "a thread mill",
         Kind::Engrave(_) | Kind::Chamfer(_) => "a V-bit",
         Kind::Drill(_) => "a drill or an end mill",
+        Kind::Surface(x) if x.strategy.clears() || x.strategy == Strategy::Flat => "a flat end mill",
+        Kind::Surface(_) => "a ball end mill",
         _ => "an end mill",
     }
+}
+
+/// One command for each kind of 3D operation.
+macro_rules! new_3d {
+    ($($name:ident $kind:literal $command:literal;)*) => {
+        $(pub(crate) fn $name(s: &mut Session, p: &Value) -> Result<Value> {
+            add_kind(s, p, $command, $kind)
+        })*
+    };
+}
+
+new_3d! {
+    new_adaptive3d "adaptive3d" "machining.adaptive3d";
+    new_pocket3d "pocket3d" "machining.pocket3d";
+    new_steep_shallow "steep_shallow" "machining.steep_shallow";
+    new_flat "flat" "machining.flat";
+    new_parallel "parallel" "machining.parallel";
+    new_scallop "scallop" "machining.scallop";
+    new_contour3d "contour3d" "machining.contour3d";
+    new_ramp "ramp" "machining.ramp";
+    new_pencil "pencil" "machining.pencil";
+    new_spiral "spiral" "machining.spiral";
+    new_radial "radial" "machining.radial";
+    new_morphed_spiral "morphed_spiral" "machining.morphed_spiral";
+    new_project_curves "project_curves" "machining.project_curves";
+    new_blend "blend" "machining.blend";
+    new_morph "morph" "machining.morph";
+    new_flow "flow" "machining.flow";
+    new_geodesic "geodesic" "machining.geodesic";
+    new_corner "corner" "machining.corner";
 }
 
 pub(crate) fn new_contour(s: &mut Session, p: &Value) -> Result<Value> {
@@ -354,6 +391,8 @@ enum Shapes {
     Rounds(Vec<(Hole, bool)>),
     Runs(Vec<Run>),
     Carvings(Vec<Carving>),
+    /// A 3D operation's, which `surfacing` reads itself.
+    Surface,
 }
 
 /// `machining.alike`'s parameters.
@@ -410,12 +449,17 @@ fn most(kind: &Kind) -> usize {
 }
 
 /// Reads what `kind` cuts, refusing what it can't.
-fn shapes(s: &mut Session, cmd: &str, kind: &Kind, alike: bool) -> Result<Shapes> {
+fn shapes(s: &mut Session, cmd: &str, kind: &Kind, alike: bool, body: Option<&str>) -> Result<Shapes> {
+    if let Kind::Surface(x) = kind {
+        surfacing::read(s, cmd, x, body)?;
+        return Ok(Shapes::Surface);
+    }
     let faces = faces_cut(s, cmd, kind, alike)?;
     if faces.is_empty() && kind.edges().is_empty() {
         return Err(bad(cmd, "pick what this operation cuts"));
     }
     Ok(match kind {
+        Kind::Surface(_) => Shapes::Surface,
         Kind::Contour(_) | Kind::Face(_) => Shapes::Flats(faces.iter().map(|f| geometry::face_profile(s, cmd, f)).collect::<Result<Vec<_>>>()?),
         Kind::Slot(_) => {
             let mut slots: Vec<Profile> = Vec::new();
@@ -439,12 +483,15 @@ fn shapes(s: &mut Session, cmd: &str, kind: &Kind, alike: bool) -> Result<Shapes
     })
 }
 
-/// An operation's toolpath from the model as it is now, in `stock`.
-pub(crate) fn compute(s: &mut Session, cmd: &str, op: &Operation, stock: &Bounds) -> Result<toolpath::Toolpath> {
+/// An operation's toolpath from the model as it is now, in `stock`; `body` is the one its setup cuts.
+pub(crate) fn compute(s: &mut Session, cmd: &str, op: &Operation, stock: &Bounds, body: Option<&str>) -> Result<toolpath::Toolpath> {
+    if let Kind::Surface(x) = &op.kind {
+        return surfacing::compute(s, cmd, op, x, body, stock);
+    }
     let top = stock.max[2];
     let tool = &op.tool;
     let holes = |rounds: Vec<(Hole, bool)>| rounds.into_iter().map(|(h, _)| h).collect::<Vec<_>>();
-    match (&op.kind, shapes(s, cmd, &op.kind, op.alike)?) {
+    match (&op.kind, shapes(s, cmd, &op.kind, op.alike, body)?) {
         (Kind::Contour(c), Shapes::Flats(all)) => toolpath::in_turn(&all, |p| p, |p| toolpath::contour(p, c, tool, top)),
         (Kind::Pocket(p), Shapes::Regions(all)) => {
             toolpath::in_turn(&all, |r| &r.0, |(outer, islands)| toolpath::pocket(outer, islands, p, tool, top))
@@ -490,9 +537,13 @@ pub(crate) fn compute(s: &mut Session, cmd: &str, op: &Operation, stock: &Bounds
     .map_err(|e| bad(cmd, format!("{}: {e}", op.name)))
 }
 
-/// The heights an operation marks the design's surface at on purpose (see [`Kind::marks`]).
+/// The heights an operation marks the design's surface at on purpose (see [`Kind::marks`]); none
+/// when it follows the surface at any height.
 pub(crate) fn mark_levels(s: &mut Session, cmd: &str, op: &Operation) -> Result<Vec<f64>> {
-    Ok(match shapes(s, cmd, &op.kind, op.alike)? {
+    if matches!(op.kind, Kind::Surface(_)) {
+        return Ok(Vec::new());
+    }
+    Ok(match shapes(s, cmd, &op.kind, op.alike, None)? {
         Shapes::Runs(runs) => runs.iter().flat_map(|r| r.points.iter().map(|p| p.at[2])).collect(),
         Shapes::Carvings(c) => c.iter().map(|c| c.top).collect(),
         _ => Vec::new(),
@@ -516,7 +567,8 @@ struct Changes {
 
 /// Applies `ch` to an operation's kind; refuses values its kind doesn't have.
 fn apply(kind: &mut Kind, ch: &Changes) -> std::result::Result<(), String> {
-    if (ch.load.is_some() || ch.level_depth.is_some()) && !matches!(kind, Kind::Adaptive(_)) {
+    let adaptive = matches!(kind, Kind::Adaptive(_)) || matches!(kind, Kind::Surface(x) if x.strategy == Strategy::Adaptive3d);
+    if (ch.load.is_some() || ch.level_depth.is_some()) && !adaptive {
         return Err("only adaptive clearing has a load width and level depth".into());
     }
     match kind {
@@ -591,13 +643,14 @@ fn apply(kind: &mut Kind, ch: &Changes) -> std::result::Result<(), String> {
             put("bottom_offset", ch.bottom_offset.map(Value::from));
             put("stock_to_leave", ch.stock_to_leave.map(Value::from));
             put("clearance", ch.clearance.map(Value::from));
+            put("load", ch.load.map(Value::from));
             set_options(kind, &given)?;
         }
     }
     if ch.level_depth.is_none() && ch.stepdown.is_none() {
         return Ok(());
     }
-    let step = kind.stepdown_mut().ok_or("a thread is cut to its whole depth in Z: set its passes instead of a stepdown")?;
+    let step = kind.stepdown_mut().ok_or("this operation isn't cut in layers, so it has no stepdown")?;
     if let Some(v) = ch.level_depth {
         step.mode = if v == 0.0 { StepMode::Auto } else { StepMode::Depth };
         step.depth = v;
@@ -622,7 +675,7 @@ fn set_options(kind: &mut Kind, options: &Map<String, Value>) -> std::result::Re
     let mut v = serde_json::to_value(&*kind).map_err(|e| e.to_string())?;
     let Value::Object(map) = &mut v else { return Err("the operation could not be read".into()) };
     for (key, value) in options {
-        if matches!(key.as_str(), "kind" | "face" | "faces" | "edges") {
+        if matches!(key.as_str(), "kind" | "strategy" | "face" | "faces" | "edges") {
             return Err(format!("`{key}` isn't one of `options`: give it as a parameter"));
         }
         match map.get_mut(key) {
@@ -663,8 +716,10 @@ fn parse<T: serde::de::DeserializeOwned>(cmd: &str, p: &Value) -> Result<T> {
 
 /// Points `kind` at what was picked; refuses nothing, too much, or edges it doesn't follow.
 fn point_at(cmd: &str, kind: &mut Kind, faces: Vec<FaceRef>, edges: Vec<EdgeRef>) -> Result<()> {
-    let edges = if kind.picks() == Picks::Edges { edges } else { Vec::new() };
-    if faces.is_empty() && edges.is_empty() {
+    let edges = if kind.picks().edges() { edges } else { Vec::new() };
+    let mut pointed = kind.clone();
+    pointed.point_at(faces.clone(), edges.clone());
+    if !pointed.has_picks() {
         return Err(bad(
             cmd,
             match kind {
@@ -678,6 +733,11 @@ fn point_at(cmd: &str, kind: &mut Kind, faces: Vec<FaceRef>, edges: Vec<EdgeRef>
                 Kind::Engrave(_) => "select the flat faces to engrave first",
                 Kind::Trace(_) => "select the edges to follow, or flat faces, first",
                 Kind::Chamfer(_) => "select the edges to chamfer, or flat faces, first",
+                Kind::Surface(x) => match x.strategy {
+                    Strategy::Project => "select the edges to drop onto the surface, or flat faces for their outlines, first",
+                    Strategy::Flow => "select the faces whose shape the passes follow first",
+                    _ => "select the edges of the two curves to go between first",
+                },
             },
         ));
     }
@@ -703,7 +763,8 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> Result<Value> {
     };
     point_at(CMD, &mut kind, faces, edges)?;
     // Read it now, so what can't be cut is refused before anything is added.
-    shapes(s, CMD, &kind, a.alike)?;
+    let body = store::with(s, CMD, |entry| Ok(entry.project.setups.iter().find(|x| x.id == a.setup).and_then(|x| x.body.clone())))?;
+    shapes(s, CMD, &kind, a.alike, body.as_deref())?;
     let changes = Changes {
         side: a.side,
         direction: a.direction,
@@ -746,12 +807,16 @@ pub(crate) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         stepdown: e.stepdown,
     };
     // Try the changes on a copy first, so a value its kind doesn't have changes nothing.
-    let (mut kind, alike) = store::with(s, CMD, |entry| {
-        entry.project.operation(e.operation).map(|(_, o)| (o.kind.clone(), o.alike)).ok_or_else(|| bad(CMD, format!("no operation {}", e.operation)))
+    let (mut kind, alike, body) = store::with(s, CMD, |entry| {
+        entry
+            .project
+            .operation(e.operation)
+            .map(|(x, o)| (o.kind.clone(), o.alike, x.body.clone()))
+            .ok_or_else(|| bad(CMD, format!("no operation {}", e.operation)))
     })?;
     let alike = e.alike.unwrap_or(alike);
-    if e.edges.is_some() && kind.picks() != Picks::Edges {
-        return Err(bad(CMD, "only a trace or a chamfer follows edges"));
+    if e.edges.is_some() && !kind.picks().edges() {
+        return Err(bad(CMD, format!("a {} operation doesn't follow edges", kind.id())));
     }
     let repicked = e.face.is_some() || e.faces.is_some() || e.edges.is_some();
     if repicked {
@@ -760,7 +825,7 @@ pub(crate) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         point_at(CMD, &mut kind, faces, edges)?;
     }
     if repicked || e.alike == Some(true) {
-        shapes(s, CMD, &kind, alike)?;
+        shapes(s, CMD, &kind, alike, body.as_deref())?;
     }
     apply(&mut kind, &changes).map_err(|err| bad(CMD, err))?;
     set_options(&mut kind, &e.options.unwrap_or_default()).map_err(|err| bad(CMD, err))?;
@@ -812,7 +877,8 @@ pub(crate) fn toolpath(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     let parts = parts(s);
     let layout = parts.layout(&setup).map_err(|e| bad(CMD, format!("the setup's stock can't be placed: {e}")))?;
-    let path = compute(s, CMD, &op, &layout.stock)?;
+    let stock = surfacing::stock_for(&layout, &op, &layout.stock);
+    let path = compute(s, CMD, &op, &stock, setup.body.as_deref())?;
     let preview = toolpath::preview(&path, 0.05).into_iter().map(|(rapid, points)| Stroke { rapid, points }).collect();
     reply(
         CMD,

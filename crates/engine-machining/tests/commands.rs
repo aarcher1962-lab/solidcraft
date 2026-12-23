@@ -2,6 +2,16 @@ use serde_json::json;
 use solidcraft_engine::Session;
 use solidcraft_engine_machining::store;
 
+/// A starter tool library of this test run's own, so no test reads or changes the user's.
+fn own_library() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let dir = std::env::temp_dir().join(format!("solidcraft-commands-tools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        solidcraft_engine_machining::tools::use_library_dir(Some(dir));
+    });
+}
+
 fn scratch(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("machining-tests-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -116,6 +126,7 @@ fn hostile_params_never_panic() {
 /// A session with every command family installed (this binary links engine-app once).
 fn session() -> Session {
     solidcraft_engine_app::install();
+    own_library();
     Session::default()
 }
 

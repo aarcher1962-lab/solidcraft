@@ -4,8 +4,19 @@
 use serde_json::{Value, json};
 use solidcraft_engine::{Sel, Session};
 
+/// A starter tool library of this test run's own, so no test reads or changes the user's.
+fn own_library() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let dir = std::env::temp_dir().join(format!("solidcraft-contour-tools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        solidcraft_engine_machining::tools::use_library_dir(Some(dir));
+    });
+}
+
 fn session() -> Session {
     solidcraft_engine_app::install();
+    own_library();
     Session::default()
 }
 

@@ -9,7 +9,7 @@
 
 use egui::Pos2;
 use serde_json::{Value, json};
-use solidcraft_feature_machining::Kind;
+use solidcraft_feature_machining::{Kind, Strategy};
 
 use super::{SetupView, dialogs, refresh, setups, sim};
 use crate::SolveApp;
@@ -48,6 +48,26 @@ fn kind_icon(kind: &Kind) -> &'static str {
         Kind::Circular(_) => "circle",
         Kind::Engrave(_) => "text",
         Kind::Chamfer(_) => "chamfer",
+        Kind::Surface(x) => match x.strategy {
+            Strategy::Adaptive3d => "boundary_fill",
+            Strategy::Pocket3d => "shell",
+            Strategy::SteepShallow => "draft",
+            Strategy::Flat => "plane",
+            Strategy::Parallel => "drawing_hatch",
+            Strategy::Scallop => "offset_surface",
+            Strategy::Contour3d => "iso_curve",
+            Strategy::Ramp => "wedge",
+            Strategy::Pencil => "fillet",
+            Strategy::Spiral => "equation_curve",
+            Strategy::Radial => "pattern_circ",
+            Strategy::MorphedSpiral => "ellipse",
+            Strategy::Project => "project",
+            Strategy::Blend => "blend",
+            Strategy::Morph => "morph",
+            Strategy::Flow => "iso_analysis",
+            Strategy::Geodesic => "sphere",
+            Strategy::Corner => "corner_join",
+        },
     }
 }
 

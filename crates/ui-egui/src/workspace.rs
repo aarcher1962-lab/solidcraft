@@ -21,8 +21,8 @@ pub fn word_cased(name: &str) -> String {
     if name == crate::machining::TAB {
         return crate::machining::TAB_LABEL.to_string();
     }
-    // "2D" stays as it is written (the Machining and Insert tabs' 2D panels).
-    if name == "2D" {
+    // "2D" and "3D" stay as they are written (the Machining and Insert tabs' 2D panels).
+    if name == "2D" || name == "3D" {
         return name.to_string();
     }
     name.split_whitespace()
@@ -1043,6 +1043,31 @@ pub const SECTIONS: &[Section] = &[
             "machining.circular",
             "machining.engrave",
             "machining.chamfer",
+        ],
+    },
+    Section {
+        tab: crate::machining::TAB,
+        panel: "3D",
+        promoted: 18,
+        ids: &[
+            "machining.adaptive3d",
+            "machining.pocket3d",
+            "machining.steep_shallow",
+            "machining.flat",
+            "machining.parallel",
+            "machining.scallop",
+            "machining.contour3d",
+            "machining.ramp",
+            "machining.pencil",
+            "machining.spiral",
+            "machining.radial",
+            "machining.morphed_spiral",
+            "machining.project_curves",
+            "machining.blend",
+            "machining.morph",
+            "machining.flow",
+            "machining.geodesic",
+            "machining.corner",
         ],
     },
     Section { tab: crate::machining::TAB, panel: "ACTIONS", promoted: 2, ids: &["machining.simulate", "machining.post"] },

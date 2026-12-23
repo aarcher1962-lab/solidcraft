@@ -3,9 +3,20 @@
 use serde_json::{Value, json};
 use solidcraft_engine::Session;
 
+/// A starter tool library of this test run's own, so no test reads or changes the user's.
+fn own_library() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let dir = std::env::temp_dir().join(format!("solidcraft-array-tools-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        solidcraft_engine_machining::tools::use_library_dir(Some(dir));
+    });
+}
+
 /// Two plates side by side: A is 40 × 30 × 6 at the origin, B is bigger and taller.
 fn session() -> Session {
     solidcraft_engine_app::install();
+    own_library();
     let mut s = Session::default();
     s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 6, "body_name": "A"})).expect("box");
     s.execute("solid.box", &json!({"length": 90, "width": 80, "height": 20, "center": [200, 0, 0], "body_name": "B"})).expect("box");
