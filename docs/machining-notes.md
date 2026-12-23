@@ -39,7 +39,8 @@ cargo run --release -p solidcraft
 - Upstream files touched, a few lines each: `Cargo.toml`, `crates/engine-app`,
   `crates/engine/src/cmd/mod.rs`, `xtask/src/layers.rs`, and in `crates/ui-egui/src/`: `lib.rs`,
   `workspace.rs`, `command_help.rs`, `context_menu.rs`, `toolbar.rs`, `browser.rs`, `viewport.rs`,
-  `i18n.rs`, `render_workspace_ribbon.rs`.
+  `i18n.rs`, `render_workspace_ribbon.rs`, `toolbar_custom.rs`, `documents.rs`, `prefs.rs`,
+  `prefs/fields/layout.rs`.
 
 ## Rules that must keep holding
 **The design**
@@ -75,6 +76,8 @@ cargo run --release -p solidcraft
 - One body for each setup, shown alone while it is worked on.
 - Every number goes through `numeric::length` or `numeric::number`: it counts once, on leaving.
 - The design's right-click menus stay shut in this workspace.
+- Design and Machining each keep their own tabs (the ribbon's **+**): Design's hidden ones in
+  `hidden_toolbar_tabs`, Machining's added ones in `machining_tabs`. Machining's own tab always shows.
 - Names, pictures and wording are our own; nothing is copied from another CAM program.
 
 ## Commands for Claude Code

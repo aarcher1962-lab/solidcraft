@@ -1682,6 +1682,7 @@ pub fn tab_icon(tab: &str) -> &'static str {
         "ANNOTATE" => "drawing_gdt",
         "MANAGE" => "params",
         "VIEW" => "camera",
+        crate::machining::TAB => crate::machining::WORKSPACE_ICON,
         _ => SPECIALTY_TABS.iter().find(|o| o.tab == tab).map_or("", |o| o.icon),
     }
 }
@@ -1731,7 +1732,7 @@ pub fn visible_tabs(app: &crate::SolveApp) -> Vec<&'static str> {
         return Vec::new();
     }
     if crate::machining::active(app) {
-        return vec![crate::machining::TAB];
+        return crate::machining::shown_tabs(app);
     }
     if !app.toolbar_custom.tab_order.is_empty() {
         return ordered_tabs(app, &app.toolbar_custom.tab_order);
@@ -1760,6 +1761,9 @@ fn ordered_tabs(app: &crate::SolveApp, order: &[String]) -> Vec<&'static str> {
 /// Where the ribbon goes when the selected tab is not in the row: Model, or the first tab shown
 /// while Model is hidden; none when every tab is hidden.
 fn home_tab(app: &crate::SolveApp) -> &'static str {
+    if crate::machining::active(app) {
+        return crate::machining::TAB;
+    }
     let tabs = visible_tabs(app);
     if tabs.contains(&"MODEL") { "MODEL" } else { tabs.first().copied().unwrap_or_default() }
 }
@@ -1830,6 +1834,9 @@ pub fn sync_context(app: &mut crate::SolveApp) {
         } else if let Some(back) = back.as_deref().filter(|t| !crate::environment::is_tab(t) && visible_tabs(app).contains(t)) {
             // Finishing a sketch goes back to the tab it came from (#3250).
             visible_tabs(app).into_iter().find(|t| t == &back).unwrap_or_else(|| home_tab(app))
+        } else if crate::machining::active(app) {
+            // Machining (fork-only): picking a sheet body or a member there moves no tab.
+            visible_tabs(app).into_iter().find(|t| *t == app.ui.tab).unwrap_or(crate::machining::TAB)
         } else if context.as_deref().is_some_and(|c| c.starts_with("frame:")) {
             "WELDMENTS"
         } else if context.is_some() {
@@ -3133,7 +3140,7 @@ mod tests {
         let rows: Vec<_> = crate::toolbar_custom::toolbar_items(&h.app).into_iter().filter(|i| i.id == "ui.toolbarTab").collect();
         assert_eq!(
             rows.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(),
-            ["Model", "Surface", "Assemble", "Insert", "Inspect", "Annotate", "Manage", "View", "Sheet Metal", "Weldments", "Machining"]
+            ["Model", "Surface", "Assemble", "Insert", "Inspect", "Annotate", "Manage", "View", "Sheet Metal", "Weldments"]
         );
         assert!(rows.iter().all(|i| i.shortcut == "current"), "all existing tabs stay on by default");
         h.step(&json!({"click":{"handle":"ribbon:add_tab"}})).unwrap();

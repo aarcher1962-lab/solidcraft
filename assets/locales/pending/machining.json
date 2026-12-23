@@ -344,6 +344,7 @@
     "ui.machining.tab_linking": "Linking",
     "ui.machining.tab_passes": "Passes",
     "ui.machining.tab_post": "Post Process",
+    "ui.machining.tab_stays": "This workspace always shows its own tab.",
     "ui.machining.tab_tool": "Tool",
     "ui.machining.tab_width": "Tab width",
     "ui.machining.tabs": "Holding tabs",

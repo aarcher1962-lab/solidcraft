@@ -209,7 +209,7 @@ fn put_work(app: &mut SolveApp, work: DocWork) {
         }
         None => {
             app.ui.ribbon_context = None;
-            app.ui.tab = "MODEL".into();
+            app.ui.tab = if crate::machining::active(app) { crate::machining::TAB } else { "MODEL" }.into();
         }
     }
     crate::workspace::sync_context(app);

@@ -719,16 +719,24 @@ pub fn command_items(app: &SolveApp, id: &str) -> Vec<Item> {
 pub fn toolbar_items(app: &SolveApp) -> Vec<Item> {
     let mut v = Vec::new();
     if !crate::render_workspace::active(app) {
-        v.push(Item::heading(tr!(app, "prefs.toolbar_tabs")));
-        for tab in crate::workspace::choosable_tabs() {
-            let on = crate::workspace::tab_turned_on(app, tab);
+        // The rows are this workspace's own tabs. A drawing's are fixed, so it has none to choose.
+        let machining = crate::machining::active(app);
+        let drawing = crate::drawing_workspace::active(app) || crate::workspace::sheet_scope(app);
+        if !drawing {
+            v.push(Item::heading(tr!(app, "prefs.toolbar_tabs")));
+        }
+        for tab in crate::machining::choosable_tabs(app).into_iter().filter(|_| !drawing) {
+            let on = if machining { crate::machining::tab_turned_on(app, tab) } else { crate::workspace::tab_turned_on(app, tab) };
             // The row reads as the tab does, in every language.
             let item = Item::action("ui.toolbarTab", &crate::toolbar::tab_title(app, tab), crate::workspace::tab_icon(tab))
-                .with(json!({ "tab": tab, "shown": !on }));
+                .with(json!({ "tab": tab, "shown": !on }))
+                .off_because((tab == crate::machining::TAB).then(|| tr!(app, "ui.machining.tab_stays").to_string()));
             v.push(if on { item.key("current") } else { item });
         }
         // With every tab hidden there is no tab to customise.
-        v.push(Item::sep());
+        if !drawing {
+            v.push(Item::sep());
+        }
         // Fold the ribbon to its tab row, or show it whole again (#10112).
         let on = app.preferences.ribbon_tabs_only;
         let item = crate::context_menu::cmd(app, "view.ribbon_tabs_only", "Ribbon Tabs Only").with(json!({ "on": !on }));
@@ -758,7 +766,14 @@ pub fn run(app: &mut SolveApp, action: &str, p: &Value) {
         "ui.toolbarSize" => set_small(app, &tab, id, p.get("small").and_then(Value::as_bool).unwrap_or(false)),
         "ui.toolbarReset" => reset(app, &tab),
         "ui.toolbarCustomize" => app.toolbar_custom.customizing = true,
-        "ui.toolbarTab" => crate::workspace::set_tab_shown(app, &tab, p.get("shown").and_then(Value::as_bool).unwrap_or(true)),
+        "ui.toolbarTab" => {
+            let shown = p.get("shown").and_then(Value::as_bool).unwrap_or(true);
+            if crate::machining::active(app) {
+                crate::machining::set_tab_shown(app, &tab, shown);
+            } else {
+                crate::workspace::set_tab_shown(app, &tab, shown);
+            }
+        }
         "ui.shortcutPin" => app.sbox.toggle_pin(id),
         "ui.quickAccessAdd" => {
             if let Err(e) = quick_add(app, id) {

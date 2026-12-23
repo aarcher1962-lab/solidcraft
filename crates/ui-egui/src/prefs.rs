@@ -5184,6 +5184,7 @@ fn limit_toolbar_tabs(mut p: Prefs) -> Prefs {
     }
     let allowed: Vec<&str> = crate::workspace::choosable_tabs().collect();
     p.hidden_toolbar_tabs = known_once(std::mem::take(&mut p.hidden_toolbar_tabs), &allowed);
+    p.machining_tabs = known_once(std::mem::take(&mut p.machining_tabs), &allowed);
     p
 }
 
@@ -5631,6 +5632,9 @@ fn prepare_preferences(
     let allowed: Vec<&str> = crate::workspace::choosable_tabs().collect();
     if !once(&new.hidden_toolbar_tabs, &allowed) {
         return Err(format!("`hidden_toolbar_tabs` lists toolbar tabs, each once: {}", allowed.join(", ")));
+    }
+    if !once(&new.machining_tabs, &allowed) {
+        return Err(format!("`machining_tabs` lists toolbar tabs, each once: {}", allowed.join(", ")));
     }
     if !accepted::print_face_highlight(&new) {
         return Err("`print_face_highlight` must be 0…1".into());

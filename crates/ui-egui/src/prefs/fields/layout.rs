@@ -85,6 +85,8 @@ macro_rules! layout_preferences {
             file_operations_wait: bool = false, PAGE_LAYOUT;
             /// Toolbar tabs hidden by the person. An empty list keeps every existing tab visible.
             hidden_toolbar_tabs: Vec<String> = Vec::new(), PAGE_LAYOUT;
+            /// Machining (fork-only): the Design tabs shown beside Machining's own in its workspace.
+            machining_tabs: Vec<String> = Vec::new(), PAGE_LAYOUT;
             /// On, the History bar folds long runs of one component's features into chips and starts
             /// feature folders folded, and a STEP insert that brings more than one item goes into a
             /// `Group #N` folder (#8885). Off, the default, shows each feature, starts folders open and

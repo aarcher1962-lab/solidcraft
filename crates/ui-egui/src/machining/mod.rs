@@ -134,10 +134,45 @@ pub(crate) fn enter_workspace(app: &mut SolveApp) {
 /// the card closes.
 pub(crate) fn leave_workspace(app: &mut SolveApp) {
     let Some(previous) = app.machining.workspace.take() else { return };
-    if app.ui.tab == TAB {
+    // Whichever of its tabs was showing, a design tab ticked here included.
+    if app.ui.tab == TAB || crate::workspace::choosable_tabs().any(|t| t == app.ui.tab) {
         app.ui.tab = previous;
     }
     close_card(app);
+}
+
+/// The tabs the ribbon's + lists in the workspace showing: the design's, after Machining's own
+/// while that is the workspace.
+pub(crate) fn choosable_tabs(app: &SolveApp) -> Vec<&'static str> {
+    active(app).then_some(TAB).into_iter().chain(crate::workspace::choosable_tabs()).collect()
+}
+
+/// Whether `tab` shows in the Machining workspace: its own always, a design tab once ticked here.
+/// What the Design workspace shows is its own choice (`hidden_toolbar_tabs`).
+pub(crate) fn tab_turned_on(app: &SolveApp, tab: &str) -> bool {
+    tab == TAB || app.preferences.machining_tabs.iter().any(|t| t == tab)
+}
+
+/// Shows or hides a design tab in the Machining workspace, kept with the preferences.
+pub(crate) fn set_tab_shown(app: &mut SolveApp, tab: &str, shown: bool) {
+    if !crate::workspace::choosable_tabs().any(|t| t == tab) {
+        return;
+    }
+    app.preferences.machining_tabs.retain(|t| t != tab);
+    if shown {
+        app.preferences.machining_tabs.push(tab.to_string());
+    }
+}
+
+/// The Machining workspace's tab row: its own tab, the design tabs ticked here in the person's
+/// order, and the tab of a sketch or assembly being worked on, which has its Finish.
+pub(crate) fn shown_tabs(app: &SolveApp) -> Vec<&'static str> {
+    let order = &app.toolbar_custom.tab_order;
+    let mut tabs: Vec<&'static str> = crate::workspace::choosable_tabs().filter(|t| tab_turned_on(app, t)).collect();
+    tabs.sort_by_key(|tab| order.iter().position(|t| t == tab).unwrap_or(order.len()));
+    tabs.insert(0, TAB);
+    tabs.extend(crate::environment::open(app).map(|env| env.tab()));
+    tabs
 }
 
 /// Closes the card and forgets what it was in the middle of.

@@ -196,6 +196,11 @@ changed by later ones, and paths are as they were at the time.
   - The engine tests use a tool library of their own in the temp folder; before, they read the user's.
   - Pictures: `ui-egui/src/machining/solid_figures.rs`. Icons are ones the app already had.
 
+- **Tabs per workspace.** The ribbon's + listed Design's tabs in every workspace and changed Design's choice from any of them, so a click in Machining hid a Design tab unseen.
+  - Machining now lists its own tab (ticked, can't be switched off) and the Design tabs, all off to start with. A drawing's tabs are fixed, so its + lists none.
+  - An open sketch's tab shows in Machining too, as a sketch begun from a ticked Model tab must be finished there.
+  - The user chose to use Design's Inspect tab as it is, added with the +, over an Inspect panel of Machining's own.
+
 ## Bites
 1. Machining tab, card, sidecar project, New Setup. *(done)*
 2. Setup: stock and work origin. *(done)*
@@ -214,3 +219,4 @@ changed by later ones, and paths are as they were at the time.
 15. The other eight 2D operations, tooltips with pictures, the tool drawing, metric and imperial tools, parking at machine zero, finished surfaces in the part's colour. *(done)*
 16. Several faces or holes in one operation, all on the same plane or of the same diameter, tools shown in their own units. *(done)*
 17. The 3D operations. *(done)*
+18. Each workspace's own tabs in the ribbon's + list. *(done)*

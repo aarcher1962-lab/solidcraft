@@ -198,3 +198,28 @@ fn toolpath_replies_read_safely() {
     assert!(matches!(view.summary, Ok((0, _, _))));
     assert!(read_path(&Value::Null).strokes.is_empty());
 }
+
+#[test]
+fn each_workspace_keeps_its_own_tabs() {
+    let mut h = crate::scenario::Harness::new();
+    let ticked = |app: &SolveApp| -> Vec<String> {
+        let rows = crate::toolbar_custom::toolbar_items(app);
+        rows.into_iter().filter(|i| i.id == "ui.toolbarTab" && i.shortcut == "current").map(|i| i.label).collect()
+    };
+    let design = crate::workspace::visible_tabs(&h.app);
+    h.app.ui.tab = "VIEW".into();
+    crate::workspace::enter(&mut h.app, WORKSPACE).expect("machining");
+    assert_eq!(ticked(&h.app), [TAB_LABEL]);
+    crate::toolbar_custom::run(&mut h.app, "ui.toolbarTab", &json!({"tab": "INSPECT", "shown": true}));
+    crate::toolbar_custom::run(&mut h.app, "ui.toolbarTab", &json!({"tab": TAB, "shown": false}));
+    assert_eq!(crate::workspace::visible_tabs(&h.app), [TAB, "INSPECT"], "its own tab stays");
+    h.app.ui.tab = "INSPECT".into();
+    h.frame();
+    assert_eq!(h.app.ui.tab, "INSPECT");
+    crate::workspace::enter(&mut h.app, "design").expect("design");
+    assert_eq!(h.app.ui.tab, "VIEW", "the design tab it came from");
+    crate::toolbar_custom::run(&mut h.app, "ui.toolbarTab", &json!({"tab": "INSPECT", "shown": false}));
+    assert!(design.contains(&"INSPECT") && !crate::workspace::visible_tabs(&h.app).contains(&"INSPECT"));
+    crate::workspace::enter(&mut h.app, WORKSPACE).expect("machining");
+    assert_eq!(crate::workspace::visible_tabs(&h.app), [TAB, "INSPECT"], "still shown here");
+}
