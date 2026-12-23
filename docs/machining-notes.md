@@ -77,11 +77,13 @@ cargo run --release -p solidcraft
 - The design's right-click menus stay shut in this workspace.
 - Names, pictures and wording are our own; nothing is copied from another CAM program.
 
-## Adding an operation
-1. Its settings in `operation/`, its id in `KIND_IDS`, its maths in `toolpath/` with tests.
-2. Its command in `engine-machining/src/lib.rs`, and what it reads from the design in `geometry.rs`.
-3. The ribbon in `workspace.rs`, `OPENS_CARD` in `machining/mod.rs`, and the ids in its `tests.rs`.
-4. Its fields in `kinds.rs`, its picture, its icon, and its strings.
+## Commands for Claude Code
+In `.claude/commands/`, typed in a session on `arlen`. They are there and not in `.agents/skills/`
+because a skill needs a row in upstream's `AGENTS.md`, which is at its size limit.
+- `/machining-check [quick | tidy]`: the light checks (`scripts/machining/check.sh`) and an app run.
+- `/machining-fixes <list> [quick]`: a list of fixes, built, checked and pushed once.
+- `/machining-operation <name>`: a new operation in full; lists every place one touches.
+- `/machining-handoff [next]`: notes, push, and the first message for a new session.
 
 ## Not done
 - Round stock, turning, tilted or flipped setups.
@@ -92,9 +94,7 @@ cargo run --release -p solidcraft
 - Never run `cargo clean`, `cargo xtask ci`, the wasm build or whole test suites. Check only the
   crates changed, and always run the `feature-machining` tests.
 - Keep one set of build flags: a change of flags rebuilds about 1,300 crates (57 min once).
-- `target/debug` collects old copies of every crate (44 GB once). `cargo build
-  --message-format=json` lists the files in use; the rest, and `incremental`, can go.
-- To see the app in the cloud: run `target/debug/solidcraft --sample --control PORT` under
-  `Xvfb :99` (needs `libxkbcommon-x11-0`); drive it with `ui.handles`, `ui.click`, `ui.screenshot`.
+- `target/debug` collects old copies of every crate (44 GB once): `scripts/machining/tidy-build.py`.
+- To see the app in the cloud: `scripts/machining/drive.py` (needs `Xvfb`, `libxkbcommon-x11-0`).
 - When the app looks wrong on the PC, ask for `git log -1 --oneline` first: it once ran an old commit.
 - "Failed to remove file" on Windows: a SolidCraft window is still running.
