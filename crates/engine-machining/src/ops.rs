@@ -17,8 +17,12 @@ use crate::{ProjectReport, geometry, parts, reply, report, store, tools};
 #[serde(deny_unknown_fields)]
 pub struct AddParams {
     pub setup: u32,
-    /// The faces it cuts, for kinds that take several: the round walls of holes (drill, bore,
-    /// thread, circular) or bosses (thread, circular), or flat faces (engrave, trace, chamfer).
+    /// Also cut what is like the faces given, found in the design each time: every flat face on the
+    /// same plane of the same body, or every hole (or boss) of the same diameter.
+    #[serde(default)]
+    pub alike: bool,
+    /// The faces it cuts: the round walls of holes (drill, bore, thread, circular) or bosses
+    /// (thread, circular), or flat faces at any height (the rest).
     /// Missing: every face picked in the design.
     #[serde(default)]
     #[schemars(with = "Option<Vec<Value>>")]
@@ -40,7 +44,7 @@ pub struct AddParams {
     pub kind: Option<String>,
     /// The library tool it cuts with; a copy is kept in the operation.
     pub tool: u32,
-    /// The face whose outline is cut: `{body, index}`. Missing: the face picked in the design.
+    /// `faces` with one face: `{body, index}`.
     #[serde(default)]
     #[schemars(with = "Option<Value>")]
     pub face: Option<FaceRef>,
@@ -84,11 +88,11 @@ pub struct NewParams {
     /// The library tool it cuts with. Missing: the library's first tool that can.
     #[serde(default)]
     pub tool: Option<u32>,
-    /// The face it cuts: `{body, index}`. Missing: the face picked in the design.
+    /// `faces` with one face: `{body, index}`.
     #[serde(default)]
     #[schemars(with = "Option<Value>")]
     pub face: Option<FaceRef>,
-    /// The faces it cuts, for kinds that take several. Missing: every face picked in the design.
+    /// The faces it cuts. Missing: every face picked in the design.
     #[serde(default)]
     #[schemars(with = "Option<Vec<Value>>")]
     pub faces: Option<Vec<FaceRef>>,
@@ -226,7 +230,11 @@ pub struct EditParams {
     /// Whether the view draws its toolpath. A hidden one still cuts, posts and simulates.
     #[serde(default)]
     pub visible: Option<bool>,
-    /// The faces it cuts, for kinds that take several, replacing the operation's.
+    /// Also cut what is like the faces given, found in the design each time: every flat face on the
+    /// same plane of the same body, or every hole (or boss) of the same diameter.
+    #[serde(default)]
+    pub alike: Option<bool>,
+    /// The faces it cuts, replacing the operation's.
     #[serde(default)]
     #[schemars(with = "Option<Vec<Value>>")]
     pub faces: Option<Vec<FaceRef>>,
@@ -341,28 +349,90 @@ pub struct ToolpathReport {
 
 /// Everything an operation cuts, read from the model as it is now.
 enum Shapes {
-    Face(Profile),
-    Region(Profile, Vec<Profile>),
+    Flats(Vec<Profile>),
+    Regions(Vec<(Profile, Vec<Profile>)>),
     Rounds(Vec<(Hole, bool)>),
     Runs(Vec<Run>),
     Carvings(Vec<Carving>),
 }
 
-/// Reads what `kind` is pointed at, refusing what it can't cut.
-fn shapes(s: &mut Session, cmd: &str, kind: &Kind) -> Result<Shapes> {
-    let faces = kind.faces();
-    let first = || faces.first().ok_or_else(|| bad(cmd, "pick the face this operation cuts"));
+/// `machining.alike`'s parameters.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AlikeParams {
+    /// The operation kind that would cut them, as `machining.operation.add` names it.
+    pub kind: String,
+    /// The faces picked: `{body, index, name?}`.
+    #[schemars(with = "Vec<Value>")]
+    pub faces: Vec<FaceRef>,
+}
+
+/// What `machining.alike` returns.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct AlikeReport {
+    /// The faces given, then those like them.
+    #[schemars(with = "Vec<Value>")]
+    pub faces: Vec<FaceRef>,
+}
+
+/// The faces an operation with `alike` set would cut.
+pub(crate) fn alike(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "machining.alike";
+    let a: AlikeParams = parse(CMD, p)?;
+    let mut kind = kind_of(CMD, &a.kind)?;
+    if a.faces.len() > most(&kind) {
+        return Err(bad(CMD, format!("one operation takes at most {} faces", most(&kind))));
+    }
+    kind.point_at(a.faces, Vec::new());
+    let faces = faces_cut(s, CMD, &kind, true)?;
+    reply(CMD, AlikeReport { faces })
+}
+
+fn kind_of(cmd: &str, id: &str) -> Result<Kind> {
+    Kind::new(id).ok_or_else(|| bad(cmd, format!("unknown `kind` `{id}` (expected one of {})", KIND_IDS.join(", "))))
+}
+
+/// The faces a kind cuts: the ones it is pointed at, with `alike` also those like them.
+fn faces_cut(s: &mut Session, cmd: &str, kind: &Kind, alike: bool) -> Result<Vec<FaceRef>> {
+    let faces = if alike { geometry::alike(s, cmd, kind, &kind.faces())? } else { kind.faces() };
+    if faces.len() > most(kind) {
+        return Err(bad(cmd, format!("one operation takes at most {} faces", most(kind))));
+    }
+    Ok(faces)
+}
+
+/// Most faces and edges one operation of a kind takes.
+fn most(kind: &Kind) -> usize {
+    match kind.picks() {
+        Picks::Holes | Picks::Rounds => solidcraft_feature_machining::operation::MAX_HOLES,
+        _ => solidcraft_feature_machining::operation::MAX_PICKS,
+    }
+}
+
+/// Reads what `kind` cuts, refusing what it can't.
+fn shapes(s: &mut Session, cmd: &str, kind: &Kind, alike: bool) -> Result<Shapes> {
+    let faces = faces_cut(s, cmd, kind, alike)?;
+    if faces.is_empty() && kind.edges().is_empty() {
+        return Err(bad(cmd, "pick what this operation cuts"));
+    }
     Ok(match kind {
-        Kind::Contour(_) | Kind::Face(_) => Shapes::Face(geometry::face_profile(s, cmd, first()?)?),
-        Kind::Slot(_) => Shapes::Face(geometry::slot_profile(s, cmd, first()?)?),
+        Kind::Contour(_) | Kind::Face(_) => Shapes::Flats(faces.iter().map(|f| geometry::face_profile(s, cmd, f)).collect::<Result<Vec<_>>>()?),
+        Kind::Slot(_) => {
+            let mut slots: Vec<Profile> = Vec::new();
+            for f in &faces {
+                // Both walls of a slot that goes right through stand for the one slot.
+                let slot = geometry::slot_profile(s, cmd, f)?;
+                if !slots.contains(&slot) {
+                    slots.push(slot);
+                }
+            }
+            Shapes::Flats(slots)
+        }
         Kind::Pocket(_) | Kind::Adaptive(_) => {
-            let (outer, islands) = geometry::face_region(s, cmd, first()?, true)?;
-            Shapes::Region(outer, islands)
+            Shapes::Regions(faces.iter().map(|f| geometry::face_region(s, cmd, f, true)).collect::<Result<Vec<_>>>()?)
         }
-        Kind::Drill(_) | Kind::Bore(_) => {
-            Shapes::Rounds(faces.iter().map(|f| geometry::hole(s, cmd, f).map(|h| (h, true))).collect::<Result<Vec<_>>>()?)
-        }
-        Kind::Thread(_) | Kind::Circular(_) => Shapes::Rounds(faces.iter().map(|f| geometry::round_wall(s, cmd, f)).collect::<Result<Vec<_>>>()?),
+        Kind::Drill(_) | Kind::Bore(_) => Shapes::Rounds(geometry::rounds(s, cmd, &faces, true)?),
+        Kind::Thread(_) | Kind::Circular(_) => Shapes::Rounds(geometry::rounds(s, cmd, &faces, false)?),
         Kind::Trace(_) => Shapes::Runs(geometry::runs(s, cmd, kind.edges(), &faces, false)?),
         Kind::Chamfer(_) => Shapes::Runs(geometry::runs(s, cmd, kind.edges(), &faces, true)?),
         Kind::Engrave(_) => Shapes::Carvings(faces.iter().map(|f| geometry::carving(s, cmd, f)).collect::<Result<Vec<_>>>()?),
@@ -374,22 +444,43 @@ pub(crate) fn compute(s: &mut Session, cmd: &str, op: &Operation, stock: &Bounds
     let top = stock.max[2];
     let tool = &op.tool;
     let holes = |rounds: Vec<(Hole, bool)>| rounds.into_iter().map(|(h, _)| h).collect::<Vec<_>>();
-    match (&op.kind, shapes(s, cmd, &op.kind)?) {
-        (Kind::Contour(c), Shapes::Face(profile)) => toolpath::contour(&profile, c, tool, top),
-        (Kind::Pocket(p), Shapes::Region(outer, islands)) => toolpath::pocket(&outer, &islands, p, tool, top),
-        (Kind::Adaptive(a), Shapes::Region(outer, islands)) => toolpath::adaptive(&outer, &islands, a, tool, top),
+    match (&op.kind, shapes(s, cmd, &op.kind, op.alike)?) {
+        (Kind::Contour(c), Shapes::Flats(all)) => toolpath::in_turn(&all, |p| p, |p| toolpath::contour(p, c, tool, top)),
+        (Kind::Pocket(p), Shapes::Regions(all)) => {
+            toolpath::in_turn(&all, |r| &r.0, |(outer, islands)| toolpath::pocket(outer, islands, p, tool, top))
+        }
+        (Kind::Adaptive(a), Shapes::Regions(all)) => {
+            toolpath::in_turn(&all, |r| &r.0, |(outer, islands)| toolpath::adaptive(outer, islands, a, tool, top))
+        }
         (Kind::Drill(d), Shapes::Rounds(r)) => toolpath::drill(&holes(r), d, tool, top),
         (Kind::Bore(b), Shapes::Rounds(r)) => toolpath::bore(&holes(r), b, tool, top),
         (Kind::Circular(c), Shapes::Rounds(r)) => toolpath::circular(&r, c, tool, top),
         (Kind::Thread(t), Shapes::Rounds(r)) => toolpath::thread(&r, t, tool, top),
-        (Kind::Slot(x), Shapes::Face(profile)) => toolpath::slot(&profile, x, tool, top),
-        (Kind::Face(f), Shapes::Face(profile)) => {
+        (Kind::Slot(x), Shapes::Flats(all)) => toolpath::in_turn(&all, |p| p, |p| toolpath::slot(p, x, tool, top)),
+        (Kind::Face(f), Shapes::Flats(all)) => {
             let whole = ([stock.min[0], stock.min[1]], [stock.max[0], stock.max[1]]);
-            let (min, max) = match f.area {
-                FaceArea::Stock => whole,
-                FaceArea::Face => profile.bounds().unwrap_or(whole),
-            };
-            toolpath::facing(min, max, profile.z, f, tool, top)
+            let first = all.first().map_or(0.0, |p| p.z);
+            match f.area {
+                // One go over the whole stock faces them all, when they are at one height.
+                FaceArea::Stock if all.iter().all(|p| (p.z - first).abs() < 1e-4) => toolpath::facing(whole.0, whole.1, first, f, tool, top),
+                FaceArea::Stock => {
+                    return Err(bad(
+                        cmd,
+                        format!(
+                            "{}: facing the whole stock goes down to one height, and the faces are at several: set the area to the picked faces",
+                            op.name
+                        ),
+                    ));
+                }
+                FaceArea::Face => toolpath::in_turn(
+                    &all,
+                    |p| p,
+                    |p| {
+                        let (min, max) = p.bounds().unwrap_or(whole);
+                        toolpath::facing(min, max, p.z, f, tool, top)
+                    },
+                ),
+            }
         }
         (Kind::Trace(t), Shapes::Runs(r)) => toolpath::trace(&r, t, tool, top),
         (Kind::Chamfer(c), Shapes::Runs(r)) => toolpath::chamfer(&r, c, tool, top),
@@ -401,7 +492,7 @@ pub(crate) fn compute(s: &mut Session, cmd: &str, op: &Operation, stock: &Bounds
 
 /// The heights an operation marks the design's surface at on purpose (see [`Kind::marks`]).
 pub(crate) fn mark_levels(s: &mut Session, cmd: &str, op: &Operation) -> Result<Vec<f64>> {
-    Ok(match shapes(s, cmd, &op.kind)? {
+    Ok(match shapes(s, cmd, &op.kind, op.alike)? {
         Shapes::Runs(runs) => runs.iter().flat_map(|r| r.points.iter().map(|p| p.at[2])).collect(),
         Shapes::Carvings(c) => c.iter().map(|c| c.top).collect(),
         _ => Vec::new(),
@@ -577,9 +668,9 @@ fn point_at(cmd: &str, kind: &mut Kind, faces: Vec<FaceRef>, edges: Vec<EdgeRef>
         return Err(bad(
             cmd,
             match kind {
-                Kind::Contour(_) => "select the flat face to cut round first, then add the contour",
-                Kind::Pocket(_) => "select the pocket's flat floor first, then add the pocket",
-                Kind::Adaptive(_) => "select the flat floor to clear first, then add the adaptive clearing",
+                Kind::Contour(_) => "select the flat faces to cut round first, then add the contour",
+                Kind::Pocket(_) => "select the pockets' flat floors first, then add the pocket",
+                Kind::Adaptive(_) => "select the flat floors to clear first, then add the adaptive clearing",
                 Kind::Face(_) => "select the flat face to face down to first, then add the facing",
                 Kind::Slot(_) => "select the slot's flat floor, or a wall of a slot that goes right through, first",
                 Kind::Drill(_) | Kind::Bore(_) => "select the holes' round walls first",
@@ -590,10 +681,7 @@ fn point_at(cmd: &str, kind: &mut Kind, faces: Vec<FaceRef>, edges: Vec<EdgeRef>
             },
         ));
     }
-    let most = match kind.picks() {
-        Picks::Holes | Picks::Rounds => solidcraft_feature_machining::operation::MAX_HOLES,
-        _ => solidcraft_feature_machining::operation::MAX_PICKS,
-    };
+    let most = most(kind);
     if faces.len().saturating_add(edges.len()) > most {
         return Err(bad(cmd, format!("one operation takes at most {most} picks")));
     }
@@ -605,19 +693,17 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "machining.operation.add";
     let a: AddParams = parse(CMD, p)?;
     let id = a.kind.as_deref().unwrap_or("contour");
-    let mut kind = Kind::new(id).ok_or_else(|| bad(CMD, format!("unknown `kind` `{id}` (expected one of {})", KIND_IDS.join(", "))))?;
+    let mut kind = kind_of(CMD, id)?;
     let tool = tools::tool(CMD, a.tool)?;
     let given = a.face.is_some() || a.faces.is_some() || a.edges.is_some();
     let (faces, edges) = if given {
         (a.faces.unwrap_or_else(|| a.face.into_iter().collect()), a.edges.unwrap_or_default())
-    } else if kind.picks() == Picks::Face {
-        (geometry::selected_face(s).into_iter().collect(), Vec::new())
     } else {
         (geometry::selected_faces(s), geometry::selected_edges(s))
     };
     point_at(CMD, &mut kind, faces, edges)?;
     // Read it now, so what can't be cut is refused before anything is added.
-    shapes(s, CMD, &kind)?;
+    shapes(s, CMD, &kind, a.alike)?;
     let changes = Changes {
         side: a.side,
         direction: a.direction,
@@ -634,7 +720,11 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> Result<Value> {
     set_options(&mut kind, &a.options.unwrap_or_default()).map_err(|e| bad(CMD, e))?;
     let parts = parts(s);
     let (operation, entry) = store::edit(s, CMD, |project: &mut Project| {
-        project.add_operation(a.setup, a.name.as_deref(), tool, kind).map_err(|e| bad(CMD, e.to_string()))
+        let id = project.add_operation(a.setup, a.name.as_deref(), tool, kind).map_err(|e| bad(CMD, e.to_string()))?;
+        if a.alike {
+            project.edit_operation(id, |op| op.alike = true).map_err(|e| bad(CMD, e.to_string()))?;
+        }
+        Ok(id)
     })?;
     reply(CMD, OperationChanged { operation, project: report(&entry, &parts) })
 }
@@ -656,20 +746,21 @@ pub(crate) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         stepdown: e.stepdown,
     };
     // Try the changes on a copy first, so a value its kind doesn't have changes nothing.
-    let mut kind = store::with(s, CMD, |entry| {
-        entry.project.operation(e.operation).map(|(_, o)| o.kind.clone()).ok_or_else(|| bad(CMD, format!("no operation {}", e.operation)))
+    let (mut kind, alike) = store::with(s, CMD, |entry| {
+        entry.project.operation(e.operation).map(|(_, o)| (o.kind.clone(), o.alike)).ok_or_else(|| bad(CMD, format!("no operation {}", e.operation)))
     })?;
-    if e.faces.is_some() && kind.picks() == Picks::Face {
-        return Err(bad(CMD, "this operation takes one `face`, not a list of them"));
-    }
+    let alike = e.alike.unwrap_or(alike);
     if e.edges.is_some() && kind.picks() != Picks::Edges {
         return Err(bad(CMD, "only a trace or a chamfer follows edges"));
     }
-    if e.face.is_some() || e.faces.is_some() || e.edges.is_some() {
+    let repicked = e.face.is_some() || e.faces.is_some() || e.edges.is_some();
+    if repicked {
         let faces = e.faces.or_else(|| e.face.map(|f| vec![f])).unwrap_or_else(|| kind.faces());
         let edges = e.edges.unwrap_or_else(|| kind.edges().to_vec());
         point_at(CMD, &mut kind, faces, edges)?;
-        shapes(s, CMD, &kind)?;
+    }
+    if repicked || e.alike == Some(true) {
+        shapes(s, CMD, &kind, alike)?;
     }
     apply(&mut kind, &changes).map_err(|err| bad(CMD, err))?;
     set_options(&mut kind, &e.options.unwrap_or_default()).map_err(|err| bad(CMD, err))?;
@@ -686,6 +777,7 @@ pub(crate) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
                 if let Some(visible) = e.visible {
                     op.hidden = !visible;
                 }
+                op.alike = alike;
                 op.kind = kind;
             })
             .map_err(|err| bad(CMD, err.to_string()))

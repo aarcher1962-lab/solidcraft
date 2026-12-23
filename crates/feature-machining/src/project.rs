@@ -22,7 +22,8 @@ use crate::{MachiningError, Result};
 /// placed from its sides, rounded up or taken from a body; work zero anywhere, X along any side;
 /// program name, comment and work offset. 10: facing, slots, traces, threads, bores, circular
 /// milling, engraving and chamfers; tools say their units and shank, and can be thread mills.
-pub const FORMAT: u32 = 10;
+/// 11: every operation takes several faces, and can take all that are like them.
+pub const FORMAT: u32 = 11;
 
 /// The largest sidecar read (bytes). Projects are small; anything bigger is not ours.
 pub const MAX_SIDECAR_BYTES: usize = 8 * 1024 * 1024;
@@ -288,7 +289,7 @@ impl Project {
         if count >= MAX_OPERATIONS {
             return Err(MachiningError::Invalid(format!("a setup holds at most {MAX_OPERATIONS} operations")));
         }
-        let mut op = Operation { id: 0, name: String::new(), tool, hidden: false, kind };
+        let mut op = Operation { id: 0, name: String::new(), tool, hidden: false, alike: false, kind };
         op.validate()?;
         op.id = self.take_id()?;
         op.name = name.map(clean_name).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("{} {}", op.kind.label(), count + 1));

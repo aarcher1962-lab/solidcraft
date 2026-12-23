@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{MachiningError, Result};
 
-/// The library format this build writes. 2: tools say their units and shank; thread mills.
-pub const LIBRARY_FORMAT: u32 = 2;
+/// The library format this build writes. 2: tools say their units and shank; thread mills. 3: a
+/// tool's units are what its sizes are shown in, and agree with a size in its name.
+pub const LIBRARY_FORMAT: u32 = 3;
 /// Most tools one library holds.
 pub const MAX_TOOLS: usize = 500;
 /// Largest library file read (bytes).
@@ -170,6 +171,21 @@ impl Tool {
         self.cutting.stepover * self.diameter
     }
 
+    /// For libraries older than format 3, whose units were worked out from the diameter alone: a tool
+    /// whose name gives its diameter is in the system the name uses. The first starter kit called its
+    /// 1/8 in cutters "3.175 mm"; those get their usual name.
+    fn agree_with_name(&mut self) {
+        if (self.diameter - 3.175).abs() < 1e-9
+            && let Some(rest) = self.name.strip_prefix("3.175 mm ")
+            && ["flat end mill", "ball end mill", "single-flute end mill (plastic, aluminium)"].contains(&rest)
+        {
+            self.name = format!("1/8 in {rest}");
+        }
+        if let Some(units) = size_in_name(&self.name, self.diameter) {
+            self.units = Some(units);
+        }
+    }
+
     /// The system its size is given in.
     pub fn units(&self) -> Units {
         self.units.unwrap_or_else(|| Units::of_diameter(self.diameter))
@@ -202,8 +218,19 @@ impl Tool {
         })
     }
 
-    /// A new tool of `shape` and `units`.
+    /// A new tool of `shape` and `units`, its lengths round numbers of that system.
     pub fn new(shape: Shape, units: Units) -> Tool {
+        let mut t = Tool::sized(shape, units);
+        if units == Units::Imperial {
+            let sixteenths = |mm: f64| (mm / 25.4 * 16.0).ceil() / 16.0 * 25.4;
+            t.flute_length = sixteenths(t.flute_length);
+            t.stickout = sixteenths(t.stickout);
+        }
+        t
+    }
+
+    /// [`Tool::template`] in the usual size of `units`.
+    fn sized(shape: Shape, units: Units) -> Tool {
         let t = Tool::template(shape);
         if t.units() == units {
             return t;
@@ -343,6 +370,11 @@ impl Library {
         }
         for tool in &mut lib.tools {
             tool.name = clean(&tool.name);
+            if found < 3 {
+                tool.agree_with_name();
+            }
+            // From here on its system is what it says, not what its diameter looks like.
+            tool.units = Some(tool.units());
             tool.validate().map_err(|e| MachiningError::BadProject(format!("tool \"{}\": {e}", tool.name)))?;
         }
         lib.format = LIBRARY_FORMAT;
@@ -412,6 +444,31 @@ impl Library {
     pub fn tool(&self, id: u32) -> Option<&Tool> {
         self.tools.iter().find(|t| t.id == id)
     }
+}
+
+/// The system in which `name` gives `diameter` (mm): "6 mm end mill", "1/8in drill". `None` when it
+/// doesn't.
+fn size_in_name(name: &str, diameter: f64) -> Option<Units> {
+    let mut words = name.split_whitespace().peekable();
+    while let Some(word) = words.next() {
+        let unit = word.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == '/');
+        let number = word.strip_suffix(unit).unwrap_or_default();
+        let value = match number.split_once('/') {
+            Some((a, b)) => a.parse::<f64>().ok().zip(b.parse::<f64>().ok()).map(|(a, b)| a / b),
+            None => number.parse::<f64>().ok(),
+        };
+        let Some(value) = value else { continue };
+        let unit = if unit.is_empty() { words.peek().copied().unwrap_or_default() } else { unit };
+        let (units, mm) = match unit.trim_matches([',', ';', '(', ')', '.']).to_lowercase().as_str() {
+            "mm" => (Units::Metric, value),
+            "in" | "inch" | "\"" | "\u{2033}" => (Units::Imperial, value * 25.4),
+            _ => continue,
+        };
+        if (mm - diameter).abs() < 0.05 {
+            return Some(units);
+        }
+    }
+    None
 }
 
 /// A name without control characters, trimmed and cut to [`MAX_TOOL_NAME`].
@@ -529,9 +586,46 @@ mod tests {
         let units: Vec<Units> = lib.tools.iter().map(Tool::units).collect();
         use Units::{Imperial as I, Metric as M};
         assert_eq!(units, [I, M, I, I, I, M, M]);
+        // Read once, a tool keeps its system whatever its size becomes.
+        assert!(lib.tools.iter().all(|t| t.units.is_some()));
         assert_eq!(Units::of_diameter(12.7), I, "half an inch");
         assert_eq!(Units::of_diameter(25.4 / 32.0), I);
         assert_eq!((Units::of_diameter(1.0), Units::of_diameter(12.0), Units::of_diameter(2.4)), (M, M, M));
+    }
+
+    #[test]
+    fn an_older_librarys_units_agree_with_its_names() {
+        let mut lib = Library::starter();
+        let names = [
+            ("3.175 mm flat end mill", 3.175, "1/8 in flat end mill", Units::Imperial),
+            ("My 3.175 mm cutter", 3.175, "My 3.175 mm cutter", Units::Metric),
+            ("6.35mm roughing", 6.35, "6.35mm roughing", Units::Metric),
+            ("1/4\" shank, 3 mm end mill", 3.0, "1/4\" shank, 3 mm end mill", Units::Metric),
+            ("0.5 inch, surfacing", 12.7, "0.5 inch, surfacing", Units::Imperial),
+            ("1/0 in odd", 3.175, "1/0 in odd", Units::Imperial),
+        ];
+        lib.tools = (names.iter().zip(1..))
+            .map(|((name, diameter, ..), id)| Tool {
+                id,
+                name: (*name).into(),
+                diameter: *diameter,
+                units: None,
+                ..Tool::template(Shape::FlatEndMill)
+            })
+            .collect();
+        for format in [1, 2] {
+            lib.format = format;
+            let read = Library::from_json(&lib.to_json().expect("writes")).expect("reads");
+            for (tool, (_, _, name, units)) in read.tools.iter().zip(&names) {
+                assert_eq!((tool.name.as_str(), tool.units), (*name, Some(*units)));
+            }
+        }
+        // Read once, what a tool says stands, whatever it is called.
+        let said = Tool { units: Some(Units::Imperial), name: "3 mm".into(), diameter: 3.0, ..Tool::template(Shape::FlatEndMill) };
+        lib.tools = vec![Tool { id: 1, ..said }];
+        lib.format = LIBRARY_FORMAT;
+        let read = Library::from_json(&lib.to_json().expect("writes")).expect("reads");
+        assert_eq!(read.tools.first().and_then(|t| t.units), Some(Units::Imperial));
     }
 
     #[test]

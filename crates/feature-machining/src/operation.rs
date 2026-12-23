@@ -25,6 +25,27 @@ pub struct FaceRef {
     pub name: Option<String>,
 }
 
+/// Reads a list of faces, or the single face kept by projects older than format 11.
+fn one_or_more<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<FaceRef>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Faces {
+        More(Vec<FaceRef>),
+        One(FaceRef),
+    }
+    let mut faces = match Faces::deserialize(d)? {
+        Faces::More(all) => all,
+        Faces::One(face) => vec![face],
+    };
+    faces.retain(|f| !f.body.is_empty());
+    Ok(faces)
+}
+
+/// Refuses more flat faces than one operation takes.
+fn flats(faces: &[FaceRef]) -> Result<()> {
+    if faces.len() > MAX_PICKS { Err(MachiningError::Invalid(format!("one operation cuts at most {MAX_PICKS} faces"))) } else { Ok(()) }
+}
+
 /// Which side of the outline the cutter runs on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -141,8 +162,9 @@ impl Stepdown {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Contour {
-    /// The face whose outer outline is cut.
-    pub face: FaceRef,
+    /// The flat faces whose outer outlines are cut, each down to its own height.
+    #[serde(alias = "face", deserialize_with = "one_or_more")]
+    pub faces: Vec<FaceRef>,
     pub side: Side,
     pub direction: Direction,
     /// The cut's bottom below (negative) or above the face (mm): -0.3 cuts through into the spoilboard.
@@ -160,7 +182,7 @@ pub struct Contour {
 impl Default for Contour {
     fn default() -> Self {
         Self {
-            face: FaceRef::default(),
+            faces: Vec::new(),
             side: Side::Outside,
             direction: Direction::Climb,
             bottom_offset: 0.0,
@@ -175,6 +197,7 @@ impl Default for Contour {
 impl Contour {
     /// Refuses values a contour can't cut with.
     pub fn validate(&self) -> Result<()> {
+        flats(&self.faces)?;
         if !self.bottom_offset.is_finite() || self.bottom_offset.abs() > 1000.0 {
             return Err(MachiningError::Invalid("the bottom offset must be between -1000 and 1000 mm".into()));
         }
@@ -194,8 +217,9 @@ impl Contour {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Pocket {
-    /// The pocket's floor: a flat face whose outer outline is the pocket's wall.
-    pub face: FaceRef,
+    /// The pockets' floors: flat faces whose outer outlines are the pockets' walls.
+    #[serde(alias = "face", deserialize_with = "one_or_more")]
+    pub faces: Vec<FaceRef>,
     pub direction: Direction,
     /// The floor's height below (negative) or above the face (mm).
     pub bottom_offset: f64,
@@ -210,7 +234,7 @@ pub struct Pocket {
 impl Default for Pocket {
     fn default() -> Self {
         Self {
-            face: FaceRef::default(),
+            faces: Vec::new(),
             direction: Direction::Climb,
             bottom_offset: 0.0,
             stock_to_leave: 0.0,
@@ -223,6 +247,7 @@ impl Default for Pocket {
 impl Pocket {
     /// Refuses values a pocket can't cut with (the same ranges as a contour's).
     pub fn validate(&self) -> Result<()> {
+        flats(&self.faces)?;
         Contour {
             bottom_offset: self.bottom_offset,
             stock_to_leave: self.stock_to_leave,
@@ -240,8 +265,9 @@ impl Pocket {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Adaptive {
-    /// The floor: a flat face whose outer outline is the wall; bosses standing on it are left.
-    pub face: FaceRef,
+    /// The floors: flat faces whose outer outlines are the walls; bosses standing on them are left.
+    #[serde(alias = "face", deserialize_with = "one_or_more")]
+    pub faces: Vec<FaceRef>,
     pub direction: Direction,
     /// The floor's height below (negative) or above the face (mm).
     pub bottom_offset: f64,
@@ -266,7 +292,7 @@ fn is_zero(v: &f64) -> bool {
 impl Default for Adaptive {
     fn default() -> Self {
         Self {
-            face: FaceRef::default(),
+            faces: Vec::new(),
             direction: Direction::Climb,
             bottom_offset: 0.0,
             stock_to_leave: 0.0,
@@ -281,6 +307,7 @@ impl Default for Adaptive {
 impl Adaptive {
     /// Refuses values adaptive clearing can't cut with.
     pub fn validate(&self) -> Result<()> {
+        flats(&self.faces)?;
         if !(self.load == 0.0 || (self.load >= 0.01 && self.load <= 100.0)) {
             return Err(MachiningError::Invalid("the load width must be 0 (automatic) or between 0.01 and 100 mm".into()));
         }
@@ -376,9 +403,7 @@ pub enum Kind {
 /// What an operation is pointed at in the design.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Picks {
-    /// One face.
-    Face,
-    /// Any number of flat faces.
+    /// Any number of flat faces (for slots, walls too).
     Faces,
     /// The round walls of holes.
     Holes,
@@ -512,11 +537,10 @@ impl Kind {
     /// What it is pointed at in the design.
     pub fn picks(&self) -> Picks {
         match self {
-            Kind::Contour(_) | Kind::Pocket(_) | Kind::Adaptive(_) | Kind::Face(_) | Kind::Slot(_) => Picks::Face,
             Kind::Drill(_) | Kind::Bore(_) => Picks::Holes,
             Kind::Thread(_) | Kind::Circular(_) => Picks::Rounds,
-            Kind::Engrave(_) => Picks::Faces,
             Kind::Trace(_) | Kind::Chamfer(_) => Picks::Edges,
+            _ => Picks::Faces,
         }
     }
 
@@ -527,13 +551,12 @@ impl Kind {
 
     /// The faces it is pointed at.
     pub fn faces(&self) -> Vec<FaceRef> {
-        let one = |f: &FaceRef| if f.body.is_empty() { Vec::new() } else { vec![f.clone()] };
         match self {
-            Kind::Contour(x) => one(&x.face),
-            Kind::Pocket(x) => one(&x.face),
-            Kind::Adaptive(x) => one(&x.face),
-            Kind::Face(x) => one(&x.face),
-            Kind::Slot(x) => one(&x.face),
+            Kind::Contour(x) => x.faces.clone(),
+            Kind::Pocket(x) => x.faces.clone(),
+            Kind::Adaptive(x) => x.faces.clone(),
+            Kind::Face(x) => x.faces.clone(),
+            Kind::Slot(x) => x.faces.clone(),
             Kind::Drill(x) => x.faces.clone(),
             Kind::Bore(x) => x.faces.clone(),
             Kind::Thread(x) => x.faces.clone(),
@@ -553,21 +576,14 @@ impl Kind {
         }
     }
 
-    /// Points it at `faces` and `edges`. A kind that takes one face takes the last, the one picked
-    /// most recently, and keeps what it has when there is none; a kind that takes no edges leaves
-    /// them out.
+    /// Points it at `faces` and `edges`; a kind that takes no edges leaves them out.
     pub fn point_at(&mut self, faces: Vec<FaceRef>, edges: Vec<EdgeRef>) {
-        let one = |face: &mut FaceRef, faces: Vec<FaceRef>| {
-            if let Some(last) = faces.into_iter().next_back() {
-                *face = last;
-            }
-        };
         match self {
-            Kind::Contour(x) => one(&mut x.face, faces),
-            Kind::Pocket(x) => one(&mut x.face, faces),
-            Kind::Adaptive(x) => one(&mut x.face, faces),
-            Kind::Face(x) => one(&mut x.face, faces),
-            Kind::Slot(x) => one(&mut x.face, faces),
+            Kind::Contour(x) => x.faces = faces,
+            Kind::Pocket(x) => x.faces = faces,
+            Kind::Adaptive(x) => x.faces = faces,
+            Kind::Face(x) => x.faces = faces,
+            Kind::Slot(x) => x.faces = faces,
             Kind::Drill(x) => x.faces = faces,
             Kind::Bore(x) => x.faces = faces,
             Kind::Thread(x) => x.faces = faces,
@@ -622,6 +638,10 @@ pub struct Operation {
     /// Its toolpath isn't drawn in the view (the Browser's eye). It still cuts.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+    /// Also cuts what is like the faces it is pointed at, found in the design each time: every flat
+    /// face on the same plane of the same body, or every hole (or boss) of the same diameter.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub alike: bool,
     #[serde(flatten)]
     pub kind: Kind,
 }
@@ -647,6 +667,7 @@ mod tests {
             name: "Contour 1".into(),
             tool,
             hidden: false,
+            alike: false,
             kind: Kind::Contour(Contour { bottom_offset: -0.3, ..Contour::default() }),
         };
         let text = serde_json::to_string(&op).expect("json");
@@ -654,6 +675,22 @@ mod tests {
         let back: Operation = serde_json::from_str(&text).expect("read back");
         assert_eq!(back, op);
         assert!(back.validate().is_ok());
+    }
+
+    #[test]
+    fn a_kept_single_face_reads_as_a_list_of_one() {
+        let old = r#"{"kind":"pocket","face":{"body":"Plate","index":4,"name":"F1"},"clearance":6.0}"#;
+        let Kind::Pocket(p) = serde_json::from_str(old).expect("format 10") else { panic!("a pocket") };
+        assert_eq!(p.faces, [FaceRef { body: "Plate".into(), index: 4, name: Some("F1".into()) }]);
+        assert_eq!(p.clearance, 6.0);
+        // One never pointed at anything has none.
+        let blank: Kind = serde_json::from_str(r#"{"kind":"slot","face":{"body":"","index":0,"name":null}}"#).expect("blank");
+        assert!(blank.faces().is_empty());
+        let many: Kind = serde_json::from_str(r#"{"kind":"face","faces":[{"body":"A","index":1},{"body":"A","index":2}]}"#).expect("many");
+        assert_eq!(many.faces().len(), 2);
+        let back: Kind = serde_json::from_str(&serde_json::to_string(&many).expect("json")).expect("read back");
+        assert_eq!(back, many);
+        assert!(serde_json::from_str::<Kind>(r#"{"kind":"contour","face":7}"#).is_err());
     }
 
     #[test]

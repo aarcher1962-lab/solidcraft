@@ -33,7 +33,7 @@ Or double-click `arlen-pull-and-run.cmd` in `C:\Dev\solidcraft` (it runs the scr
 - **Dialogs, OK and Cancel** (`crates/ui-egui/src/machining/dialogs.rs`): nothing is sent until OK; Cancel, Esc or the close button drop the copy.
   - The Machining card is the project's browser: setups (New Setup, Edit Setup, Remove Setup) and the chosen setup's operations (Edit Operation, Remove Operation), the toolpath summary, Post for GRBL and Simulation.
   - **Setup dialog** (modal; tabs Setup, Stock and Post Process, see bite 14's entry). A new setup starts as the model's bounding box. The viewport shows the stock box and zero it would make while it is open. A new setup is `machining.setup.add` then `machining.setup.edit` with everything; if the edit is refused the new setup is removed again. The ribbon's Setup opens it on a new setup.
-  - **Operation dialog** (not modal, so faces can be picked in the design while it is open): opened by the ribbon's 2D buttons on the card's chosen setup, or by Edit Operation. Tabs: Tool (the cutter, its sizes and feeds), Geometry (the face or holes with Use Selected, cut side, holding tabs), Heights (clearance, bottom offset), Passes (direction, stock to leave, stepdown, peck, load), Linking (how the cutter moves between cuts; no settings of its own yet). A new operation starts with the faces picked in the design; OK stays off until it has a face (or holes) and a tool. OK sends one `machining.operation.add` or `machining.operation.edit` with every setting.
+  - **Operation dialog** (not modal, so faces can be picked in the design while it is open): opened by the ribbon's 2D buttons on the card's chosen setup, or by Edit Operation. Tabs: Tool (the cutter, its sizes and feeds), Geometry (the faces, holes or edges, cut side, holding tabs), Heights (clearance, bottom offset), Passes (direction, stock to leave, stepdown, peck, load), Linking (how the cutter moves between cuts; no settings of its own yet). A new operation starts with the faces picked in the design; OK stays off until it has a face, hole or edge and a tool. OK sends one `machining.operation.add` or `machining.operation.edit` with every setting.
   - An operation asked for before any setup opens the Setup dialog first; its OK then opens the operation.
 - **Browser rows** (`machining/browser.rs`): in the Machining workspace only, a "Machining" heading at the bottom of the Browser, each setup under it and each setup's operations under the setup, numbered in run order. They read the engine's project (kept per design and in the sidecar), so leaving the workspace hides them and coming back shows them unchanged.
   - Dragging an operation row up or down its setup changes the run order, as in the card's list; Escape while dragging leaves it. Operations stay in their setup.
@@ -184,12 +184,21 @@ Or double-click `arlen-pull-and-run.cmd` in `C:\Dev\solidcraft` (it runs the scr
 - **Turned axes**: only the post turns. `Program::moves` stays in design coordinates, so the simulation and preview need nothing.
 - **Sidecar format 9** adds all of the above to a setup. Older files load with the defaults and post the same program.
 - **The rest of the 2D operations** (bite 15): Face, Slot, Trace, Thread, Bore, Circular, Engrave and 2D Chamfer, twelve kinds in all (`operation/more.rs`, `toolpath/{facing,slot,round,edges,engrave}.rs`). Sidecar format 10.
-  - The Operation dialog follows the design's selection while it is open: a click on another face changes what the operation cuts. Kinds that cut one face keep the last one clicked. A face the kind can't use is refused with what to pick instead. `kinds.rs` holds the fields only some kinds have; they go to the engine in `options`.
+  - The Operation dialog follows the design's selection while it is open: a click on another face adds it (bite 16). A face the kind can't use is refused with what to pick instead. `kinds.rs` holds the fields only some kinds have; they go to the engine in `options`.
   - Facing is posted once for a whole array; the others once a part.
   - Trace, Engrave and a sharp edge's Chamfer cut below the design's surface on purpose: the design check expects those cuts (`marks`), so they are no gouges.
   - Thread mills are simulated by their neck, so the thread itself doesn't show.
   - Tooltips' pictures and the tool's side view are drawn in `figures.rs`, our own drawings.
 - **Tool library format 2**: tools say whether they are metric or imperial (worked out from the diameter when missing) and may have a shank of another size; thread mills. A format 1 library gains one thread mill when read. Lists are by type, then diameter, and show one system at a time.
+- **Several faces in one operation** (bite 16, sidecar format 11): every kind takes any number of `faces`. A format 10 `face` is read as a list of one.
+  - Each face is cut down to its own height, the highest first, then the nearest (`toolpath::in_turn`). An error says which face it is about, by X, Y and height.
+  - Face with Area on the whole stock goes to one height only, so faces at several heights need Area on the picked faces.
+  - Two halves of one hole (common in STEP files) count as one hole.
+  - In the dialog a click adds a face or edge and a click on a picked one takes it out; Clear Selection empties the list. A click on nothing, or on something the kind can't use, changes nothing.
+- **Alike** (`Operation.alike`; "All faces on the same plane", "All holes with the same diameter"): the operation keeps the faces picked, and what is like them on the same body is found from the exact geometry every time (`geometry::alike`, command `machining.alike`), so a hole added later is cut too.
+  - Left out: faces looking the other way, holes with part of the body over them (they come up from below), rounded corners, and for Slot whatever isn't a slot.
+  - Taking one of the found faces out by hand turns it off and keeps the others.
+- **Tool units** (bite 16): a tool's `units` decides both its list and what its sizes show in. Before, every size showed in mm, so the Imperial list looked as if it held metric tools. The Tool Library has Metric (mm) / Imperial (in) buttons under the tool's type; inch sizes can be typed as fractions (1/8), feeds are in in/min. Values are still kept in mm. Library format 3: when an older library is read, a tool whose name gives its diameter takes the system the name uses ("6.35 mm …" is metric), any other without `units` gets them from its diameter, and the first starter kit's "3.175 mm" cutters are renamed "1/8 in".
 - **Finished surfaces in the part's colour**: while simulating, a floor cut down to the design, and the stretch of a wall the design has too, are drawn solid in the body's own colour. `machining.simulate`'s check gives the design's height in each column (`design`) for this.
 - **Left out**: round and tube stock (the simulation's stock is a box), turning, and setups tilted or flipped over.
 - **Amber "stock left" text** shows only once the simulation is at the end, like the amber drawing.
@@ -211,6 +220,7 @@ Or double-click `arlen-pull-and-run.cmd` in `C:\Dev\solidcraft` (it runs the scr
 13. A body for each setup, shown alone; Multipart Array on the Stock page. *(done)*
 14. Numbers taken whole and digits only; the Setup dialog's three tabs. *(done)*
 15. The other eight 2D operations, tooltips with pictures, the tool drawing, metric and imperial tools, parking at machine zero, finished surfaces in the part's colour. *(done)*
+16. Several faces or holes in one operation, all on the same plane or of the same diameter, tools shown in their own units. *(done)*
 
 ## Build notes
 - **Check the real app, not only tests.** The bite 1–3 tests read the ribbon table and passed while the real ribbon was fine, but the user's PC ran an old local `arlen` commit (6ce710c480, never pushed) because `git pull` stopped on the diverged branch. Ask for `git log -1 --oneline` when the app looks wrong.

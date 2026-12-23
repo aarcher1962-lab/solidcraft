@@ -5,8 +5,8 @@ use cad_geom::det::{atan2, tan};
 use serde_json::{Value, json};
 use solidcraft_engine::params::bad;
 use solidcraft_engine::{Result, Sel, Session};
-use solidcraft_feature_machining::toolpath::Carving;
-use solidcraft_feature_machining::{EdgeRef, FaceRef, Hole, Profile, Run, RunPoint, Vertex};
+use solidcraft_feature_machining::toolpath::{Carving, is_slot};
+use solidcraft_feature_machining::{EdgeRef, FaceRef, Hole, Kind, Picks, Profile, Run, RunPoint, Vertex};
 use solidcraft_kernel::api::Vec3;
 use solidcraft_kernel::api::topology::TopoLoop;
 use solidcraft_kernel::query::Query;
@@ -18,12 +18,10 @@ const SAG: f64 = 0.005;
 /// How far apart two points may be and still be the same point (mm).
 const SAME: f64 = 1e-4;
 
-const TAU: f64 = std::f64::consts::TAU;
+/// How far up something over a face is looked for (mm); far taller than any router.
+const REACH: f64 = 10_000.0;
 
-/// The face picked in the design, if one is: the one picked last.
-pub fn selected_face(s: &mut Session) -> Option<FaceRef> {
-    selected_faces(s).pop()
-}
+const TAU: f64 = std::f64::consts::TAU;
 
 /// Every edge picked in the design, named, in the order picked.
 pub fn selected_edges(s: &mut Session) -> Vec<EdgeRef> {
@@ -67,24 +65,43 @@ pub fn selected_faces(s: &mut Session) -> Vec<FaceRef> {
         .collect()
 }
 
-/// The hole whose round wall is `face`: a cylinder square to Z whose surface faces its axis.
-pub fn hole(s: &mut Session, cmd: &str, face: &FaceRef) -> Result<Hole> {
-    match round_wall(s, cmd, face)? {
-        (hole, true) => Ok(hole),
-        _ => Err(bad(cmd, "that round face is the outside of a boss, not a hole: pick a hole's wall")),
+/// The round walls `faces`, each a cylinder square to Z, and whether it is a hole's (or a boss's).
+/// With `holes_only` a boss is refused. A hole the design holds as several walls (two halves, as many
+/// STEP files do) counts once.
+pub fn rounds(s: &mut Session, cmd: &str, faces: &[FaceRef], holes_only: bool) -> Result<Vec<(Hole, bool)>> {
+    let mut out: Vec<(Hole, bool)> = Vec::with_capacity(faces.len());
+    let mut listed: Option<(&str, Value)> = None;
+    for face in faces {
+        if listed.as_ref().is_none_or(|(body, _)| *body != face.body) {
+            listed = Some((&face.body, face_list(s, cmd, &face.body)?));
+        }
+        let row = listed.as_ref().and_then(|(_, l)| find_row(l, "faces", face)).ok_or_else(|| gone(cmd, &face.body))?;
+        if row.get("surface_type").and_then(Value::as_str) != Some("cylinder") {
+            return Err(bad(cmd, "pick a round wall: this operation follows round holes and bosses"));
+        }
+        let index = index_of(&row, cmd)?;
+        let state = s.world_state()?;
+        let body = state.body(&face.body).ok_or_else(|| bad(cmd, format!("no body \"{}\"", face.body)))?;
+        let wall = wall_of(&body.body, &Query::of(&body.body), cmd, index)?;
+        if holes_only && !wall.1 {
+            return Err(bad(cmd, "that round face is the outside of a boss, not a hole: pick a hole's wall"));
+        }
+        if !out.iter().any(|had| same_wall(had, &wall)) {
+            out.push(wall);
+        }
     }
+    Ok(out)
 }
 
-/// The round wall `face`, a cylinder square to Z, and whether it is a hole's (or a boss's).
-pub fn round_wall(s: &mut Session, cmd: &str, face: &FaceRef) -> Result<(Hole, bool)> {
-    let row = face_row(s, cmd, face)?;
-    if row.get("surface_type").and_then(Value::as_str) != Some("cylinder") {
-        return Err(bad(cmd, "pick a round wall: this operation follows round holes and bosses"));
-    }
-    let index = row.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(cmd, "the face has no index"))?;
-    let state = s.world_state()?;
-    let body = state.body(&face.body).ok_or_else(|| bad(cmd, format!("no body \"{}\"", face.body)))?;
-    let query = Query::of(&body.body);
+/// Whether two walls are pieces of one hole or boss.
+fn same_wall(a: &(Hole, bool), b: &(Hole, bool)) -> bool {
+    let near = |p: f64, q: f64| (p - q).abs() <= SAME;
+    let (h, k) = (a.0, b.0);
+    a.1 == b.1 && near(h.x, k.x) && near(h.y, k.y) && near(h.radius, k.radius) && near(h.top, k.top) && near(h.bottom, k.bottom)
+}
+
+/// The cylinder `index` as a hole or boss square to Z, and whether it is a hole.
+fn wall_of(body: &solidcraft_kernel::Body, query: &Query<'_>, cmd: &str, index: usize) -> Result<(Hole, bool)> {
     let loops = query.face_loops(index).ok_or_else(|| bad(cmd, "the hole's edges could not be read"))?;
     let (mut top, mut bottom) = (f64::NEG_INFINITY, f64::INFINITY);
     let mut circle: Option<(Vec3, f64)> = None;
@@ -98,7 +115,7 @@ pub fn round_wall(s: &mut Session, cmd: &str, face: &FaceRef) -> Result<(Hole, b
                 bottom = bottom.min(p.z);
                 on_wall.get_or_insert(p);
             }
-            if let Ok((centre, axis, radius)) = solidcraft_kernel::datum::edge_circle(&body.body, e) {
+            if let Ok((centre, axis, radius)) = solidcraft_kernel::datum::edge_circle(body, e) {
                 if axis.z.abs() < 1.0 - 1e-9 {
                     return Err(bad(cmd, "pick a round wall square to Z: the router cuts straight down"));
                 }
@@ -116,6 +133,129 @@ pub fn round_wall(s: &mut Session, cmd: &str, face: &FaceRef) -> Result<(Hole, b
     let p = on_wall.ok_or_else(|| bad(cmd, "the hole's wall has no points"))?;
     let facing = query.face_uv(index, p, 1e-3).and_then(|uv| query.face_normal(index, uv)).map(|n| n.x * (p.x - centre.x) + n.y * (p.y - centre.y));
     Ok((Hole { x: centre.x, y: centre.y, radius, top, bottom }, !facing.is_some_and(|f| f > 0.0)))
+}
+
+/// What is like `faces` in the design, after `faces` themselves: for a kind that cuts flat faces,
+/// every face of the same body on the same plane, looking the same way; for one that cuts round
+/// walls, every hole (or boss) of the same body with the same diameter. What the cutter can't come
+/// down to, as something is over it, is left out, and so is a corner's rounding.
+pub fn alike(s: &mut Session, cmd: &str, kind: &Kind, faces: &[FaceRef]) -> Result<Vec<FaceRef>> {
+    let mut out = faces.to_vec();
+    let mut bodies: Vec<&str> = Vec::new();
+    for f in faces {
+        if !bodies.contains(&f.body.as_str()) {
+            bodies.push(&f.body);
+        }
+    }
+    let round = matches!(kind.picks(), Picks::Holes | Picks::Rounds);
+    for name in bodies {
+        let listed = face_list(s, cmd, name)?;
+        let mut picked: Vec<usize> = Vec::new();
+        for f in faces.iter().filter(|f| f.body == name) {
+            picked.push(index_of(&find_row(&listed, "faces", f).ok_or_else(|| gone(cmd, name))?, cmd)?);
+        }
+        let rows: Vec<(usize, &Value)> =
+            (listed.get("faces").and_then(Value::as_array).into_iter().flatten()).filter_map(|r| Some((index_of(r, cmd).ok()?, r))).collect();
+        let state = s.world_state()?;
+        let body = state.body(name).ok_or_else(|| bad(cmd, format!("no body \"{name}\"")))?;
+        let query = Query::of(&body.body);
+        let of_type =
+            |what: &'static str| rows.iter().filter(move |(_, r)| r.get("surface_type").and_then(Value::as_str) == Some(what)).map(|(i, r)| (*i, *r));
+        let found =
+            if round { like_walls(&body.body, &query, cmd, &picked, of_type("cylinder")) } else { like_flats(&query, &picked, of_type("plane")) };
+        for index in found {
+            if picked.contains(&index) {
+                continue;
+            }
+            // A slot's plane holds faces that are no slots.
+            if matches!(kind, Kind::Slot(_)) && !outer_loop(&body.body, &query, cmd, index).is_ok_and(|p| is_slot(&p)) {
+                continue;
+            }
+            let row = rows.iter().find(|(i, _)| *i == index).map(|(_, r)| *r);
+            let named = row.and_then(|r| r.get("name")).and_then(Value::as_str).map(str::to_string);
+            out.push(FaceRef { body: name.to_string(), index, name: named });
+        }
+    }
+    Ok(out)
+}
+
+/// The flat faces of `rows` at the height of one of `picked`, looking the same way.
+fn like_flats<'v>(query: &Query<'_>, picked: &[usize], rows: impl Iterator<Item = (usize, &'v Value)>) -> Vec<usize> {
+    let level = |f: usize| Some((flat_height(query, f)?, normal_near(query, f, any_point(query, f)?)?.z > 0.0));
+    let wanted: Vec<(f64, bool)> = picked.iter().filter_map(|f| level(*f)).collect();
+    rows.filter(|(f, row)| {
+        let Some((z, up)) = level(*f) else { return false };
+        wanted.iter().any(|(at, way)| (z - at).abs() <= SAME && up == *way) && !(up && row_point(row).is_some_and(|p| covered(query, p)))
+    })
+    .map(|(f, _)| f)
+    .collect()
+}
+
+/// The round walls of `rows` with the diameter of one of `picked`, on the same side of the material.
+fn like_walls<'v>(
+    body: &solidcraft_kernel::Body,
+    query: &Query<'_>,
+    cmd: &str,
+    picked: &[usize],
+    rows: impl Iterator<Item = (usize, &'v Value)>,
+) -> Vec<usize> {
+    let wanted: Vec<(Hole, bool)> = picked.iter().filter_map(|f| wall_of(body, query, cmd, *f).ok()).collect();
+    let alike = |w: &(Hole, bool)| wanted.iter().any(|(h, hole)| *hole == w.1 && (h.radius - w.0.radius).abs() <= SAME);
+    let walls: Vec<(usize, (Hole, bool))> =
+        rows.filter_map(|(f, _)| Some((f, wall_of(body, query, cmd, f).ok()?))).filter(|(_, w)| alike(w)).collect();
+    let whole = |w: &(Hole, bool)| {
+        // How far round the walls of this hole go, at each height they have an arc at.
+        let mut levels: Vec<(f64, f64)> = Vec::new();
+        for (z, sweep) in walls.iter().filter(|(_, v)| same_wall(v, w)).flat_map(|(f, _)| wall_arcs(body, query, *f)) {
+            match levels.iter_mut().find(|(at, _)| (*at - z).abs() <= SAME) {
+                Some((_, sum)) => *sum += sweep,
+                None => levels.push((z, sweep)),
+            }
+        }
+        levels.iter().any(|(_, sum)| *sum >= TAU - 1e-3)
+    };
+    let open = |f: usize, w: &(Hole, bool)| {
+        let ceiling = wall_edges(query, f).any(|e| {
+            let Some(p) = query.edge_points(e, SAG).unwrap_or_default().first().map(|(_, p)| *p) else { return false };
+            let above = query.edge_faces(e).into_iter().filter(|g| *g != f);
+            (p.z - w.0.top).abs() <= SAME && above.filter_map(|g| normal_near(query, g, p)).any(|n| n.z < -1e-3)
+        });
+        // Down the middle of a hole is open air; a boss has its own top there.
+        !ceiling && !(w.1 && covered(query, Vec3 { x: w.0.x, y: w.0.y, z: w.0.top }))
+    };
+    walls.iter().filter(|(f, w)| whole(w) && open(*f, w)).map(|(f, _)| *f).collect()
+}
+
+/// Whether the body has something straight above `p`.
+fn covered(query: &Query<'_>, p: Vec3) -> bool {
+    let from = Vec3 { z: p.z + 0.01, ..p };
+    !query.ray_known(from, Vec3 { x: 0.0, y: 0.0, z: 1.0 }, SAME, REACH).0.is_empty()
+}
+
+/// The point on a face that its row gives.
+fn row_point(row: &Value) -> Option<Vec3> {
+    let p: [f64; 3] = serde_json::from_value(row.get("point")?.clone()).ok()?;
+    Some(Vec3 { x: p[0], y: p[1], z: p[2] })
+}
+
+/// The edges round a face.
+fn wall_edges(query: &Query<'_>, face: usize) -> impl Iterator<Item = usize> {
+    let loops = query.face_loops(face).unwrap_or_default();
+    let edges = loops.into_iter().flat_map(|l| match l {
+        TopoLoop::Edges(edges) => edges,
+        _ => Vec::new(),
+    });
+    edges.filter_map(|(e, _)| usize::try_from(e).ok()).take(10_000)
+}
+
+/// The level arcs round a wall: the height of each and how far it turns.
+fn wall_arcs(body: &solidcraft_kernel::Body, query: &Query<'_>, face: usize) -> Vec<(f64, f64)> {
+    let arc = |e: usize| {
+        let pts: Vec<Vec3> = query.edge_points(e, SAG)?.into_iter().map(|(_, p)| p).collect();
+        let arcs = circle_arcs(body, e, &pts)?;
+        Some((pts.first()?.z, arcs.iter().map(|v| 4.0 * atan2(v.bulge.abs(), 1.0)).sum()))
+    };
+    wall_edges(query, face).filter_map(arc).collect()
 }
 
 /// A row's index in its list.
@@ -140,8 +280,30 @@ fn find_row(listed: &Value, key: &str, item: &FaceRef) -> Option<Value> {
 /// `model.faces`'s row for `face`: by its name when it has one (names survive a rebuild that
 /// renumbers faces), else by its index.
 fn face_row(s: &mut Session, cmd: &str, face: &FaceRef) -> Result<Value> {
-    let listed = s.execute("model.faces", &json!({ "body": face.body })).map_err(|e| bad(cmd, format!("the body \"{}\" is gone: {e}", face.body)))?;
-    find_row(&listed, "faces", face).ok_or_else(|| bad(cmd, format!("the face this operation follows is gone from \"{}\": pick it again", face.body)))
+    let listed = face_list(s, cmd, &face.body)?;
+    find_row(&listed, "faces", face).ok_or_else(|| gone(cmd, &face.body))
+}
+
+/// `model.faces` for a body.
+fn face_list(s: &mut Session, cmd: &str, body: &str) -> Result<Value> {
+    s.execute("model.faces", &json!({ "body": body })).map_err(|e| bad(cmd, format!("the body \"{body}\" is gone: {e}")))
+}
+
+fn gone(cmd: &str, body: &str) -> solidcraft_engine::EngineError {
+    bad(cmd, format!("the face this operation follows is gone from \"{body}\": pick it again"))
+}
+
+/// The outline of a face's largest loop.
+fn outer_loop(body: &solidcraft_kernel::Body, query: &Query<'_>, cmd: &str, face: usize) -> Result<Profile> {
+    let mut largest: Option<Profile> = None;
+    for l in query.face_loops(face).unwrap_or_default() {
+        let TopoLoop::Edges(edges) = l else { continue };
+        let outline = loop_profile(body, query, cmd, &edges)?;
+        if largest.as_ref().is_none_or(|p| outline.area().abs() > p.area().abs()) {
+            largest = Some(outline);
+        }
+    }
+    largest.ok_or_else(|| bad(cmd, "the face has no outline"))
 }
 
 /// The outer outline of `face`, which must be flat and square to Z (the router's axis).

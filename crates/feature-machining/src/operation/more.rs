@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{Contour, Direction, FaceRef, MAX_HOLES, Side, Stepdown};
+use super::{Contour, Direction, FaceRef, MAX_HOLES, Side, Stepdown, flats, one_or_more};
 use crate::{MachiningError, Result};
 
 /// Most faces or edges one operation follows.
@@ -54,8 +54,9 @@ pub enum FaceArea {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Facing {
-    /// The face it cuts down to.
-    pub face: FaceRef,
+    /// The faces it cuts down to.
+    #[serde(alias = "face", deserialize_with = "one_or_more")]
+    pub faces: Vec<FaceRef>,
     pub area: FaceArea,
     /// Which way the passes run: degrees anticlockwise from X.
     pub angle: f64,
@@ -79,7 +80,7 @@ fn clearance() -> f64 {
 impl Default for Facing {
     fn default() -> Self {
         Self {
-            face: FaceRef::default(),
+            faces: Vec::new(),
             area: FaceArea::Stock,
             angle: 0.0,
             stepover: 0.0,
@@ -95,6 +96,7 @@ impl Default for Facing {
 
 impl Facing {
     pub fn validate(&self) -> Result<()> {
+        flats(&self.faces)?;
         within("the pass angle (degrees)", self.angle, 0.0, 180.0)?;
         within("the stepover (mm; 0 for the tool's)", self.stepover, 0.0, 100.0)?;
         within("the pass extension (mm)", self.extension, 0.0, 500.0)?;
@@ -106,8 +108,9 @@ impl Facing {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Slot {
-    /// The slot's floor, or a wall of a slot that goes right through.
-    pub face: FaceRef,
+    /// Each slot's floor, or a wall of a slot that goes right through.
+    #[serde(alias = "face", deserialize_with = "one_or_more")]
+    pub faces: Vec<FaceRef>,
     /// Goes down in a ramp along the slot rather than straight down at its end.
     pub ramp: bool,
     pub direction: Direction,
@@ -118,19 +121,13 @@ pub struct Slot {
 
 impl Default for Slot {
     fn default() -> Self {
-        Self {
-            face: FaceRef::default(),
-            ramp: true,
-            direction: Direction::Climb,
-            bottom_offset: 0.0,
-            clearance: clearance(),
-            stepdown: Stepdown::default(),
-        }
+        Self { faces: Vec::new(), ramp: true, direction: Direction::Climb, bottom_offset: 0.0, clearance: clearance(), stepdown: Stepdown::default() }
     }
 }
 
 impl Slot {
     pub fn validate(&self) -> Result<()> {
+        flats(&self.faces)?;
         shared(self.bottom_offset, 0.0, self.clearance, self.stepdown)
     }
 }

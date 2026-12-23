@@ -35,6 +35,7 @@ const NEW_OPERATION_CONTRACT: TypedContract<ops::NewParams> = TypedContract::new
 const OPERATION_EDIT_CONTRACT: TypedContract<ops::EditParams> = TypedContract::new();
 const OPERATION_REMOVE_CONTRACT: TypedContract<ops::RemoveParams> = TypedContract::new();
 const OPERATION_MOVE_CONTRACT: TypedContract<ops::MoveParams> = TypedContract::new();
+const ALIKE_CONTRACT: TypedContract<ops::AlikeParams> = TypedContract::new();
 const TOOLPATH_CONTRACT: TypedContract<ops::ToolpathParams> = TypedContract::new();
 const POST_CONTRACT: TypedContract<post::PostParams> = TypedContract::new();
 const SIMULATE_CONTRACT: TypedContract<simulate::SimulateParams> = TypedContract::new();
@@ -154,7 +155,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&NEW_OPERATION_CONTRACT)
         .output(output_schema_for::<ops::OperationChanged>)
-        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), face? ({body, index}; default the face picked), name? → operation, project. machining.operation.add with kind contour"),
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), faces? ([{body, index}]; default every face picked), name? → operation, project. machining.operation.add with kind contour"),
     CommandSpec::new("machining.pocket", "Pocket", solidcraft_engine::checked!("machining.pocket", ops::new_pocket))
         .icon("extrude_cut")
         .read_only()
@@ -162,7 +163,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&NEW_OPERATION_CONTRACT)
         .output(output_schema_for::<ops::OperationChanged>)
-        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), face? (the floor; default the face picked), name? → operation, project. machining.operation.add with kind pocket"),
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), faces? (the floors; default every face picked), name? → operation, project. machining.operation.add with kind pocket"),
     CommandSpec::new("machining.adaptive", "Adaptive Clearing", solidcraft_engine::checked!("machining.adaptive", ops::new_adaptive))
         .icon("coil")
         .read_only()
@@ -170,7 +171,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&NEW_OPERATION_CONTRACT)
         .output(output_schema_for::<ops::OperationChanged>)
-        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), face? (the floor; default the face picked), name? → operation, project. machining.operation.add with kind adaptive"),
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), faces? (the floors; default every face picked), name? → operation, project. machining.operation.add with kind adaptive"),
     CommandSpec::new("machining.drill", "Drill", solidcraft_engine::checked!("machining.drill", ops::new_drill))
         .icon("hole")
         .read_only()
@@ -186,7 +187,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&NEW_OPERATION_CONTRACT)
         .output(output_schema_for::<ops::OperationChanged>)
-        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), face? (the flat face to cut down to; default the face picked), name? → operation, project. machining.operation.add with kind face"),
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), faces? (the flat faces to cut down to; default every face picked), name? → operation, project. machining.operation.add with kind face"),
     CommandSpec::new("machining.slot", "Slot", solidcraft_engine::checked!("machining.slot", ops::new_slot))
         .icon("slot")
         .read_only()
@@ -194,7 +195,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&NEW_OPERATION_CONTRACT)
         .output(output_schema_for::<ops::OperationChanged>)
-        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), face? (the slot's floor, or a wall of a slot that goes right through; default the face picked), name? → operation, project. machining.operation.add with kind slot"),
+        .params("setup? (id; default the last), tool? (library tool id; default the first that suits), faces? (each slot's floor, or a wall of a slot that goes right through; default every face picked), name? → operation, project. machining.operation.add with kind slot"),
     CommandSpec::new("machining.trace", "Trace", solidcraft_engine::checked!("machining.trace", ops::new_trace))
         .icon("trace")
         .read_only()
@@ -267,6 +268,17 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&OPERATION_MOVE_CONTRACT)
         .output(output_schema_for::<ops::OperationChanged>)
         .params("operation (id), index (its new place in the setup's run order, 0 first; past the end means last) → operation, project. Operations post and simulate in this order"),
+    CommandSpec::new("machining.alike", "Faces Alike", solidcraft_engine::checked!("machining.alike", ops::alike))
+        .icon("inspect")
+        .read_only()
+        .noundo()
+        .doc_only()
+        .contract(&ALIKE_CONTRACT)
+        .output(output_schema_for::<ops::AlikeReport>)
+        .params(
+            "kind (an operation kind), faces ([{body, index}]) → faces: those, then what is like them on the same body, as an operation with \
+             `alike` cuts: every flat face on the same plane, or every hole (or boss) of the same diameter; not what something stands over",
+        ),
     CommandSpec::new("machining.toolpath", "Toolpath", solidcraft_engine::checked!("machining.toolpath", ops::toolpath))
         .icon("inspect")
         .read_only()

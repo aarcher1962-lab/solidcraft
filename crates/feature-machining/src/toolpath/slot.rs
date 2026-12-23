@@ -71,6 +71,11 @@ fn joined(outline: &Profile) -> Vec<Seg> {
     out
 }
 
+/// Whether an outline is a slot's: two round ends, or a rectangle.
+pub fn is_slot(outline: &Profile) -> bool {
+    middle(outline).is_ok()
+}
+
 /// Reads a slot's middle from its outline: two round ends, or a rectangle.
 fn middle(outline: &Profile) -> Result<Middle> {
     let segs = joined(outline);

@@ -64,13 +64,22 @@ fn radio(ui: &mut egui::Ui, label: &str, on: bool) -> egui::Response {
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// The two buttons that choose metric or imperial tools; whether the choice changed.
+/// The two buttons that choose which tools are listed, metric or imperial; whether the choice changed.
 pub(super) fn units_row(ui: &mut egui::Ui, units: &mut Units) -> bool {
+    units_radios(ui, tr!("ui.machining.tool_units"), [tr!("ui.machining.metric"), tr!("ui.machining.imperial")], units)
+}
+
+/// The two buttons that say which system a tool's sizes are given in; whether the choice changed.
+fn sizes_in_row(ui: &mut egui::Ui, units: &mut Units) -> bool {
+    units_radios(ui, tr!("ui.machining.sold_in"), [tr!("ui.machining.metric_mm"), tr!("ui.machining.imperial_in")], units)
+}
+
+fn units_radios(ui: &mut egui::Ui, label: &str, [metric, imperial]: [&str; 2], units: &mut Units) -> bool {
     let before = *units;
-    ui_kit::row(ui, tr!("ui.machining.tool_units"), |ui| {
+    ui_kit::row(ui, label, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = solidcraft_theme::Tokens::get().space_16;
-            for (label, one) in [(tr!("ui.machining.metric"), Units::Metric), (tr!("ui.machining.imperial"), Units::Imperial)] {
+            for (label, one) in [(metric, Units::Metric), (imperial, Units::Imperial)] {
                 if radio(ui, label, *units == one).clicked() {
                     *units = one;
                 }
@@ -151,6 +160,13 @@ fn send(tool: &Tool) -> Value {
     json!({"tool": tool.id, "changes": changes})
 }
 
+/// `t` with its sizes given in `units`. The tool stays the same size; a new one not changed yet
+/// becomes the usual size of that system.
+fn retagged(t: &Tool, units: Units) -> Tool {
+    let fresh = Tool { id: t.id, ..Tool::new(t.shape, t.units()) };
+    if *t == fresh { Tool { id: t.id, ..Tool::new(t.shape, units) } } else { Tool { units: Some(units), ..t.clone() } }
+}
+
 /// Draws the tool library card while it is open.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if !app.machining.tools.open {
@@ -177,8 +193,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         .or_else(|| tool.as_ref().map(|t| t.name.clone()))
         .unwrap_or_default();
     let kept = report.get("path").and_then(Value::as_str).map(|p| tr!(app, "ui.machining.kept_in", file = p).to_string());
-    let summary =
-        tool.as_ref().map(|t| tr!(app, "ui.machining.tool_summary", load = &short(t.chip_load(), 4), step = &short(t.stepover_mm(), 2)).to_string());
+    let summary = tool.as_ref().map(|t| match t.units() {
+        Units::Metric => tr!(app, "ui.machining.tool_summary", load = &short(t.chip_load(), 4), step = &short(t.stepover_mm(), 2)).to_string(),
+        Units::Imperial => {
+            let (load, step) = (short(t.chip_load() / 25.4, 5), short(t.stepover_mm() / 25.4, 4));
+            tr!(app, "ui.machining.tool_summary_in", load = &load, step = &step).to_string()
+        }
+    });
     let w = Words::new(app);
     let title = tr!(app, "cmd.machining.tools.list").to_string();
     let error = app.machining.tools.error.clone();
@@ -253,6 +274,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 action = Some(("machining.tools.edit", send(&reshaped)));
                 return;
             }
+            // The tool's own system: which list it is in, and what its sizes are shown in.
+            let mut given = t.units();
+            if sizes_in_row(ui, &mut given) {
+                action = Some(("machining.tools.edit", send(&retagged(t, given))));
+                return;
+            }
             let mut fin = false;
             let mut track = |(changed, done): numeric::Edit| {
                 draft_changed |= changed;
@@ -270,53 +297,40 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     now_lit = Some(which);
                 }
             };
-            let mut inches = usize::from(t.units() == Units::Imperial);
-            if ui_kit::choice_row(
-                ui,
-                tr!("ui.machining.sold_in"),
-                "machining_tool_units",
-                &mut inches,
-                &[tr!("ui.machining.metric"), tr!("ui.machining.imperial")],
-            )
-            .changed()
-            {
-                let mut changed = t.clone();
-                changed.units = Some(if inches == 1 { Units::Imperial } else { Units::Metric });
-                action = Some(("machining.tools.edit", send(&changed)));
-                return;
-            }
-            part(ui, Part::Diameter, &w.diameter, &mut |ui| numeric::length(ui, &mut t.diameter, 3, 0.1..=50.0, 0.01));
+            part(ui, Part::Diameter, &w.diameter, &mut |ui| numeric::tool_length(ui, &mut t.diameter, given, 3, 0.1..=50.0, 0.01));
             let mut shank = t.shank();
             part(ui, Part::Shank, tr!("ui.machining.shank_diameter"), &mut |ui| {
-                let edit = numeric::length(ui, &mut shank, 3, 0.1..=50.0, 0.01);
+                let edit = numeric::tool_length(ui, &mut shank, given, 3, 0.1..=50.0, 0.01);
                 if edit.0 || edit.1 {
                     t.shank_diameter = shank;
                 }
                 edit
             });
             part(ui, Part::Flutes, &w.flutes, &mut |ui| numeric::number(ui, &mut t.flutes, 1..=12, 0.05, ""));
-            part(ui, Part::FluteLength, &w.flute_length, &mut |ui| numeric::length(ui, &mut t.flute_length, 2, 0.1..=200.0, 0.1));
-            part(ui, Part::Stickout, &w.stickout, &mut |ui| numeric::length(ui, &mut t.stickout, 2, 0.1..=300.0, 0.1));
+            part(ui, Part::FluteLength, &w.flute_length, &mut |ui| numeric::tool_length(ui, &mut t.flute_length, given, 2, 0.1..=200.0, 0.1));
+            part(ui, Part::Stickout, &w.stickout, &mut |ui| numeric::tool_length(ui, &mut t.stickout, given, 2, 0.1..=300.0, 0.1));
             match &mut t.shape {
                 Shape::VBit { tip_angle, tip_diameter } => {
                     part(ui, Part::Angle, &w.tip_angle, &mut |ui| numeric::number(ui, tip_angle, 10.0..=170.0, 0.5, "°"));
-                    part(ui, Part::TipDiameter, &w.tip_diameter, &mut |ui| numeric::length(ui, tip_diameter, 2, 0.0..=50.0, 0.01));
+                    part(ui, Part::TipDiameter, &w.tip_diameter, &mut |ui| numeric::tool_length(ui, tip_diameter, given, 2, 0.0..=50.0, 0.01));
                 }
                 Shape::Drill { point_angle } => {
                     part(ui, Part::Angle, &w.point_angle, &mut |ui| numeric::number(ui, point_angle, 60.0..=180.0, 0.5, "°"));
                 }
                 Shape::ThreadMill { tooth_angle, neck_diameter } => {
                     part(ui, Part::Angle, tr!("ui.machining.tooth_angle"), &mut |ui| numeric::number(ui, tooth_angle, 30.0..=90.0, 0.5, "°"));
-                    part(ui, Part::Neck, tr!("ui.machining.neck_diameter"), &mut |ui| numeric::length(ui, neck_diameter, 2, 0.1..=50.0, 0.01));
+                    part(ui, Part::Neck, tr!("ui.machining.neck_diameter"), &mut |ui| {
+                        numeric::tool_length(ui, neck_diameter, given, 2, 0.1..=50.0, 0.01)
+                    });
                 }
                 Shape::FlatEndMill | Shape::BallEndMill => {}
             }
             ui_kit::text(ui, &w.feeds, ui_kit::Text::Heading("machining_tool_feeds"));
             let c = &mut t.cutting;
             track(ui_kit::row(ui, &w.spindle, |ui| numeric::number(ui, &mut c.spindle_rpm, 1.0..=60_000.0, 10.0, " rpm")));
-            track(ui_kit::row(ui, &w.feed, |ui| numeric::number(ui, &mut c.feed, 1.0..=20_000.0, 5.0, " mm/min")));
-            track(ui_kit::row(ui, &w.plunge, |ui| numeric::number(ui, &mut c.plunge_feed, 1.0..=20_000.0, 5.0, " mm/min")));
-            track(ui_kit::row(ui, &w.stepdown, |ui| numeric::length(ui, &mut c.stepdown, 2, 0.01..=200.0, 0.01)));
+            track(ui_kit::row(ui, &w.feed, |ui| numeric::tool_feed(ui, &mut c.feed, given, 1.0..=20_000.0)));
+            track(ui_kit::row(ui, &w.plunge, |ui| numeric::tool_feed(ui, &mut c.plunge_feed, given, 1.0..=20_000.0)));
+            track(ui_kit::row(ui, &w.stepdown, |ui| numeric::tool_length(ui, &mut c.stepdown, given, 2, 0.01..=200.0, 0.01)));
             let mut percent = c.stepover * 100.0;
             let r = ui_kit::row(ui, &w.stepover, |ui| numeric::number(ui, &mut percent, 1.0..=100.0, 0.5, " %"));
             c.stepover = percent / 100.0;

@@ -164,6 +164,7 @@ pub const DOCUMENTED: &[&str] = &[
     "library.export",
     "library.inspect",
     "machining.adaptive",
+    "machining.alike",
     "machining.bore",
     "machining.chamfer",
     "machining.circular",

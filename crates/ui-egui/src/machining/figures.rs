@@ -4,7 +4,7 @@
 
 use egui::{Color32, Pos2, Rect, Sense, Shape, Stroke, Vec2, pos2, vec2};
 use solidcraft_feature_machining::Kind;
-use solidcraft_feature_machining::tools::{Shape as End, Tool};
+use solidcraft_feature_machining::tools::{Shape as End, Tool, Units};
 use solidcraft_theme::Tokens;
 
 /// The size of an operation's picture (points).
@@ -517,27 +517,28 @@ pub(super) fn tool(ui: &mut egui::Ui, tool: &Tool, lit: Option<Part>) {
         let align = if side > 0.0 { egui::Align2::LEFT_CENTER } else { egui::Align2::RIGHT_CENTER };
         p.text(pos2(at + side * 7.0, (y0 + y1) / 2.0), align, text, font.clone(), t.figure_line);
     };
-    // Three decimals: an inch size isn't whole hundredths.
-    let mm = |v: f64| {
-        let s = format!("{v:.3}");
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    let plain = |s: String| s.trim_end_matches('0').trim_end_matches('.').to_string();
+    // In the system the tool is given in; three decimals, as an odd size isn't whole hundredths.
+    let size = |v: f64| match tool.units() {
+        Units::Metric => plain(format!("{v:.3}")),
+        Units::Imperial => format!("{}\u{2033}", plain(format!("{:.4}", v / 25.4))),
     };
     let ink = |part: Part| if is(part) { bright } else { t.figure_line };
     let below = tip + 7.0;
     match (lit, tool.shape) {
-        (Some(Part::Shank), _) => across(shank, below, format!("Ø{}", mm(tool.shank())), bright),
+        (Some(Part::Shank), _) => across(shank, below, format!("Ø{}", size(tool.shank())), bright),
         (Some(Part::Neck), End::ThreadMill { neck_diameter, .. }) => {
-            across(neck_diameter as f32 * k / 2.0, below, format!("Ø{}", mm(neck_diameter)), bright)
+            across(neck_diameter as f32 * k / 2.0, below, format!("Ø{}", size(neck_diameter)), bright)
         }
-        (Some(Part::TipDiameter), End::VBit { tip_diameter, .. }) => across(tip_r.max(1.0), below, format!("Ø{}", mm(tip_diameter)), bright),
+        (Some(Part::TipDiameter), End::VBit { tip_diameter, .. }) => across(tip_r.max(1.0), below, format!("Ø{}", size(tip_diameter)), bright),
         (Some(Part::Angle), End::VBit { tip_angle: a, .. } | End::Drill { point_angle: a } | End::ThreadMill { tooth_angle: a, .. }) => {
-            p.text(pos2(x, below + 2.0), egui::Align2::CENTER_TOP, format!("{}°", mm(a)), font.clone(), t.figure_line);
+            p.text(pos2(x, below + 2.0), egui::Align2::CENTER_TOP, format!("{}°", plain(format!("{a:.3}"))), font.clone(), t.figure_line);
         }
         (Some(Part::Flutes), _) => {
             p.text(pos2(x, below + 2.0), egui::Align2::CENTER_TOP, format!("× {}", tool.flutes), font.clone(), t.figure_line);
         }
-        _ => across(r, below, format!("Ø{}", mm(tool.diameter)), ink(Part::Diameter)),
+        _ => across(r, below, format!("Ø{}", size(tool.diameter)), ink(Part::Diameter)),
     }
-    along(-1.0, flutes_top, tip, mm(tool.flute_length), ink(Part::FluteLength));
-    along(1.0, held, tip, mm(tool.stickout), ink(Part::Stickout));
+    along(-1.0, flutes_top, tip, size(tool.flute_length), ink(Part::FluteLength));
+    along(1.0, held, tip, size(tool.stickout), ink(Part::Stickout));
 }

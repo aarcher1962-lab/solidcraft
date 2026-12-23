@@ -585,3 +585,130 @@ fn every_2d_operation_cuts_a_real_part_without_harming_it() {
     let op = ids[0].1;
     assert!(s.execute("machining.operation.edit", &json!({"operation": op, "edges": [face(front)]})).is_err(), "facing follows no edges");
 }
+
+/// A block with three pocket floors at one height and one lower, three 6 mm through holes, a 6 mm
+/// hole that comes up from below without breaking through, and a 10 mm hole. Returns its lowest corner.
+fn drilled_block(s: &mut Session) -> [f64; 3] {
+    s.execute("solid.box", &json!({"length": 120, "width": 80, "height": 12, "body_name": "Block"})).expect("box");
+    let measured = s.execute("machining.setup.add", &json!({})).expect("setup");
+    let min: [f64; 3] = serde_json::from_value(measured["project"]["model_box"]["min"].clone()).expect("min");
+    let mut cut = |command: &str, mut p: Value| {
+        p["operation"] = "cut".into();
+        p["targets"] = json!(["Block"]);
+        s.execute(command, &p).expect("cut");
+    };
+    for (x, deep) in [(10.0, 4.0), (45.0, 4.0), (80.0, 4.0), (45.0, 7.0)] {
+        let y = if deep > 5.0 { 45.0 } else { 10.0 };
+        cut("solid.box", json!({"length": 20, "width": 20, "height": deep, "corner": [min[0] + x, min[1] + y, min[2] + 12.0 - deep]}));
+    }
+    for (x, diameter, tall) in [(10.0, 6.0, 12.0), (25.0, 6.0, 12.0), (85.0, 6.0, 12.0), (100.0, 6.0, 8.0), (112.0, 10.0, 12.0)] {
+        cut("solid.cylinder", json!({"diameter": diameter, "height": tall, "base": [min[0] + x, min[1] + 60.0, min[2]]}));
+    }
+    min
+}
+
+/// The indices of the block's faces that `want` accepts.
+fn all_where(s: &mut Session, want: impl Fn(&Value) -> bool) -> Vec<u64> {
+    let faces = s.execute("model.faces", &json!({"body": "Block"})).expect("faces");
+    faces["faces"].as_array().expect("rows").iter().filter(|f| want(f)).filter_map(|f| f["index"].as_u64()).collect()
+}
+
+fn refs(indices: &[u64]) -> Value {
+    indices.iter().map(|i| json!({"body": "Block", "index": i})).collect()
+}
+
+fn sorted_indices(faces: &Value) -> Vec<u64> {
+    let mut all: Vec<u64> = faces.as_array().expect("faces").iter().filter_map(|f| f["index"].as_u64()).collect();
+    all.sort_unstable();
+    all
+}
+
+#[test]
+fn one_pocket_operation_clears_several_floors_at_several_heights() {
+    let mut s = session();
+    let min = drilled_block(&mut s);
+    let flat = |z: f64| {
+        move |f: &Value| f["plane_normal"][2].as_f64().is_some_and(|n| n > 0.999) && f["centroid"][2].as_f64().is_some_and(|c| (c - z).abs() < 1e-6)
+    };
+    let (high, low) = (all_where(&mut s, flat(min[2] + 8.0)), all_where(&mut s, flat(min[2] + 5.0)));
+    assert_eq!((high.len(), low.len()), (3, 1));
+
+    // Two floors at two heights, the lower one given first: the higher one is cut first all the same.
+    let both = refs(&[low[0], high[0]]);
+    let added = s.execute("machining.operation.add", &json!({"setup": 1, "tool": 1, "kind": "pocket", "faces": both})).expect("pockets");
+    let op = added["operation"].clone();
+    assert_eq!(added["project"]["setups"][0]["operations"][0]["faces"].as_array().map(Vec::len), Some(2));
+    let path = s.execute("machining.toolpath", &json!({"operation": op})).expect("path");
+    let alone = |s: &mut Session, face: u64| {
+        let one = s.execute("machining.operation.add", &json!({"setup": 1, "tool": 1, "kind": "pocket", "faces": refs(&[face])})).expect("one");
+        s.execute("machining.toolpath", &json!({"operation": one["operation"]})).expect("path")["cut_length"].as_f64().expect("length")
+    };
+    let sum = alone(&mut s, low[0]) + alone(&mut s, high[0]);
+    assert!((path["cut_length"].as_f64().expect("length") - sum).abs() < 1e-6, "both are cut, each once");
+    let deepest_of = |stroke: &Value| stroke["points"].as_array().into_iter().flatten().filter_map(|p| p[2].as_f64()).fold(f64::INFINITY, f64::min);
+    let depths: Vec<f64> = path["preview"].as_array().expect("strokes").iter().filter(|s| s["rapid"] == false).map(deepest_of).collect();
+    let first_low = depths.iter().position(|z| *z < min[2] + 7.9).expect("the low floor");
+    assert!(depths[..first_low].iter().any(|z| (z - min[2] - 8.0).abs() < 1e-6), "the higher floor comes first: {depths:?}");
+
+    // Alike: the other two floors at the height of the one picked, and not the lower one.
+    let changed = s.execute("machining.operation.edit", &json!({"operation": op, "faces": refs(&[high[1]]), "alike": true})).expect("alike");
+    let kept = &changed["project"]["setups"][0]["operations"][0];
+    assert_eq!((kept["alike"].as_bool(), kept["faces"].as_array().map(Vec::len)), (Some(true), Some(1)), "the pick is kept, not what is like it");
+    let found = s.execute("machining.alike", &json!({"kind": "pocket", "faces": refs(&[high[1]])})).expect("alike");
+    assert_eq!(sorted_indices(&found["faces"]), high);
+    let path = s.execute("machining.toolpath", &json!({"operation": op})).expect("path");
+    let three: f64 = high.iter().map(|f| alone(&mut s, *f)).sum();
+    assert!((path["cut_length"].as_f64().expect("length") - three).abs() < 1e-6);
+
+    // Facing the whole stock goes to one height; over the picked faces, to each one's own.
+    let mut face = json!({"setup": 1, "tool": 1, "kind": "face", "faces": both});
+    let whole = s.execute("machining.operation.add", &face).expect("added");
+    assert!(s.execute("machining.toolpath", &json!({"operation": whole["operation"]})).expect_err("two heights").to_string().contains("one height"));
+    face["options"] = json!({"area": "face"});
+    let each = s.execute("machining.operation.add", &face).expect("added");
+    s.execute("machining.toolpath", &json!({"operation": each["operation"]})).expect("each to its own height");
+}
+
+#[test]
+fn holes_of_one_diameter_are_found_and_drilled_together() {
+    let mut s = session();
+    let min = drilled_block(&mut s);
+    let round = |radius: f64| move |f: &Value| f["cylinder"]["radius"].as_f64().is_some_and(|r| (r - radius).abs() < 1e-6);
+    let six = all_where(&mut s, round(3.0));
+    assert_eq!((six.len(), all_where(&mut s, round(5.0)).len()), (4, 1));
+    let blind = all_where(&mut s, |f| round(3.0)(f) && f["centroid"][0].as_f64().is_some_and(|x| (x - min[0] - 100.0).abs() < 3.5));
+    let through: Vec<u64> = six.iter().copied().filter(|i| !blind.contains(i)).collect();
+    assert_eq!((through.len(), blind.len()), (3, 1));
+    // The one that comes up from below has the part over it, so the cutter can't come down to it.
+    let found = s.execute("machining.alike", &json!({"kind": "drill", "faces": refs(&through[1..2])})).expect("alike");
+    assert_eq!(sorted_indices(&found["faces"]), through);
+
+    let p = json!({"setup": 1, "tool": 1, "kind": "drill", "faces": refs(&through[..1]), "alike": true, "bottom_offset": 2.0});
+    let added = s.execute("machining.operation.add", &p).expect("drill");
+    let path = s.execute("machining.toolpath", &json!({"operation": added["operation"], "moves": true})).expect("path");
+    let mut columns: Vec<i64> = (path["moves"].as_array().expect("moves").iter())
+        .filter(|m| m["kind"] == "arc")
+        .filter_map(|m| m["centre"][0].as_f64())
+        .map(|x| (x - min[0]).round() as i64)
+        .collect();
+    columns.sort_unstable();
+    columns.dedup();
+    assert_eq!(columns, [10, 25, 85]);
+
+    // A fourth hole made later is drilled too.
+    let more = json!({"diameter": 6, "height": 12, "base": [min[0] + 70.0, min[1] + 70.0, min[2]], "operation": "cut", "targets": ["Block"]});
+    s.execute("solid.cylinder", &more).expect("hole");
+    let hole = refs(&all_where(&mut s, |f| round(3.0)(f) && f["centroid"][0].as_f64().is_some_and(|x| (x - min[0] - 70.0).abs() < 3.5)));
+    let found = s.execute("machining.alike", &json!({"kind": "drill", "faces": hole})).expect("alike");
+    assert_eq!(found["faces"].as_array().map(Vec::len), Some(4));
+
+    // Hostile calls are refused.
+    for p in [
+        json!({}),
+        json!({"kind": "saw", "faces": []}),
+        json!({"kind": "drill", "faces": [{"body": "None", "index": 0}]}),
+        json!({"kind": "drill", "faces": 4}),
+    ] {
+        assert!(s.execute("machining.alike", &p).is_err(), "{p}");
+    }
+}

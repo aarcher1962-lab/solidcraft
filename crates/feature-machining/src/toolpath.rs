@@ -23,7 +23,7 @@ pub use edges::{chamfer, trace};
 pub use engrave::{Carving, engrave};
 pub use facing::facing;
 pub use round::{bore, circular, thread};
-pub use slot::slot;
+pub use slot::{is_slot, slot};
 
 /// Most depth passes one operation makes.
 pub const MAX_PASSES: usize = 10_000;
@@ -70,6 +70,42 @@ pub struct Toolpath {
     pub rapid_length: f64,
     /// Estimated running time (minutes), with rapids at [`RAPID_RATE`].
     pub minutes: f64,
+}
+
+/// One toolpath that cuts each of `shapes` with `cut`, one after another: the highest first, and of
+/// those at one height the nearest next. `outline` gives a shape's outline. The cutter goes from one
+/// to the next at the clearance height, where every toolpath starts and ends.
+pub fn in_turn<T>(shapes: &[T], outline: impl Fn(&T) -> &Profile, cut: impl Fn(&T) -> Result<Toolpath>) -> Result<Toolpath> {
+    let centre = |s: &T| outline(s).bounds().map_or([0.0, 0.0], |(a, b)| [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0]);
+    let mut left: Vec<(&T, f64, [f64; 2])> = shapes.iter().map(|s| (s, outline(s).z, centre(s))).collect();
+    let mut here = left.first().map_or([0.0, 0.0], |(_, _, c)| *c);
+    let mut all = Toolpath::default();
+    while !left.is_empty() {
+        let highest = left.iter().map(|(_, z, _)| *z).fold(f64::NEG_INFINITY, f64::max);
+        let far = |c: [f64; 2]| hypot(c[0] - here[0], c[1] - here[1]);
+        let next = (left.iter().enumerate().filter(|(_, (_, z, _))| *z >= highest - 1e-6))
+            .min_by(|(_, (_, _, p)), (_, (_, _, q))| far(*p).total_cmp(&far(*q)))
+            .map_or(0, |(i, _)| i);
+        let (shape, z, at) = left.swap_remove(next);
+        let path = cut(shape).map_err(|e| match shapes.len() {
+            0 | 1 => e,
+            _ => MachiningError::Invalid(format!("the face round X {:.1} Y {:.1}, at height {z:.2}: {e}", at[0], at[1])),
+        })?;
+        if all.moves.len().saturating_add(path.moves.len()) > MAX_MOVES {
+            return Err(MachiningError::Invalid(format!("the toolpath needs more than {MAX_MOVES} moves")));
+        }
+        let over = match (all.moves.last(), path.moves.first()) {
+            (Some(a), Some(b)) => hypot(hypot(b.to()[0] - a.to()[0], b.to()[1] - a.to()[1]), b.to()[2] - a.to()[2]),
+            _ => 0.0,
+        };
+        all.passes = all.passes.max(path.passes);
+        all.cut_length += path.cut_length;
+        all.rapid_length += path.rapid_length + over;
+        all.minutes += path.minutes + over / RAPID_RATE;
+        all.moves.extend(path.moves);
+        here = at;
+    }
+    Ok(all)
 }
 
 /// The depths of each pass, from just below `top` down to `bottom`, equal steps no deeper than `stepdown`.
@@ -770,6 +806,38 @@ mod tests {
     /// Cutting moves' ends at the deepest Z, and at the tab top.
     fn heights(path: &Toolpath) -> Vec<f64> {
         path.moves.iter().filter(|m| !matches!(m, Move::Rapid { .. })).map(|m| m.to()[2]).collect()
+    }
+
+    #[test]
+    fn shapes_are_cut_highest_first_then_nearest_at_the_clearance_height() {
+        let at = |x: f64, z: f64| {
+            let mut p = rect(20.0, 20.0);
+            p.vertices.iter_mut().for_each(|v| v.x += x);
+            Profile { z, ..p }
+        };
+        let shapes = [at(0.0, 1.0), at(200.0, 4.0), at(40.0, 4.0), at(100.0, 4.0)];
+        let c = Contour::default();
+        let one = |p: &Profile| contour(p, &c, &tool(), 8.0);
+        let path = in_turn(&shapes, |p| p, one).expect("toolpath");
+        // Where each begins, from its first move: each starts and ends at the clearance height.
+        let mut starts = Vec::new();
+        for w in path.moves.windows(2) {
+            if let [Move::Rapid { to: a }, Move::Rapid { to: b }] = w
+                && a[2] == 13.0
+                && b[2] == 13.0
+            {
+                starts.push(b[0]);
+            }
+        }
+        assert_eq!(starts.len(), 3, "{starts:?}");
+        assert!(starts[0] > 90.0 && starts[1] > 190.0 && starts[2] < 25.0, "40, then 100, 200, and the low one last: {starts:?}");
+        let alone: Vec<Toolpath> = shapes.iter().map(|p| one(p).expect("one")).collect();
+        assert!((path.cut_length - alone.iter().map(|p| p.cut_length).sum::<f64>()).abs() < 1e-6);
+        assert!(path.rapid_length > alone.iter().map(|p| p.rapid_length).sum::<f64>() + 200.0);
+        assert_eq!(path.passes, alone.iter().map(|p| p.passes).max().unwrap());
+        // One that can't be cut is named by where it is.
+        let e = in_turn(&[at(0.0, 1.0), at(50.0, 9.0)], |p| p, one).expect_err("above the stock").to_string();
+        assert!(e.contains("height 9.00"), "{e}");
     }
 
     #[test]
