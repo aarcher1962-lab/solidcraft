@@ -7,7 +7,8 @@ use solidcraft_engine::params::bad;
 use solidcraft_engine::{Result, Session};
 use solidcraft_feature_machining::toolpath::{self, Carving, Move};
 use solidcraft_feature_machining::{
-    Bounds, Direction, EdgeRef, FaceArea, FaceRef, Hole, KIND_IDS, Kind, Operation, Picks, Profile, Project, Run, Side, StepMode, Strategy,
+    Bounds, Direction, EdgeRef, FaceArea, FaceRef, Hole, KIND_IDS, Kind, Operation, Picks, Profile, Project, Run, Setup, Side, StepMode, Strategy,
+    turned_over,
 };
 
 use crate::{ProjectReport, geometry, parts, reply, report, store, surfacing, tools};
@@ -378,10 +379,23 @@ pub struct ToolpathReport {
     pub too_close: Option<String>,
     /// The toolpath as strokes to draw, in design coordinates.
     pub preview: Vec<Stroke>,
-    /// Every move, when asked for.
+    /// Every move, when asked for, in design coordinates too.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<Vec<Value>>")]
     pub moves: Option<Vec<Move>>,
+}
+
+/// What a setup cuts: a body (`None` for every one), turned over or not.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Cut<'a> {
+    pub body: Option<&'a str>,
+    pub flip: bool,
+}
+
+impl<'a> Cut<'a> {
+    pub fn of(setup: &'a Setup) -> Self {
+        Cut { body: setup.body.as_deref(), flip: setup.origin.flip }
+    }
 }
 
 /// Everything an operation cuts, read from the model as it is now.
@@ -404,6 +418,9 @@ pub struct AlikeParams {
     /// The faces picked: `{body, index, name?}`.
     #[schemars(with = "Vec<Value>")]
     pub faces: Vec<FaceRef>,
+    /// The setup that would cut them: one flipped over looks from below. Missing: from above.
+    #[serde(default)]
+    pub setup: Option<u32>,
 }
 
 /// What `machining.alike` returns.
@@ -423,7 +440,8 @@ pub(crate) fn alike(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(CMD, format!("one operation takes at most {} faces", most(&kind))));
     }
     kind.point_at(a.faces, Vec::new());
-    let faces = faces_cut(s, CMD, &kind, true)?;
+    let flip = store::with(s, CMD, |entry| Ok(a.setup.and_then(|id| entry.project.setup(id)).is_some_and(|x| x.origin.flip)))?;
+    let faces = faces_cut(s, CMD, &kind, true, flip)?;
     reply(CMD, AlikeReport { faces })
 }
 
@@ -432,8 +450,8 @@ fn kind_of(cmd: &str, id: &str) -> Result<Kind> {
 }
 
 /// The faces a kind cuts: the ones it is pointed at, with `alike` also those like them.
-fn faces_cut(s: &mut Session, cmd: &str, kind: &Kind, alike: bool) -> Result<Vec<FaceRef>> {
-    let faces = if alike { geometry::alike(s, cmd, kind, &kind.faces())? } else { kind.faces() };
+fn faces_cut(s: &mut Session, cmd: &str, kind: &Kind, alike: bool, flip: bool) -> Result<Vec<FaceRef>> {
+    let faces = if alike { geometry::alike(s, cmd, kind, &kind.faces(), flip)? } else { kind.faces() };
     if faces.len() > most(kind) {
         return Err(bad(cmd, format!("one operation takes at most {} faces", most(kind))));
     }
@@ -449,23 +467,24 @@ fn most(kind: &Kind) -> usize {
 }
 
 /// Reads what `kind` cuts, refusing what it can't.
-fn shapes(s: &mut Session, cmd: &str, kind: &Kind, alike: bool, body: Option<&str>) -> Result<Shapes> {
+fn shapes(s: &mut Session, cmd: &str, kind: &Kind, alike: bool, cut: Cut) -> Result<Shapes> {
+    let flip = cut.flip;
     if let Kind::Surface(x) = kind {
-        surfacing::read(s, cmd, x, body)?;
+        surfacing::read(s, cmd, x, cut)?;
         return Ok(Shapes::Surface);
     }
-    let faces = faces_cut(s, cmd, kind, alike)?;
+    let faces = faces_cut(s, cmd, kind, alike, flip)?;
     if faces.is_empty() && kind.edges().is_empty() {
         return Err(bad(cmd, "pick what this operation cuts"));
     }
     Ok(match kind {
         Kind::Surface(_) => Shapes::Surface,
-        Kind::Contour(_) | Kind::Face(_) => Shapes::Flats(faces.iter().map(|f| geometry::face_profile(s, cmd, f)).collect::<Result<Vec<_>>>()?),
+        Kind::Contour(_) | Kind::Face(_) => Shapes::Flats(faces.iter().map(|f| geometry::face_profile(s, cmd, f, flip)).collect::<Result<Vec<_>>>()?),
         Kind::Slot(_) => {
             let mut slots: Vec<Profile> = Vec::new();
             for f in &faces {
                 // Both walls of a slot that goes right through stand for the one slot.
-                let slot = geometry::slot_profile(s, cmd, f)?;
+                let slot = geometry::slot_profile(s, cmd, f, flip)?;
                 if !slots.contains(&slot) {
                     slots.push(slot);
                 }
@@ -473,25 +492,26 @@ fn shapes(s: &mut Session, cmd: &str, kind: &Kind, alike: bool, body: Option<&st
             Shapes::Flats(slots)
         }
         Kind::Pocket(_) | Kind::Adaptive(_) => {
-            Shapes::Regions(faces.iter().map(|f| geometry::face_region(s, cmd, f, true)).collect::<Result<Vec<_>>>()?)
+            Shapes::Regions(faces.iter().map(|f| geometry::face_region(s, cmd, f, true, flip)).collect::<Result<Vec<_>>>()?)
         }
-        Kind::Drill(_) | Kind::Bore(_) => Shapes::Rounds(geometry::rounds(s, cmd, &faces, true)?),
-        Kind::Thread(_) | Kind::Circular(_) => Shapes::Rounds(geometry::rounds(s, cmd, &faces, false)?),
-        Kind::Trace(_) => Shapes::Runs(geometry::runs(s, cmd, kind.edges(), &faces, false)?),
-        Kind::Chamfer(_) => Shapes::Runs(geometry::runs(s, cmd, kind.edges(), &faces, true)?),
-        Kind::Engrave(_) => Shapes::Carvings(faces.iter().map(|f| geometry::carving(s, cmd, f)).collect::<Result<Vec<_>>>()?),
+        Kind::Drill(_) | Kind::Bore(_) => Shapes::Rounds(geometry::rounds(s, cmd, &faces, true, flip)?),
+        Kind::Thread(_) | Kind::Circular(_) => Shapes::Rounds(geometry::rounds(s, cmd, &faces, false, flip)?),
+        Kind::Trace(_) => Shapes::Runs(geometry::runs(s, cmd, kind.edges(), &faces, false, flip)?),
+        Kind::Chamfer(_) => Shapes::Runs(geometry::runs(s, cmd, kind.edges(), &faces, true, flip)?),
+        Kind::Engrave(_) => Shapes::Carvings(faces.iter().map(|f| geometry::carving(s, cmd, f, flip)).collect::<Result<Vec<_>>>()?),
     })
 }
 
-/// An operation's toolpath from the model as it is now, in `stock`; `body` is the one its setup cuts.
-pub(crate) fn compute(s: &mut Session, cmd: &str, op: &Operation, stock: &Bounds, body: Option<&str>) -> Result<toolpath::Toolpath> {
+/// An operation's toolpath from the model as it is now, in `stock`, both in its setup's own
+/// coordinates; `cut` is what its setup cuts.
+pub(crate) fn compute(s: &mut Session, cmd: &str, op: &Operation, stock: &Bounds, cut: Cut) -> Result<toolpath::Toolpath> {
     if let Kind::Surface(x) = &op.kind {
-        return surfacing::compute(s, cmd, op, x, body, stock);
+        return surfacing::compute(s, cmd, op, x, cut, stock);
     }
     let top = stock.max[2];
     let tool = &op.tool;
     let holes = |rounds: Vec<(Hole, bool)>| rounds.into_iter().map(|(h, _)| h).collect::<Vec<_>>();
-    match (&op.kind, shapes(s, cmd, &op.kind, op.alike, body)?) {
+    match (&op.kind, shapes(s, cmd, &op.kind, op.alike, cut)?) {
         (Kind::Contour(c), Shapes::Flats(all)) => toolpath::in_turn(&all, |p| p, |p| toolpath::contour(p, c, tool, top)),
         (Kind::Pocket(p), Shapes::Regions(all)) => {
             toolpath::in_turn(&all, |r| &r.0, |(outer, islands)| toolpath::pocket(outer, islands, p, tool, top))
@@ -539,11 +559,11 @@ pub(crate) fn compute(s: &mut Session, cmd: &str, op: &Operation, stock: &Bounds
 
 /// The heights an operation marks the design's surface at on purpose (see [`Kind::marks`]); none
 /// when it follows the surface at any height.
-pub(crate) fn mark_levels(s: &mut Session, cmd: &str, op: &Operation) -> Result<Vec<f64>> {
+pub(crate) fn mark_levels(s: &mut Session, cmd: &str, op: &Operation, flip: bool) -> Result<Vec<f64>> {
     if matches!(op.kind, Kind::Surface(_)) {
         return Ok(Vec::new());
     }
-    Ok(match shapes(s, cmd, &op.kind, op.alike, None)? {
+    Ok(match shapes(s, cmd, &op.kind, op.alike, Cut { body: None, flip })? {
         Shapes::Runs(runs) => runs.iter().flat_map(|r| r.points.iter().map(|p| p.at[2])).collect(),
         Shapes::Carvings(c) => c.iter().map(|c| c.top).collect(),
         _ => Vec::new(),
@@ -763,8 +783,8 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> Result<Value> {
     };
     point_at(CMD, &mut kind, faces, edges)?;
     // Read it now, so what can't be cut is refused before anything is added.
-    let body = store::with(s, CMD, |entry| Ok(entry.project.setups.iter().find(|x| x.id == a.setup).and_then(|x| x.body.clone())))?;
-    shapes(s, CMD, &kind, a.alike, body.as_deref())?;
+    let (body, flip) = store::with(s, CMD, |entry| Ok(entry.project.setup(a.setup).map(|x| (x.body.clone(), x.origin.flip)).unwrap_or_default()))?;
+    shapes(s, CMD, &kind, a.alike, Cut { body: body.as_deref(), flip })?;
     let changes = Changes {
         side: a.side,
         direction: a.direction,
@@ -807,11 +827,11 @@ pub(crate) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         stepdown: e.stepdown,
     };
     // Try the changes on a copy first, so a value its kind doesn't have changes nothing.
-    let (mut kind, alike, body) = store::with(s, CMD, |entry| {
+    let (mut kind, alike, body, flip) = store::with(s, CMD, |entry| {
         entry
             .project
             .operation(e.operation)
-            .map(|(x, o)| (o.kind.clone(), o.alike, x.body.clone()))
+            .map(|(x, o)| (o.kind.clone(), o.alike, x.body.clone(), x.origin.flip))
             .ok_or_else(|| bad(CMD, format!("no operation {}", e.operation)))
     })?;
     let alike = e.alike.unwrap_or(alike);
@@ -825,7 +845,7 @@ pub(crate) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         point_at(CMD, &mut kind, faces, edges)?;
     }
     if repicked || e.alike == Some(true) {
-        shapes(s, CMD, &kind, alike, body.as_deref())?;
+        shapes(s, CMD, &kind, alike, Cut { body: body.as_deref(), flip })?;
     }
     apply(&mut kind, &changes).map_err(|err| bad(CMD, err))?;
     set_options(&mut kind, &e.options.unwrap_or_default()).map_err(|err| bad(CMD, err))?;
@@ -878,8 +898,10 @@ pub(crate) fn toolpath(s: &mut Session, p: &Value) -> Result<Value> {
     let parts = parts(s);
     let layout = parts.layout(&setup).map_err(|e| bad(CMD, format!("the setup's stock can't be placed: {e}")))?;
     let stock = surfacing::stock_for(&layout, &op, &layout.stock);
-    let path = compute(s, CMD, &op, &stock, setup.body.as_deref())?;
-    let preview = toolpath::preview(&path, 0.05).into_iter().map(|(rapid, points)| Stroke { rapid, points }).collect();
+    let path = compute(s, CMD, &op, &stock, Cut::of(&setup))?;
+    let flip = setup.origin.flip;
+    let in_design = |points: Vec<[f64; 3]>| points.into_iter().map(|p| turned_over(p, flip)).collect();
+    let preview = toolpath::preview(&path, 0.05).into_iter().map(|(rapid, points)| Stroke { rapid, points: in_design(points) }).collect();
     reply(
         CMD,
         ToolpathReport {
@@ -890,7 +912,7 @@ pub(crate) fn toolpath(s: &mut Session, p: &Value) -> Result<Value> {
             minutes: path.minutes,
             too_close: crate::post::too_close(&layout, &op, &path),
             preview,
-            moves: t.moves.then_some(path.moves),
+            moves: t.moves.then(|| path.moves.into_iter().map(|m| m.turned_over(flip)).collect()),
         },
     )
 }

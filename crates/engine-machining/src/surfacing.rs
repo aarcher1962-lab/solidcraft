@@ -9,11 +9,12 @@ use solidcraft_engine::{Result, Session};
 use solidcraft_feature_machining::array::Layout;
 use solidcraft_feature_machining::surface::{Body, MAX_TRIANGLES};
 use solidcraft_feature_machining::toolpath::{self, Flow, Toolpath};
-use solidcraft_feature_machining::{Bounds, FaceRef, Operation, Picks, Run, Strategy, Surfacing};
+use solidcraft_feature_machining::{Bounds, FaceRef, Operation, Picks, Run, Strategy, Surfacing, turned_over};
 use solidcraft_kernel::api::{MeshTolerance, Vec3};
 use solidcraft_kernel::query::{FaceSurface, Query};
 
 use crate::geometry;
+use crate::ops::Cut;
 
 /// How far the triangles may stand off the exact surface (mm); finer than a router cuts.
 const CHORD: f64 = 0.005;
@@ -34,22 +35,23 @@ pub struct Read {
 
 type Key = (u64, u64, String);
 
-struct Kept<T> {
+/// The last few answers worked out, each for one state of the design.
+pub(crate) struct Kept<T> {
     list: Mutex<VecDeque<(Key, T)>>,
     most: usize,
 }
 
 impl<T: Clone> Kept<T> {
-    fn new(most: usize) -> Self {
+    pub(crate) fn new(most: usize) -> Self {
         Self { list: Mutex::default(), most }
     }
 
-    fn get(&self, key: &Key) -> Option<T> {
+    pub(crate) fn get(&self, key: &Key) -> Option<T> {
         let list = self.list.lock().unwrap_or_else(|p| p.into_inner());
         list.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
     }
 
-    fn put(&self, key: Key, value: T) {
+    pub(crate) fn put(&self, key: Key, value: T) {
         let mut list = self.list.lock().unwrap_or_else(|p| p.into_inner());
         // An older design's are no use to anyone.
         list.retain(|(k, _)| *k != key && (k.0 != key.0 || k.1 == key.1));
@@ -96,8 +98,8 @@ fn indices(s: &mut Session, cmd: &str, name: &str, faces: &[FaceRef]) -> Result<
     faces.iter().filter(|f| f.body == name).map(find).collect()
 }
 
-/// Reads what `op` cuts of the setup's `body`.
-pub fn read(s: &mut Session, cmd: &str, op: &Surfacing, body: Option<&str>) -> Result<Read> {
+/// Reads what `op` cuts of the setup's body, as the setup sees it.
+pub fn read(s: &mut Session, cmd: &str, op: &Surfacing, Cut { body, flip }: Cut) -> Result<Read> {
     let names = names(s, cmd, body)?;
     if let Some(f) = op.faces.iter().map(|f| &f.body).chain(op.edges.iter().map(|e| &e.body)).find(|b| !names.contains(b)) {
         return Err(bad(cmd, format!("\"{f}\" isn't the body this setup cuts: pick on that one")));
@@ -108,29 +110,32 @@ pub fn read(s: &mut Session, cmd: &str, op: &Surfacing, body: Option<&str>) -> R
     for name in &names {
         picked.push(indices(s, cmd, name, confine)?);
     }
-    let key = (s.uid, s.revision, format!("{names:?} {picked:?}"));
+    let key = (s.uid, s.revision, format!("{names:?} {picked:?} {flip}"));
     let surface = match bodies().get(&key) {
         Some(b) => b,
         None => {
-            let read = Arc::new(triangles(s, cmd, &names, &picked)?);
+            let read = Arc::new(triangles(s, cmd, &names, &picked, flip)?);
             bodies().put(key, read.clone());
             read
         }
     };
-    let runs =
-        if op.edges.is_empty() && !project { Vec::new() } else { geometry::runs(s, cmd, &op.edges, if project { &op.faces } else { &[] }, false)? };
+    let runs = if op.edges.is_empty() && !project {
+        Vec::new()
+    } else {
+        geometry::runs(s, cmd, &op.edges, if project { &op.faces } else { &[] }, false, flip)?
+    };
     let mut flow = Vec::new();
     if op.strategy == Strategy::Flow {
         for (name, faces) in names.iter().zip(&picked) {
             for f in faces {
-                flow.push(flow_of(s, cmd, name, *f)?);
+                flow.push(flow_of(s, cmd, name, *f, flip)?);
             }
         }
     }
     Ok(Read { body: surface, runs, flow })
 }
 
-fn triangles(s: &mut Session, cmd: &str, names: &[String], picked: &[Vec<usize>]) -> Result<Body> {
+fn triangles(s: &mut Session, cmd: &str, names: &[String], picked: &[Vec<usize>], flip: bool) -> Result<Body> {
     let state = s.world_state()?;
     let mut out = Body::default();
     for (name, faces) in names.iter().zip(picked) {
@@ -146,7 +151,7 @@ fn triangles(s: &mut Session, cmd: &str, names: &[String], picked: &[Vec<usize>]
             }
         }
         for (t, face) in mesh.triangles.iter().zip(&mesh.tri_face) {
-            let at = |i: u32| mesh.positions.get(i as usize).map(|p| [p.x, p.y, p.z]);
+            let at = |i: u32| mesh.positions.get(i as usize).map(|p| turned_over([p.x, p.y, p.z], flip));
             let (Some(a), Some(b), Some(c)) = (at(t[0]), at(t[1]), at(t[2])) else {
                 return Err(bad(cmd, format!("the surface of \"{name}\" could not be read")));
             };
@@ -162,7 +167,7 @@ fn triangles(s: &mut Session, cmd: &str, names: &[String], picked: &[Vec<usize>]
 }
 
 /// A face's own lines, over the part of its parameters its edges span.
-fn flow_of(s: &mut Session, cmd: &str, name: &str, face: usize) -> Result<Flow> {
+fn flow_of(s: &mut Session, cmd: &str, name: &str, face: usize, flip: bool) -> Result<Flow> {
     let state = s.world_state()?;
     let body = state.body(name).ok_or_else(|| bad(cmd, format!("no body \"{name}\"")))?;
     let refuse = || bad(cmd, "a picked face has no lines of its own to follow: use Morph or Parallel there");
@@ -176,7 +181,7 @@ fn flow_of(s: &mut Session, cmd: &str, name: &str, face: usize) -> Result<Flow> 
         // A hair inside the ends, where a pointed face has no way along it.
         let share = |k: usize| 1e-4 + (1.0 - 2e-4) * k as f64 / FLOW_LINES as f64;
         let u = u0 + (u1 - u0) * share(i);
-        (0..=FLOW_LINES).map(|j| query.face_point(face, [u, v0 + (v1 - v0) * share(j)]).map(|p: Vec3| [p.x, p.y, p.z])).collect()
+        (0..=FLOW_LINES).map(|j| query.face_point(face, [u, v0 + (v1 - v0) * share(j)]).map(|p: Vec3| turned_over([p.x, p.y, p.z], flip))).collect()
     };
     let rows = (0..=FLOW_LINES).map(line).collect::<Option<Vec<_>>>().ok_or_else(refuse)?;
     Ok(Flow { rows })
@@ -201,13 +206,13 @@ pub fn stock_for(layout: &Layout, op: &Operation, whole: &Bounds) -> Bounds {
 }
 
 /// A 3D operation's toolpath, worked out once for each design, operation and stock.
-pub fn compute(s: &mut Session, cmd: &str, op: &Operation, x: &Surfacing, body: Option<&str>, stock: &Bounds) -> Result<Toolpath> {
-    let what = serde_json::to_string(&(&op.kind, &op.tool, body, stock.min, stock.max)).map_err(|e| bad(cmd, e.to_string()))?;
+pub fn compute(s: &mut Session, cmd: &str, op: &Operation, x: &Surfacing, cut: Cut, stock: &Bounds) -> Result<Toolpath> {
+    let what = serde_json::to_string(&(&op.kind, &op.tool, cut.body, cut.flip, stock.min, stock.max)).map_err(|e| bad(cmd, e.to_string()))?;
     let key = (s.uid, s.revision, what);
     if let Some(path) = paths().get(&key) {
         return Ok(path);
     }
-    let read = read(s, cmd, x, body)?;
+    let read = read(s, cmd, x, cut)?;
     let path = toolpath::surfacing(&read.body, &read.runs, &read.flow, x, &op.tool, stock).map_err(|e| bad(cmd, format!("{}: {e}", op.name)))?;
     paths().put(key, path.clone());
     Ok(path)

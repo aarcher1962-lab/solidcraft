@@ -1,5 +1,7 @@
 //! The toolpaths the view draws, and the viewport overlay: the stock box and the work zero.
 
+use solidcraft_feature_machining::turned_over;
+
 use super::*;
 
 /// Makes the toolpaths the view draws (every operation whose eye is open) and `chosen`'s, for the
@@ -115,10 +117,12 @@ pub(crate) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
     }
     let look = app.machining.look;
     // The Setup dialog's stock and zero, before OK.
-    if let Some((_, layout, origin, turn)) = dialogs::setup_preview(app) {
-        let stock = layout.stock;
-        sim::paint_box(look, &stock, painter, proj);
-        draw_zero(painter, proj, &stock, origin, turn, &t);
+    if let Some((_, layout, origin)) = dialogs::setup_preview(app) {
+        sim::paint_box(look, &layout.stock.turned_over(origin.flip), painter, proj);
+        if dialogs::picking_corner(app) {
+            corners::paint(painter, proj, &layout.stock, &origin);
+        }
+        draw_zero(painter, proj, &layout.stock, &origin, layout.part, &t);
         return;
     }
     let Some(report) = &app.machining.report else {
@@ -131,10 +135,11 @@ pub(crate) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
     };
     // The Stock page's draft while it is being typed, else the saved stock.
     let (stock, array) = drafted(app, &setup);
-    let Some(stock) = array.layout(&stock, setup.part_box).ok().map(|l| l.stock).or(setup.stock_box) else {
+    let flip = setup.origin.flip;
+    let Some(as_set_up) = setup.layout(&stock, &array).ok().map(|l| l.stock).or(setup.stock_box.map(|b| b.turned_over(flip))) else {
         return;
     };
-    let origin = Some(setup.origin.point(&stock, setup.part_box));
+    let stock = as_set_up.turned_over(flip);
     let simulated = app.machining.sim.as_ref().filter(|s| s.setup == setup.id);
     if let Some(sim) = simulated {
         sim::paint(sim, look, part_colour(app, &setup), painter, proj);
@@ -146,9 +151,7 @@ pub(crate) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
     if simulated.is_none() {
         draw_paths(app, painter, proj, &t);
     }
-    if let Some(o) = origin {
-        draw_zero(painter, proj, &stock, o, setup.origin.turn, &t);
-    }
+    draw_zero(painter, proj, &as_set_up, &setup.origin, setup.part_as_set_up(), &t);
 }
 
 /// The toolpath of every operation whose eye is open, in every setup.
@@ -170,15 +173,22 @@ fn draw_paths(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::P
     }
 }
 
-/// The work zero's axes, sized to the stock.
-fn draw_zero(painter: &egui::Painter, proj: &crate::viewport::Proj, stock: &Bounds, o: [f64; 3], turn: Turn, t: &solidcraft_theme::Tokens) {
+/// The work zero's axes, sized to the stock; `stock` and `part` are in the setup's own coordinates.
+fn draw_zero(
+    painter: &egui::Painter,
+    proj: &crate::viewport::Proj,
+    stock: &Bounds,
+    origin: &WorkOrigin,
+    part: Option<Bounds>,
+    t: &solidcraft_theme::Tokens,
+) {
+    let o = turned_over(origin.point(stock, part), origin.flip);
     let size = stock.size();
     let reach = (size[0].max(size[1]).max(size[2]) * 0.2).clamp(5.0, 100.0);
     let Some(at) = proj.on_screen_at(o) else {
         return;
     };
-    let [x, y] = turn.axes().map(|[x, y]| [x * reach, y * reach, 0.0]);
-    for (axis, colour) in [(x, t.axis_x), (y, t.axis_y), ([0.0, 0.0, reach], t.axis_z)] {
+    for (axis, colour) in origin.design_axes().map(|a| a.map(|v| v * reach)).into_iter().zip([t.axis_x, t.axis_y, t.axis_z]) {
         if let Some(tip) = proj.on_screen_at([o[0] + axis[0], o[1] + axis[1], o[2] + axis[2]]) {
             painter.line_segment([at, tip], egui::Stroke::new(2.0, colour));
         }

@@ -8,8 +8,11 @@ use serde_json::Value;
 use solidcraft_engine::params::bad;
 use solidcraft_engine::{Result, Session};
 use solidcraft_feature_machining::post::{self, PostInput, PostOperation, Program};
-use solidcraft_feature_machining::{Kind, Layout, Move, Operation, OriginCorner, OriginFrom, OriginHeight, Setup, Toolpath, Turn, WorkOrigin};
+use solidcraft_feature_machining::{
+    Kind, Layout, Move, Operation, OriginCorner, OriginFrom, OriginHeight, Setup, Toolpath, Turn, WorkOrigin, turned_over,
+};
 
+use crate::ops::Cut;
 use crate::{ops, parts, reply, store};
 
 /// Largest program written (bytes): far beyond any 2.5D job, and a bound on hostile input.
@@ -66,7 +69,7 @@ pub fn default_file(design: &Path, setup: &str) -> Option<PathBuf> {
     Some(design.with_file_name(file))
 }
 
-/// The work zero in the operator's words.
+/// The work zero in the operator's words; `at` is where it is in the design.
 fn zero_notes(origin: &WorkOrigin, at: [f64; 3]) -> Vec<String> {
     let what = if origin.from == OriginFrom::Part { "part" } else { "stock" };
     let corner = match origin.corner {
@@ -93,6 +96,9 @@ fn zero_notes(origin: &WorkOrigin, at: [f64; 3]) -> Vec<String> {
         },
         format!("Design point {} {} {}", post::number(at[0]), post::number(at[1]), post::number(at[2])),
     ];
+    if origin.flip {
+        notes.push("Part lies upside down: machine Z+ is the design's Z-".into());
+    }
     match origin.turn {
         Turn::XPlus => {}
         Turn::YPlus => notes.push("Machine X runs along the design's Y+".into()),
@@ -132,7 +138,7 @@ fn program_name(setup: &Setup) -> &str {
 /// A setup's program as the post writes it, with what it was made from.
 pub(crate) struct Posted {
     pub setup: Setup,
-    /// The stock and the parts in it (design coordinates).
+    /// The stock and the parts in it (the setup's own coordinates).
     pub layout: Layout,
     /// Why the parts are too close together, if they are.
     pub too_close: Option<String>,
@@ -189,7 +195,7 @@ pub(crate) fn program(s: &mut Session, cmd: &str, setup: u32, every_part: bool) 
     for op in &setup.operations {
         safe_z = safe_z.max(stock.max[2] + op.kind.clearance());
         let stock = crate::surfacing::stock_for(&layout, op, &block);
-        paths.push(ops::compute(s, cmd, op, &stock, setup.body.as_deref())?);
+        paths.push(ops::compute(s, cmd, op, &stock, Cut::of(&setup))?);
     }
     let too_close = setup.operations.iter().zip(&paths).find_map(|(op, path)| too_close(&layout, op, path));
     let offsets = if every_part { layout.offsets() } else { vec![[0.0; 2]] };
@@ -217,7 +223,7 @@ pub(crate) fn program(s: &mut Session, cmd: &str, setup: u32, every_part: bool) 
         copies.iter().filter_map(|(i, name, path)| Some(PostOperation { name, tool: &setup.operations.get(*i)?.tool, path })).collect();
     let design = s.path.as_deref().and_then(|d| Path::new(d).file_stem()).and_then(|n| n.to_str()).unwrap_or("unsaved design").to_string();
     let title = format!("{design}, {}", program_name(&setup));
-    let mut notes = zero_notes(&setup.origin, origin);
+    let mut notes = zero_notes(&setup.origin, turned_over(origin, setup.origin.flip));
     notes.extend(comment_lines(&setup.program.comment));
     if offsets.len() > 1 {
         let [x, y, z] = stock.size();
@@ -228,7 +234,7 @@ pub(crate) fn program(s: &mut Session, cmd: &str, setup: u32, every_part: bool) 
         title: &title,
         zero_notes: &notes,
         origin,
-        turn: setup.origin.turn,
+        turn: setup.origin.setup_turn(),
         work_offset: setup.program.work_offset,
         safe_z,
         operations: &operations,
@@ -297,9 +303,10 @@ mod tests {
         for corner in [OriginCorner::FrontLeft, OriginCorner::FrontRight, OriginCorner::BackLeft, OriginCorner::BackRight, OriginCorner::RightCentre]
         {
             for height in [OriginHeight::StockTop, OriginHeight::Middle] {
-                for note in
-                    zero_notes(&WorkOrigin { corner, height, turn: Turn::YMinus, ..WorkOrigin::default() }, [-12345.678, -12345.678, -12345.678])
-                {
+                for note in zero_notes(
+                    &WorkOrigin { corner, height, turn: Turn::YMinus, flip: true, ..WorkOrigin::default() },
+                    [-12345.678, -12345.678, -12345.678],
+                ) {
                     assert_eq!(post::comment(&note), format!("({note})"), "cut short: {note}");
                 }
             }

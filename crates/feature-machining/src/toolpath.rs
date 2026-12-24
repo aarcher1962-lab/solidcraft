@@ -1,4 +1,4 @@
-//! Toolpaths: the moves the cutter's tip makes, in design coordinates (mm, Z up). The post turns
+//! Toolpaths: the moves the cutter's tip makes, in the setup's own coordinates (mm, Z up). The post turns
 //! them into G-code in the setup's work coordinates.
 
 use cad_geom::det::{atan2, cos, hypot, sin};
@@ -60,6 +60,20 @@ pub enum Move {
 }
 
 impl Move {
+    /// The move as the design has it, for a flipped setup's toolpath (see [`crate::turned_over`]).
+    pub fn turned_over(self, flip: bool) -> Self {
+        let at = |p| crate::turned_over(p, flip);
+        match self {
+            Move::Rapid { to } => Move::Rapid { to: at(to) },
+            Move::Line { to, feed } => Move::Line { to: at(to), feed },
+            Move::Arc { to, centre: [x, y], anticlockwise, feed } => {
+                // Seen from the other side, an arc runs the other way round.
+                let [x, y, _] = at([x, y, 0.0]);
+                Move::Arc { to: at(to), centre: [x, y], anticlockwise: anticlockwise != flip, feed }
+            }
+        }
+    }
+
     /// Where the move ends.
     pub fn to(&self) -> [f64; 3] {
         match *self {

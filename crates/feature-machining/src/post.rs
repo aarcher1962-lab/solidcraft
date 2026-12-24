@@ -52,7 +52,7 @@ pub struct PostInput<'a> {
     pub title: &'a str,
     /// Lines describing the work zero, written as comments for the operator.
     pub zero_notes: &'a [String],
-    /// The work zero in design coordinates.
+    /// The work zero in the setup's own coordinates.
     pub origin: [f64; 3],
     /// The way the machine's X axis runs.
     pub turn: Turn,
@@ -71,7 +71,7 @@ pub struct Program {
     pub lines: usize,
     /// Tool changes the operator makes (pauses), not counting the first tool.
     pub tool_changes: usize,
-    /// Every motion the program makes, in design coordinates, with the index of the operation
+    /// Every motion the program makes, in the setup's own coordinates, with the index of the operation
     /// it belongs to: what the simulation replays, so it shows the program as written.
     pub moves: Vec<(usize, Move)>,
 }
@@ -110,7 +110,7 @@ struct Writer {
     /// machine zero, which the work zero says nothing about).
     at: Option<[f64; 3]>,
     feed: Option<f64>,
-    /// The operation being written, and every motion so far (design coordinates).
+    /// The operation being written, and every motion so far (the setup's own coordinates).
     operation: usize,
     moves: Vec<(usize, Move)>,
 }
@@ -143,7 +143,7 @@ impl Writer {
         self.moves.push((self.operation, motion));
     }
 
-    /// A work-coordinate point back in design coordinates.
+    /// A work-coordinate point back in the setup's own coordinates.
     fn to_design(&self, p: [f64; 3]) -> [f64; 3] {
         to_design(p, self.origin, self.turn)
     }
@@ -182,7 +182,7 @@ impl Writer {
         }
     }
 
-    /// `G2`/`G3` about `centre` (design XY), or a straight cut when the arc is doubtful.
+    /// `G2`/`G3` about `centre` (the setup's own XY), or a straight cut when the arc is doubtful.
     fn arc(&mut self, to: [f64; 3], centre: [f64; 2], anticlockwise: bool, feed: f64) {
         let design_centre = centre;
         // A quarter turn keeps the arc's sense.

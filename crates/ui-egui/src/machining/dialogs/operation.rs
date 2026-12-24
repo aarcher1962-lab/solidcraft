@@ -79,7 +79,7 @@ pub(super) fn same(a: &FaceRef, b: &FaceRef) -> bool {
 fn show_cut(app: &mut SolveApp, d: &mut OpDialog) {
     let mut faces = d.kind.faces();
     if d.alike && !faces.is_empty() {
-        match app.session.execute("machining.alike", &json!({"kind": d.kind.id(), "faces": faces})) {
+        match app.session.execute("machining.alike", &json!({"kind": d.kind.id(), "faces": faces, "setup": d.setup})) {
             Ok(reply) => faces = reply.get("faces").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or(faces),
             Err(e) => d.error = Some(plain_error(&e)),
         }

@@ -30,7 +30,9 @@ pub use operation::{
 };
 pub use profile::{Hole, Profile, Run, RunPoint, Vertex};
 pub use project::{FORMAT, MAX_SIDECAR_BYTES, ProgramOptions, Project, Setup, legacy_sidecar_path, sidecar_path};
-pub use setup::{AxisPlace, Bounds, Offsets, OriginCorner, OriginFrom, OriginHeight, Position, Side3, Stock, StockPlace, Turn, WorkOrigin, to_work};
+pub use setup::{
+    AxisPlace, Bounds, Offsets, OriginCorner, OriginFrom, OriginHeight, Position, Side3, Stock, StockPlace, Turn, WorkOrigin, to_work, turned_over,
+};
 pub use toolpath::{Move, Toolpath};
 pub use tools::{Cutting, Library, Shape, Tool, Units};
 

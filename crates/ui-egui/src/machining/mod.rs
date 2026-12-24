@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use solidcraft_feature_machining::tools::Units;
 use solidcraft_feature_machining::{
-    Array, Bounds, Direction, KIND_IDS, Kind, Layout, Offsets, Operation, ProgramOptions, Side, StepMode, Stepdown, Stock, StockPlace, Tabs, Turn,
+    Array, Bounds, Direction, KIND_IDS, Kind, Layout, Offsets, Operation, ProgramOptions, Side, StepMode, Stepdown, Stock, StockPlace, Tabs,
     WorkOrigin,
 };
 
@@ -22,6 +22,7 @@ mod body;
 mod browser;
 mod card;
 mod copies;
+mod corners;
 mod dialogs;
 mod figures;
 mod form;
@@ -357,6 +358,18 @@ struct SetupView {
     problem: Option<String>,
     #[serde(default)]
     operations: Vec<Operation>,
+}
+
+impl SetupView {
+    /// The box of the part in the setup's own coordinates.
+    fn part_as_set_up(&self) -> Option<Bounds> {
+        self.part_box.map(|p| p.turned_over(self.origin.flip))
+    }
+
+    /// The parts in `stock`, in the setup's own coordinates.
+    fn layout(&self, stock: &Stock, array: &Array) -> solidcraft_feature_machining::Result<solidcraft_feature_machining::Layout> {
+        array.layout(stock, self.part_as_set_up())
+    }
 }
 
 /// A ribbon command for Machining: runs it and opens the card on the result.

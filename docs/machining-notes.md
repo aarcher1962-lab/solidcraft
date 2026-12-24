@@ -46,15 +46,17 @@ cargo run --release -p solidcraft
 **The design**
 - Machining never changes the design, its file or its undo. The project is
   `<design>.machining.json` beside it, written after every change once the design has a file.
-- The project file is format 12. Older formats load; a newer or unreadable one is refused and never
+- The project file is format 13. Older formats load; a newer or unreadable one is refused and never
   overwritten. A new saved setting needs a default, and a new format when older builds can't read it.
 - The tool library is per user (`%LOCALAPPDATA%\SolidCraft\Machining\tools.json`, format 3). An
   operation keeps its own copy of its tool. Sizes are kept in mm whatever units show.
 - Everything goes through a command; the UI sends nothing until OK, or a finished edit.
 
 **Cutting**
-- Z is always the design's Z. Toolpaths and the simulation stay in design coordinates; only the post
-  moves to the work zero and turns the axes.
+- Toolpaths and the simulation are worked in the setup's own coordinates: the design's, or for a
+  flipped setup (Flip Z) the design turned half round X (`setup::turned_over`: x, -y, -z). What is
+  shown or picked in the view is in the design's. Only the post moves to the work zero and turns X.
+- Every read of a body goes through `engine-machining`'s `read_body` or `surfacing`, which turn it.
 - 2D cuts follow exact outlines; 3D cuts rest the cutter on the body's triangles (0.005 mm), so no
   strategy can cut into the body. Picked faces only bound where 3D passes run.
 - A move between cuts stays down only where the way is known to be clear; otherwise it lifts.
@@ -89,7 +91,8 @@ because a skill needs a row in upstream's `AGENTS.md`, which is at its size limi
 - `/machining-handoff [next]`: notes, push, and the first message for a new session.
 
 ## Not done
-- Round stock, turning, tilted or flipped setups.
+- Round stock, turning, tilted setups. A setup's stock starts whole: it doesn't know what another
+  setup (the other side) has already cut.
 - Linking has no settings; the simulation doesn't show the thread itself.
 - No real cut has been reported yet: do an air cut first.
 

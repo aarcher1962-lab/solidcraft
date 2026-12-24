@@ -12,7 +12,7 @@ use solidcraft_engine::cmd::CommandSpec;
 use solidcraft_engine::params::bad;
 use solidcraft_engine::schema::{TypedContract, output_schema_for};
 use solidcraft_engine::{Result, Session};
-use solidcraft_feature_machining::{Array, Bounds, Layout, Operation, ProgramOptions, Project, Setup, Stock, WorkOrigin};
+use solidcraft_feature_machining::{Array, Bounds, Layout, Operation, ProgramOptions, Project, Setup, Stock, WorkOrigin, turned_over};
 
 pub mod geometry;
 pub mod ops;
@@ -81,7 +81,8 @@ pub static COMMANDS: &[CommandSpec] = &[
              array? ({mode: \"single\"}, {mode: \"count\", columns, rows, spacing_x, spacing_y} that many copies along X+ and Y+, the stock \
              growing to hold them, or {mode: \"fill\", spacing_x, spacing_y} as many as a fixed stock holds; mm), \
              origin? ({from?: stock|part|design|point, corner?: front_left|front_right|back_left|back_right|centre|front_centre|back_centre|left_centre|right_centre, \
-             height?: stock_top|stock_bottom|middle, point?: [x, y, z], turn?: x_plus|y_plus|x_minus|y_minus (the design direction the machine's X runs along)}; \
+             height?: stock_top|stock_bottom|middle, point?: [x, y, z], turn?: x_plus|y_plus|x_minus|y_minus (the design direction the machine's X runs along), flip?: bool (the machine's Z+ is the design's Z-, to cut the underside: stock, \
+             copies and heights are then as the part lies upside down)}; \
              corners are as seen from the machine's front) \
              → setup, project (each setup's stock_box, layout ({columns, rows, parts, step}) and origin_point in design coordinates, or problem)",
         ),
@@ -421,7 +422,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&ALIKE_CONTRACT)
         .output(output_schema_for::<ops::AlikeReport>)
         .params(
-            "kind (an operation kind), faces ([{body, index}]) → faces: those, then what is like them on the same body, as an operation with \
+            "kind (an operation kind), faces ([{body, index}]), setup? (id: one flipped over looks from below) → faces: those, then what is like them on the same body, as an operation with \
              `alike` cuts: every flat face on the same plane, or every hole (or boss) of the same diameter; not what something stands over",
         ),
     CommandSpec::new("machining.toolpath", "Toolpath", solidcraft_engine::checked!("machining.toolpath", ops::toolpath))
@@ -456,7 +457,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<simulate::SimulateReport>)
         .params(
             "setup (id), minutes? (into the program; default the end), cells? (height-map columns, default about a million), \
-             side? (columns along the returned map's longer side, default 160, at most 1000), check? (bool), problems? (bool) → minutes, total_minutes, operation, \
+             side? (columns along the returned map's longer side, default 160, at most 1000), check? (bool), problems? (bool) → minutes, total_minutes, flipped (everything below is then in the design turned half round X: Y and Z negated), operation, \
              operation_name, position (tip), tool_radius, removed, stock_volume (mm³), stock_top, stock_bottom, \
              too_close? (why parts laid out this close would be cut into), warnings ({kind: rapid_into_stock|above_flutes, operation, at, depth, minutes, text}), warning_count, detail (mm), \
              heights ({x0, y0, cell, nx, ny, z: row by row}), check (when check: true; {class: one per heights column, \
@@ -523,7 +524,8 @@ pub struct SetupEditParams {
     /// `{name?, comment?, work_offset? (54 to 59)}`: the posted program.
     #[serde(default)]
     pub program: Option<Value>,
-    /// `{from?, corner?, height?, point?, turn?}`.
+    /// `{from?, corner?, height?, point?, turn?, flip?}`; `flip`: the machine's Z+ is the design's Z-, to
+    /// cut the part's underside (stock, copies and heights are then as the part lies upside down).
     #[serde(default)]
     pub origin: Option<Value>,
 }
@@ -555,7 +557,7 @@ pub struct SetupReport {
     /// How the stock is sized: `{mode: "model_box"}`, `{mode: "offset", x_minus, …}`, `{mode: "from_model", side, top, bottom}` or `{mode: "fixed", x, y, z, place}` (mm).
     #[schemars(with = "Value")]
     pub stock: Stock,
-    /// Where the machine is zeroed: `{corner, height}`.
+    /// Where the machine is zeroed and how its axes run: `{from, corner, height, point, turn, flip}`.
     #[schemars(with = "Value")]
     pub origin: WorkOrigin,
     /// The body whose box is the stock; `stock` is then that box as a fixed size.
@@ -583,7 +585,7 @@ pub struct SetupReport {
 pub struct LayoutReport {
     /// Along X+, the part itself first.
     pub columns: u32,
-    /// Along Y+, the part itself first.
+    /// Along Y+ (Y- in a flipped setup), the part itself first.
     pub rows: u32,
     /// Columns times rows.
     pub parts: u32,
@@ -641,9 +643,9 @@ impl Parts {
         self.by_name.get(name).copied().ok_or_else(|| format!("the design has no body called {name} that can be measured"))
     }
 
-    /// The setup's parts laid out in its stock.
+    /// The setup's parts laid out in its stock, in the setup's own coordinates.
     pub fn layout(&self, setup: &Setup) -> std::result::Result<Layout, String> {
-        let part = self.part(setup)?;
+        let part = self.part(setup)?.map(|p| p.turned_over(setup.origin.flip));
         setup.array.layout(&self.stock(setup)?, part).map_err(|e| e.to_string())
     }
 
@@ -653,7 +655,8 @@ impl Parts {
         let Some(name) = &setup.stock_body else { return Ok(setup.stock) };
         let blank = self.body(name)?;
         let part = self.part(setup)?.unwrap_or(blank);
-        Stock::around(&part, &blank).map_err(|e| e.to_string())
+        let flip = setup.origin.flip;
+        Stock::around(&part.turned_over(flip), &blank.turned_over(flip)).map_err(|e| e.to_string())
     }
 }
 
@@ -667,7 +670,9 @@ pub fn report(entry: &store::Entry, parts: &Parts) -> ProjectReport {
             let (stock_box, origin_point, layout, problem) = match parts.layout(s) {
                 Ok(l) => {
                     let layout = LayoutReport { columns: l.columns, rows: l.rows, parts: l.parts(), step: l.step() };
-                    (Some(BoxReport::from(l.stock)), Some(s.origin.point(&l.stock, l.part)), Some(layout), None)
+                    let flip = s.origin.flip;
+                    let zero = turned_over(s.origin.point(&l.stock, l.part), flip);
+                    (Some(BoxReport::from(l.stock.turned_over(flip))), Some(zero), Some(layout), None)
                 }
                 Err(e) => (None, None, None, Some(e)),
             };

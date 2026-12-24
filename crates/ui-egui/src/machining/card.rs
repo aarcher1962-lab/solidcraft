@@ -84,12 +84,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // The setup's stock and copies: the Stock page's draft while one is being typed, else saved.
     let placed = setup.as_ref().map(|s| {
         let (stock, array) = drafted(app, s);
-        (stock, array, array.layout(&stock, s.part_box))
+        (stock, array, s.layout(&stock, &array))
     });
     let layout = placed.as_ref().and_then(|(_, _, l)| l.as_ref().ok()).copied();
-    match dialogs::setup_preview(app).map(|(body, layout, ..)| (body.map(str::to_string), layout)) {
-        Some((body, layout)) => copies::update(app, ctx, Some((body.as_deref(), layout))),
-        None => copies::update(app, ctx, setup.as_ref().zip(layout).map(|(s, l)| (s.body.as_deref(), l))),
+    match dialogs::setup_preview(app).map(|(body, layout, o)| (body.map(str::to_string), layout, o.flip)) {
+        Some((body, layout, flip)) => copies::update(app, ctx, Some((body.as_deref(), layout, flip))),
+        None => copies::update(app, ctx, setup.as_ref().zip(layout).map(|(s, l)| (s.body.as_deref(), l, s.origin.flip))),
     }
     // The chosen setup's size and zero, worded with their values.
     let stock_line = layout.map(|l| {
@@ -112,7 +112,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     });
     let too_close = path.and_then(|p| p.too_close.clone());
     let picking = app.machining.body_pick.is_some();
-    let picking_point = app.machining.setup_dialog.as_ref().is_some_and(|d| d.picking);
+    let picking_point = app.machining.setup_dialog.as_ref().and_then(|d| d.picking);
     let bodies = body::bodies(app);
     let posted = app.machining.posted.clone();
     let error = app.machining.error.clone();
@@ -123,87 +123,102 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let sim_text = sim::SimTexts::new(app);
     let sim_view = app.machining.sim.as_ref();
     let look = app.machining.look;
-    let closed = ui_kit::Window::new(egui::Id::unique("sc_machining"), "list", TAB_LABEL).show_body(ctx, |ui| {
-        if picking {
-            // Nothing else is offered until the new setup has its body.
-            ui_kit::text(ui, &text.new_setup, ui_kit::Text::Heading("machining_new_setup"));
-            body_row(ui, &text, None);
-            ui_kit::text(ui, &text.pick_body, ui_kit::Text::Note("machining_pick_body"));
-            if ui_kit::button(ui, text.cancel.as_str(), ui_kit::Button::Small).clicked() {
-                actions.push(Action::CancelPick);
+    // Out of the way of the stock while the Setup dialog is up: nothing in it can be used then.
+    let aside = app.machining.setup_dialog.is_some() && picking_point.is_none();
+    let closed = !aside
+        && ui_kit::Window::new(egui::Id::unique("sc_machining"), "list", TAB_LABEL).show_body(ctx, |ui| {
+            if picking {
+                // Nothing else is offered until the new setup has its body.
+                ui_kit::text(ui, &text.new_setup, ui_kit::Text::Heading("machining_new_setup"));
+                body_row(ui, &text, None);
+                ui_kit::text(ui, &text.pick_body, ui_kit::Text::Note("machining_pick_body"));
+                if ui_kit::button(ui, text.cancel.as_str(), ui_kit::Button::Small).clicked() {
+                    actions.push(Action::CancelPick);
+                }
+                return;
             }
-            return;
-        }
-        if picking_point {
-            ui_kit::text(ui, &text.origin, ui_kit::Text::Heading("machining_pick_point"));
-            ui_kit::text(ui, &text.form.pick_note, ui_kit::Text::Note("machining_pick_point_note"));
-            if ui_kit::button(ui, text.cancel.as_str(), ui_kit::Button::Small).clicked() {
-                actions.push(Action::CancelPoint);
+            if let Some(what) = picking_point {
+                let note = if what == dialogs::Picking::Corner { &text.form.pick_corner_note } else { &text.form.pick_note };
+                ui_kit::text(ui, &text.origin, ui_kit::Text::Heading("machining_pick_point"));
+                ui_kit::text(ui, note, ui_kit::Text::Note("machining_pick_point_note"));
+                if ui_kit::button(ui, text.cancel.as_str(), ui_kit::Button::Small).clicked() {
+                    actions.push(Action::CancelPoint);
+                }
+                return;
             }
-            return;
-        }
-        let pages = [text.page_setups.as_str(), text.page_stock.as_str()];
-        let mut chosen_page = page;
-        if ui_kit::segmented(ui, &mut chosen_page, &pages, ui_kit::Segments::default()) {
-            actions.push(Action::Page(chosen_page));
-        }
-        // Above the rows, so it is seen however far they are scrolled.
-        if let Some(error) = &error {
-            ui_kit::text(ui, error, ui_kit::Text::Error("machining_error"));
-        }
-        scrolling(ui, "machining_card", |ui| {
-            if page == PAGE_STOCK {
-                match (&setup, &placed) {
-                    (Some(s), Some((stock, array, placed))) => {
-                        // Only the saved stock is a body's box: a draft is a stock of its own.
-                        let stock_body = s.stock_body.as_deref().filter(|_| *stock == s.stock);
-                        let from = BodyStock { of: s.body.as_deref(), body: stock_body, all: &bodies };
-                        tab_page(ui, PAGE_STOCK, |ui| {
-                            stock_page(ui, &text, s.id, *stock, from, *array, placed.as_ref(), stock_line.as_deref(), s.part_box, &mut actions);
-                        });
+            let pages = [text.page_setups.as_str(), text.page_stock.as_str()];
+            let mut chosen_page = page;
+            if ui_kit::segmented(ui, &mut chosen_page, &pages, ui_kit::Segments::default()) {
+                actions.push(Action::Page(chosen_page));
+            }
+            // Above the rows, so it is seen however far they are scrolled.
+            if let Some(error) = &error {
+                ui_kit::text(ui, error, ui_kit::Text::Error("machining_error"));
+            }
+            scrolling(ui, "machining_card", |ui| {
+                if page == PAGE_STOCK {
+                    match (&setup, &placed) {
+                        (Some(s), Some((stock, array, placed))) => {
+                            // Only the saved stock is a body's box: a draft is a stock of its own.
+                            let stock_body = s.stock_body.as_deref().filter(|_| *stock == s.stock);
+                            let from = BodyStock { of: s.body.as_deref(), body: stock_body, all: &bodies };
+                            tab_page(ui, PAGE_STOCK, |ui| {
+                                stock_page(
+                                    ui,
+                                    &text,
+                                    s.id,
+                                    *stock,
+                                    from,
+                                    *array,
+                                    placed.as_ref(),
+                                    stock_line.as_deref(),
+                                    s.part_as_set_up(),
+                                    &mut actions,
+                                );
+                            });
+                            if let Some(why) = &too_close {
+                                ui_kit::text(ui, why, ui_kit::Text::Error("machining_too_close"));
+                            }
+                        }
+                        _ => {
+                            let note = if all.is_empty() { &text.no_setups } else { &text.choose_setup };
+                            ui_kit::text(ui, note, ui_kit::Text::Note("machining_no_setups"));
+                        }
+                    }
+                } else {
+                    setups_page(ui, &text, &all, setup.as_ref(), op.as_ref(), dragging, &mut actions, |ui| {
+                        for line in [&stock_line, &origin_line].into_iter().flatten() {
+                            ui_kit::text(ui, line, ui_kit::Text::Note("machining_setup_line"));
+                        }
+                    });
+                    if let Some(setup) = &setup {
+                        match &summary {
+                            Some(Ok(line)) => {
+                                ui_kit::text(ui, line, ui_kit::Text::Note("machining_path_summary"));
+                            }
+                            Some(Err(why)) if error.as_ref() == Some(why) => {}
+                            Some(Err(why)) => {
+                                ui_kit::text(ui, why, ui_kit::Text::Error("machining_path_problem"));
+                            }
+                            None => {}
+                        }
                         if let Some(why) = &too_close {
                             ui_kit::text(ui, why, ui_kit::Text::Error("machining_too_close"));
                         }
-                    }
-                    _ => {
-                        let note = if all.is_empty() { &text.no_setups } else { &text.choose_setup };
-                        ui_kit::text(ui, note, ui_kit::Text::Note("machining_no_setups"));
+                        if !setup.operations.is_empty() {
+                            if ui_kit::button(ui, text.post.as_str(), ui_kit::Button::Small).clicked() {
+                                actions.push(Action::Post(setup.id));
+                            }
+                            if let Some(posted) = &posted {
+                                ui_kit::text(ui, posted, ui_kit::Text::Note("machining_posted"));
+                            }
+                        }
+                        sim::fields(ui, &sim_text, setup.id, !setup.operations.is_empty(), look, sim_view, &mut sim_actions);
                     }
                 }
-            } else {
-                setups_page(ui, &text, &all, setup.as_ref(), op.as_ref(), dragging, &mut actions, |ui| {
-                    for line in [&stock_line, &origin_line].into_iter().flatten() {
-                        ui_kit::text(ui, line, ui_kit::Text::Note("machining_setup_line"));
-                    }
-                });
-                if let Some(setup) = &setup {
-                    match &summary {
-                        Some(Ok(line)) => {
-                            ui_kit::text(ui, line, ui_kit::Text::Note("machining_path_summary"));
-                        }
-                        Some(Err(why)) if error.as_ref() == Some(why) => {}
-                        Some(Err(why)) => {
-                            ui_kit::text(ui, why, ui_kit::Text::Error("machining_path_problem"));
-                        }
-                        None => {}
-                    }
-                    if let Some(why) = &too_close {
-                        ui_kit::text(ui, why, ui_kit::Text::Error("machining_too_close"));
-                    }
-                    if !setup.operations.is_empty() {
-                        if ui_kit::button(ui, text.post.as_str(), ui_kit::Button::Small).clicked() {
-                            actions.push(Action::Post(setup.id));
-                        }
-                        if let Some(posted) = &posted {
-                            ui_kit::text(ui, posted, ui_kit::Text::Note("machining_posted"));
-                        }
-                    }
-                    sim::fields(ui, &sim_text, setup.id, !setup.operations.is_empty(), look, sim_view, &mut sim_actions);
-                }
-            }
-            ui_kit::text(ui, &kept, ui_kit::Text::Note("machining_kept"));
+                ui_kit::text(ui, &kept, ui_kit::Text::Note("machining_kept"));
+            });
         });
-    });
     sim::apply(app, sim_actions);
     for action in actions {
         match action {
@@ -254,7 +269,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             }
             Action::CancelPoint => {
                 if let Some(d) = &mut app.machining.setup_dialog {
-                    d.picking = false;
+                    d.picking = None;
                 }
             }
             Action::Page(page) => app.machining.card_tab = page,

@@ -1,7 +1,10 @@
 //! A setup's stock and work origin, and the maths that places them.
 //!
-//! Coordinates are the design's, in millimetres, with Z up: the machine's Z is the design's Z.
-//! The work origin moves the zero, and may turn X and Y a quarter turn at a time; Z stays up.
+//! Coordinates are the setup's own, in millimetres, with Z up at the machine. They are the design's,
+//! unless the setup is flipped to cut the part's underside: then the design is turned half round its
+//! X axis first ([`turned_over`]), and the machine's Z is the design's Z-. Stock, copies, toolpaths
+//! and the simulation are all worked out in the setup's own coordinates.
+//! The work origin moves the zero, and may turn X and Y a quarter turn at a time.
 
 use serde::{Deserialize, Serialize};
 
@@ -40,6 +43,15 @@ impl Bounds {
             min: [self.min[0].min(other.min[0]), self.min[1].min(other.min[1]), self.min[2].min(other.min[2])],
             max: [self.max[0].max(other.max[0]), self.max[1].max(other.max[1]), self.max[2].max(other.max[2])],
         }
+    }
+
+    /// The box as a setup sees it, or back in the design: the same box when not `flip`ped.
+    pub fn turned_over(self, flip: bool) -> Self {
+        if !flip {
+            return self;
+        }
+        let [a, b] = [turned_over(self.min, true), turned_over(self.max, true)];
+        Self { min: [a[0], b[1], b[2]], max: [b[0], a[1], a[2]] }
     }
 
     /// Its size along X, Y and Z.
@@ -356,13 +368,22 @@ pub enum Turn {
 }
 
 impl Turn {
-    /// The machine's X and Y axes in design coordinates.
+    /// The machine's X and Y axes along the X and Y it is measured in.
     pub fn axes(self) -> [[f64; 2]; 2] {
         match self {
             Turn::XPlus => [[1.0, 0.0], [0.0, 1.0]],
             Turn::YPlus => [[0.0, 1.0], [-1.0, 0.0]],
             Turn::XMinus => [[-1.0, 0.0], [0.0, -1.0]],
             Turn::YMinus => [[0.0, -1.0], [1.0, 0.0]],
+        }
+    }
+
+    /// The same design direction as a setup sees it: turned over, the design's Y runs the other way.
+    fn turned_over(self, flip: bool) -> Self {
+        match self {
+            Turn::YPlus if flip => Turn::YMinus,
+            Turn::YMinus if flip => Turn::YPlus,
+            other => other,
         }
     }
 
@@ -387,7 +408,17 @@ pub struct WorkOrigin {
     pub height: OriginHeight,
     /// The zero, in design coordinates, when it is a chosen point.
     pub point: [f64; 3],
+    /// The design direction the machine's X axis runs along.
     pub turn: Turn,
+    /// The machine's Z+ is the design's Z-: the part lies upside down, to cut its underside.
+    pub flip: bool,
+}
+
+/// A design point as a setup sees it, or back in the design: turned half round the design's X axis
+/// when `flip`ped.
+pub fn turned_over([x, y, z]: [f64; 3], flip: bool) -> [f64; 3] {
+    // From 0 rather than negated, so that 0 stays 0 and never reads -0.
+    if flip { [x, 0.0 - y, 0.0 - z] } else { [x, y, z] }
 }
 
 impl WorkOrigin {
@@ -400,14 +431,38 @@ impl WorkOrigin {
         }
     }
 
-    /// The work zero, in design coordinates, for a part in `stock`. Corners are as seen standing at
-    /// the machine's front, so they turn with its axes.
+    /// The way the machine's X axis runs in the setup's own coordinates.
+    pub fn setup_turn(&self) -> Turn {
+        self.turn.turned_over(self.flip)
+    }
+
+    /// The machine's X, Y and Z axes in the design.
+    pub fn design_axes(&self) -> [[f64; 3]; 3] {
+        let [x, y] = self.setup_turn().axes();
+        [[x[0], x[1], 0.0], [y[0], y[1], 0.0], [0.0, 0.0, 1.0]].map(|a| turned_over(a, self.flip))
+    }
+
+    /// The eight corners of `stock` (in the setup's own coordinates), each in the design with the
+    /// work origin that has its zero there.
+    pub fn stock_corners(&self, stock: &Bounds) -> [([f64; 3], WorkOrigin); 8] {
+        let corners = [OriginCorner::FrontLeft, OriginCorner::FrontRight, OriginCorner::BackLeft, OriginCorner::BackRight];
+        let at = |corner, height| {
+            let o = WorkOrigin { from: OriginFrom::Stock, corner, height, ..*self };
+            (turned_over(o.point(stock, None), self.flip), o)
+        };
+        let [a, b, c, d] = corners.map(|k| at(k, OriginHeight::StockTop));
+        let [e, f, g, h] = corners.map(|k| at(k, OriginHeight::StockBottom));
+        [a, b, c, d, e, f, g, h]
+    }
+
+    /// The work zero for a part in `stock`, all in the setup's own coordinates. Corners are as seen
+    /// standing at the machine's front, so they turn with its axes.
     pub fn point(&self, stock: &Bounds, part: Option<Bounds>) -> [f64; 3] {
         let b = match self.from {
             OriginFrom::Stock => *stock,
             OriginFrom::Part => part.unwrap_or(*stock),
             OriginFrom::Design => return [0.0; 3],
-            OriginFrom::Point => return self.point,
+            OriginFrom::Point => return turned_over(self.point, self.flip),
         };
         let (x, y) = match self.corner {
             OriginCorner::FrontLeft => (-0.5, -0.5),
@@ -420,7 +475,7 @@ impl WorkOrigin {
             OriginCorner::LeftCentre => (-0.5, 0.0),
             OriginCorner::RightCentre => (0.5, 0.0),
         };
-        let [x, y] = self.turn.to_design([x, y]);
+        let [x, y] = self.setup_turn().to_design([x, y]);
         let across = |i: usize, k: f64| match k {
             k if k < -0.25 => b.min[i],
             k if k > 0.25 => b.max[i],
@@ -435,14 +490,14 @@ impl WorkOrigin {
     }
 }
 
-/// A design point in work coordinates: what the machine reads once zeroed at `origin`, its X axis
+/// A point of the setup in work coordinates: what the machine reads once zeroed at `origin`, its X axis
 /// running along `turn`.
 pub fn to_work(p: [f64; 3], origin: [f64; 3], turn: Turn) -> [f64; 3] {
     let [x, y] = turn.to_machine([p[0] - origin[0], p[1] - origin[1]]);
     [x, y, p[2] - origin[2]]
 }
 
-/// A point in work coordinates back in design coordinates.
+/// A point in work coordinates back in the setup's own coordinates.
 pub fn to_design(p: [f64; 3], origin: [f64; 3], turn: Turn) -> [f64; 3] {
     let [x, y] = turn.to_design([p[0], p[1]]);
     [x + origin[0], y + origin[1], p[2] + origin[2]]
@@ -629,5 +684,52 @@ mod tests {
             }
         }
         assert_eq!(to_work([100.0, 60.0, 0.0], [100.0, 0.0, 0.0], Turn::YPlus), [60.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_flipped_setup_reads_the_design_from_below() {
+        let design = Bounds::new([0.0, 10.0, -5.0], [100.0, 70.0, 20.0]).expect("valid");
+        let stock = design.turned_over(true);
+        assert_eq!((stock.min, stock.max), ([0.0, -70.0, -20.0], [100.0, -10.0, 5.0]));
+        assert_eq!(stock.turned_over(true), design);
+        assert_eq!(design.turned_over(false), design);
+        for turn in [Turn::XPlus, Turn::YPlus, Turn::XMinus, Turn::YMinus] {
+            let o = WorkOrigin { turn, flip: true, ..WorkOrigin::default() };
+            // X runs where it says in the design, Z is down there, and the axes are right-handed.
+            let [x, y, z] = o.design_axes();
+            let [dx, dy] = turn.axes()[0];
+            assert_eq!((x, z), ([dx, dy, 0.0], [0.0, 0.0, -1.0]), "{turn:?}");
+            let cross = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
+            assert_eq!(cross.map(|v| v + 0.0), z, "{turn:?}");
+            // Zeroed at the front left of the top, the whole stock is at X+, Y+ and Z-.
+            let zero = o.point(&stock, None);
+            for (_, corner) in o.stock_corners(&stock) {
+                let w = to_work(corner.point(&stock, None), zero, o.setup_turn());
+                assert!(w[0] >= 0.0 && w[1] >= 0.0 && w[2] <= 0.0, "{turn:?} {w:?}");
+            }
+            assert_eq!(turned_over(zero, true)[2], -5.0, "the top is the design's underside");
+        }
+        // A chosen point is kept in the design.
+        let o = WorkOrigin { from: OriginFrom::Point, point: [1.0, 2.0, 3.0], flip: true, ..WorkOrigin::default() };
+        assert_eq!(turned_over(o.point(&stock, None), true), [1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn every_stock_corner_can_be_the_work_zero() {
+        let design = Bounds::new([0.0, 10.0, -5.0], [100.0, 70.0, 20.0]).expect("valid");
+        for flip in [false, true] {
+            for turn in [Turn::XPlus, Turn::YPlus, Turn::XMinus, Turn::YMinus] {
+                let o = WorkOrigin { from: OriginFrom::Design, turn, flip, ..WorkOrigin::default() };
+                let stock = design.turned_over(flip);
+                let mut found = o.stock_corners(&stock).map(|(at, with)| {
+                    assert_eq!(turned_over(with.point(&stock, None), flip), at);
+                    assert_eq!((with.turn, with.flip, with.from), (turn, flip, OriginFrom::Stock));
+                    at.map(|v| v as i64)
+                });
+                found.sort_unstable();
+                let want = [[0, 10, -5], [0, 10, 20], [0, 70, -5], [0, 70, 20], [100, 10, -5], [100, 10, 20], [100, 70, -5], [100, 70, 20]];
+                assert_eq!(found, want, "{turn:?} {flip}");
+            }
+        }
     }
 }

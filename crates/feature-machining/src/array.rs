@@ -23,7 +23,7 @@ pub enum Array {
     Fill { spacing_x: f64, spacing_y: f64 },
 }
 
-/// The stock and the parts in it.
+/// The stock and the parts in it, in the setup's own coordinates (see [`crate::setup`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Layout {
     /// The box of the part itself: the first column and row.

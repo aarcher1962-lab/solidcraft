@@ -3,6 +3,7 @@
 use solidcraft_feature_machining::setup::MAX_POINT;
 use solidcraft_feature_machining::{AxisPlace, OriginCorner, OriginFrom, OriginHeight, Position, ProgramOptions, Side3, Turn, WorkOrigin};
 
+use super::dialogs::Picking;
 use super::{length_row, ui_kit};
 use crate::SolveApp;
 
@@ -38,6 +39,11 @@ pub(super) struct Words {
     point: [String; 3],
     pick: String,
     pub pick_note: String,
+    pick_corner: String,
+    pick_corner_hint: String,
+    pub pick_corner_note: String,
+    flip: String,
+    flip_note: String,
     turn: String,
     turns: [String; 4],
     program: String,
@@ -96,6 +102,11 @@ impl Words {
             ],
             pick: tr!(app, "ui.machining.pick_point").to_string(),
             pick_note: tr!(app, "ui.machining.pick_point_note").to_string(),
+            pick_corner: tr!(app, "ui.machining.pick_corner").to_string(),
+            pick_corner_hint: tr!(app, "ui.machining.pick_corner_hint").to_string(),
+            pick_corner_note: tr!(app, "ui.machining.pick_corner_note").to_string(),
+            flip: tr!(app, "ui.machining.flip_z").to_string(),
+            flip_note: tr!(app, "ui.machining.flip_z_note").to_string(),
             turn: tr!(app, "ui.machining.turn").to_string(),
             turns: [
                 tr!(app, "ui.machining.turn_x_plus").to_string(),
@@ -152,8 +163,14 @@ fn choose<T: Copy + PartialEq>(ui: &mut egui::Ui, label: &str, id: &str, value: 
     }
 }
 
-/// The work zero and the machine's axes. Returns whether a point is to be picked in the design.
-pub(super) fn origin_fields(ui: &mut egui::Ui, w: &Words, o: &mut WorkOrigin, at: Option<[f64; 3]>) -> bool {
+/// The machine's axes and the work zero. Returns what is to be picked in the view, if anything is.
+pub(super) fn origin_fields(ui: &mut egui::Ui, w: &Words, o: &mut WorkOrigin, at: Option<[f64; 3]>) -> Option<Picking> {
+    // The axes first: the zero's corners are named as seen along them.
+    choose(ui, &w.turn, "machining_origin_turn", &mut o.turn, &TURNS, &w.turns);
+    ui_kit::checkbox(ui, &w.flip, &mut o.flip);
+    if o.flip {
+        ui_kit::text(ui, &w.flip_note, ui_kit::Text::Note("machining_flip_note"));
+    }
     let before = o.from;
     choose(ui, &w.from_label, "machining_origin_from", &mut o.from, &FROM, &w.from);
     if o.from == OriginFrom::Point
@@ -163,21 +180,28 @@ pub(super) fn origin_fields(ui: &mut egui::Ui, w: &Words, o: &mut WorkOrigin, at
         // A chosen point starts where the zero was, so nothing jumps.
         o.point = at;
     }
-    let mut pick = false;
+    let mut pick = None;
     match o.from {
         OriginFrom::Stock | OriginFrom::Part => {
             choose(ui, &w.corner, "machining_origin_corner", &mut o.corner, &CORNERS, &w.corners);
             choose(ui, &w.height, "machining_origin_height", &mut o.height, &HEIGHTS, &w.heights);
+            if o.from == OriginFrom::Stock {
+                if ui_kit::button(ui, w.pick_corner.as_str(), ui_kit::Button::Small).clicked() {
+                    pick = Some(Picking::Corner);
+                }
+                ui_kit::text(ui, &w.pick_corner_hint, ui_kit::Text::Note("machining_pick_corner_hint"));
+            }
         }
         OriginFrom::Point => {
             for (label, value) in w.point.iter().zip(&mut o.point) {
                 length_row(ui, label, value, -MAX_POINT..=MAX_POINT);
             }
-            pick = ui_kit::button(ui, w.pick.as_str(), ui_kit::Button::Small).clicked();
+            if ui_kit::button(ui, w.pick.as_str(), ui_kit::Button::Small).clicked() {
+                pick = Some(Picking::Point);
+            }
         }
         OriginFrom::Design => {}
     }
-    choose(ui, &w.turn, "machining_origin_turn", &mut o.turn, &TURNS, &w.turns);
     pick
 }
 

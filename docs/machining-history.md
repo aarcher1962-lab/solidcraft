@@ -181,7 +181,7 @@ changed by later ones, and paths are as they were at the time.
   - Taking one of the found faces out by hand turns it off and keeps the others.
 - **Tool units** (bite 16): a tool's `units` decides both its list and what its sizes show in. Before, every size showed in mm, so the Imperial list looked as if it held metric tools. The Tool Library has Metric (mm) / Imperial (in) buttons under the tool's type; inch sizes can be typed as fractions (1/8), feeds are in in/min. Values are still kept in mm. Library format 3: when an older library is read, a tool whose name gives its diameter takes the system the name uses ("6.35 mm …" is metric), any other without `units` gets them from its diameter, and the first starter kit's "3.175 mm" cutters are renamed "1/8 in".
 - **Finished surfaces in the part's colour**: while simulating, a floor cut down to the design, and the stretch of a wall the design has too, are drawn solid in the body's own colour. `machining.simulate`'s check gives the design's height in each column (`design`) for this.
-- **Left out**: round and tube stock (the simulation's stock is a box), turning, and setups tilted or flipped over.
+- **Left out**: round and tube stock (the simulation's stock is a box), turning, and tilted setups. (Flipped setups came later.)
 - **Amber "stock left" text** shows only once the simulation is at the end, like the amber drawing.
 - **Sidecar format 3** adds `operations` per setup. Setups and operations share one id sequence. Format 2 files load with no operations.
 - **3D operations** (bite 17, sidecar format 12: older builds can't open a project saved with it). Eighteen kinds behind one `Kind::Surface(Surfacing)`, told apart by `Strategy` (`operation/surfacing.rs`): Adaptive, Pocket, Steep and Shallow, Flat, Parallel, Scallop, Contour, Ramp, Pencil, Spiral, Radial, Morphed Spiral, Project, Blend, Morph, Flow, Geodesic, Corner. Same set as Fusion's 3D menu; how each works is our own. 3-axis only: the tool stays upright, so nothing is cut under an overhang.
@@ -200,6 +200,13 @@ changed by later ones, and paths are as they were at the time.
   - Machining now lists its own tab (ticked, can't be switched off) and the Design tabs, all off to start with. A drawing's tabs are fixed, so its + lists none.
   - An open sketch's tab shows in Machining too, as a sketch begun from a ticked Model tab must be finished there.
   - The user chose to use Design's Inspect tab as it is, added with the +, over an Inspect panel of Machining's own.
+
+- **Flip Z, stock corners, windows that move.**
+  - A flipped setup turns the design half round its X axis, so machine X stays as chosen and every strategy, check and the post work unchanged on the turned part.
+  - The Setup dialog asks for the axes first, then the zero, as the corners are named as seen along the axes.
+  - The stock's eight corners are large points while the Setup page is open; a click on one is the zero. Pick a corner puts the dialog aside to turn the view.
+  - The Setup dialog stays modal but moves by its title bar (`ui-kit`'s `ModalHost::offset`). A click outside no longer cancels it, as a near miss of a corner would lose what was typed. The card is hidden meanwhile.
+  - A zero picked in the design is kept in design coordinates, so flipping leaves it where it was.
 
 ## Bites
 1. Machining tab, card, sidecar project, New Setup. *(done)*
@@ -220,3 +227,4 @@ changed by later ones, and paths are as they were at the time.
 16. Several faces or holes in one operation, all on the same plane or of the same diameter, tools shown in their own units. *(done)*
 17. The 3D operations. *(done)*
 18. Each workspace's own tabs in the ribbon's + list. *(done)*
+19. Flip Z, the stock's corners as the work zero, dialogs dragged by the title bar. *(done)*

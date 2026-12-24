@@ -422,6 +422,13 @@ pub struct ModalHost {
 }
 
 impl ModalHost {
+    /// Shows the modal this far from the middle of the window, for one dragged by its title bar.
+    pub fn offset(mut self, offset: egui::Vec2) -> Self {
+        let area = egui::Modal::default_area(self.modal.id).fade_in(false).anchor(egui::Align2::CENTER_CENTER, offset);
+        self.modal.modal = self.modal.modal.area(area);
+        self
+    }
+
     pub fn backdrop_color(mut self, color: Color32) -> Self {
         self.modal = self.modal.backdrop_color(color);
         self

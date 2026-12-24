@@ -13,7 +13,7 @@ use serde_json::Value;
 use solidcraft_engine::params::bad;
 use solidcraft_engine::{Result, Session};
 use solidcraft_feature_machining::sim::{self, Check, Simulation, WarningKind};
-use solidcraft_feature_machining::{Bounds, Move, Tool};
+use solidcraft_feature_machining::{Bounds, Move, Tool, turned_over};
 
 use crate::post::{Posted, program};
 use crate::reply;
@@ -74,7 +74,7 @@ pub struct SimWarning {
     pub kind: String,
     /// The operation's name.
     pub operation: String,
-    /// The tip where it starts (design coordinates).
+    /// The tip where it starts (the setup's own coordinates).
     pub at: [f64; 3],
     /// The thickest material in the way, or how deep a gouge ends up (mm).
     pub depth: f64,
@@ -85,7 +85,7 @@ pub struct SimWarning {
 }
 
 /// The stock's remaining height, row by row: `ny` rows of `nx`, column centres at
-/// `x0 + (i + 0.5) * cell`, `y0 + (j + 0.5) * cell` (design coordinates).
+/// `x0 + (i + 0.5) * cell`, `y0 + (j + 0.5) * cell` (the setup's own coordinates).
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct Heights {
     pub x0: f64,
@@ -101,19 +101,22 @@ pub struct Heights {
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct SimulateReport {
     pub setup: u32,
+    /// The setup cuts the underside. Its own coordinates, which everything here is in, are then the
+    /// design's turned half round its X axis: Y and Z negated. Otherwise they are the design's.
+    pub flipped: bool,
     /// How far the replay got, and the whole program's length (minutes).
     pub minutes: f64,
     pub total_minutes: f64,
     /// The operation the cutter is in, and its name.
     pub operation: u32,
     pub operation_name: String,
-    /// The tip (design coordinates) and the cutter's radius (mm).
+    /// The tip and the cutter's radius (mm).
     pub position: [f64; 3],
     pub tool_radius: f64,
     /// Material removed so far, and the stock's whole volume (mm³).
     pub removed: f64,
     pub stock_volume: f64,
-    /// The stock's top and bottom heights (design Z).
+    /// The stock's top and bottom heights.
     pub stock_top: f64,
     pub stock_bottom: f64,
     /// Problems so far (at most 100), and how many there were.
@@ -139,6 +142,7 @@ struct Kept {
     names: Vec<String>,
     /// The body the setup cuts.
     body: Option<String>,
+    flip: bool,
     /// Why the parts of an array are too close together, if they are.
     too_close: Option<String>,
     stock: Bounds,
@@ -221,7 +225,7 @@ pub(crate) fn simulate(s: &mut Session, p: &Value) -> Result<Value> {
         let mut marks = Vec::new();
         for (i, op) in setup.operations.iter().enumerate() {
             if let Some(depth) = op.kind.marks(&op.tool) {
-                let mut levels = crate::ops::mark_levels(s, CMD, op)?;
+                let mut levels = crate::ops::mark_levels(s, CMD, op, setup.origin.flip)?;
                 levels.sort_by(f64::total_cmp);
                 levels.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
                 let moves = program.moves.iter().filter(|(at, _)| *at == i).map(|(_, m)| (0, *m)).collect();
@@ -230,7 +234,8 @@ pub(crate) fn simulate(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let sim = Simulation::new(&stock, &tools, &program.moves, cells).map_err(|e| bad(CMD, e.to_string()))?;
         let names = setup.operations.iter().map(|o| o.name.clone()).collect();
-        *guard = Some(Kept { key, names, body: setup.body.clone(), too_close, stock, sim, design: None, problems: None, marks });
+        *guard =
+            Some(Kept { key, names, body: setup.body.clone(), flip: setup.origin.flip, too_close, stock, sim, design: None, problems: None, marks });
     }
     let Some(k) = guard.as_mut() else {
         return Err(bad(CMD, "the simulation could not be kept"));
@@ -238,7 +243,7 @@ pub(crate) fn simulate(s: &mut Session, p: &Value) -> Result<Value> {
     k.sim.seek(wanted);
     if (params.check || params.problems) && k.design.as_ref().is_none_or(|(s, _)| *s != side) {
         let points = k.sim.check_points(side);
-        let mut tops = design_tops(s, CMD, &k.stock, k.body.as_deref(), &points)?;
+        let mut tops = design_tops(s, CMD, &k.stock, k.body.as_deref(), k.flip, &points)?;
         lower_marked(&mut tops, &points, &k.stock, &k.marks, cells).map_err(|e| bad(CMD, e.to_string()))?;
         k.design = Some((side, tops));
     }
@@ -257,13 +262,14 @@ pub(crate) fn simulate(s: &mut Session, p: &Value) -> Result<Value> {
     reply(CMD, report)
 }
 
-/// The design's top at each point (design X, Y): where a ray straight down from above
+/// The design's top at each point, as the setup sees it: where a ray straight down from above
 /// everything first meets `body` (or any shown body, without one), decided on exact geometry; `None` where it meets none.
-fn design_tops(s: &mut Session, cmd: &str, stock: &Bounds, body: Option<&str>, points: &[[f64; 2]]) -> Result<Vec<Option<f64>>> {
-    let above = crate::parts(s).all.map_or(stock.max[2], |m| m.max[2].max(stock.max[2])) + 1.0;
+fn design_tops(s: &mut Session, cmd: &str, stock: &Bounds, body: Option<&str>, flip: bool, points: &[[f64; 2]]) -> Result<Vec<Option<f64>>> {
+    let above = crate::parts(s).all.map_or(stock.max[2], |m| m.turned_over(flip).max[2].max(stock.max[2])) + 1.0;
     let mut tops = Vec::with_capacity(points.len());
     for batch in points.chunks(RAYS_PER_CALL) {
-        let rays: Vec<Value> = batch.iter().map(|[x, y]| serde_json::json!({"origin": [x, y, above], "dir": [0.0, 0.0, -1.0]})).collect();
+        let ray = |[x, y]: &[f64; 2]| serde_json::json!({"origin": turned_over([*x, *y, above], flip), "dir": turned_over([0.0, 0.0, -1.0], flip)});
+        let rays: Vec<Value> = batch.iter().map(ray).collect();
         let picked = s
             .execute("view.pick", &serde_json::json!({"rays": rays, "bodies": body.map(|b| [b])}))
             .map_err(|e| bad(cmd, format!("the design could not be read: {e}")))?;
@@ -271,7 +277,9 @@ fn design_tops(s: &mut Session, cmd: &str, stock: &Bounds, body: Option<&str>, p
         if hits.len() != batch.len() {
             return Err(bad(cmd, "the design could not be read"));
         }
-        tops.extend(hits.iter().map(|h| h.get("point").and_then(|p| p.get(2)).and_then(Value::as_f64).filter(|z| z.is_finite())));
+        tops.extend(hits.iter().map(|h| {
+            h.get("point").and_then(|p| p.get(2)).and_then(Value::as_f64).filter(|z| z.is_finite()).map(|z| turned_over([0.0, 0.0, z], flip)[2])
+        }));
     }
     Ok(tops)
 }
@@ -295,6 +303,7 @@ fn report(setup: u32, k: &Kept, side: usize, check: Option<sim::DesignCheck>, pr
     let size = k.stock.size();
     SimulateReport {
         setup,
+        flipped: k.flip,
         minutes: k.sim.minutes(),
         total_minutes: k.sim.total_minutes(),
         operation: u32::try_from(op).unwrap_or(u32::MAX),

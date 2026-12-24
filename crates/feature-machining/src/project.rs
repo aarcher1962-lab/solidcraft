@@ -23,8 +23,8 @@ use crate::{MachiningError, Result};
 /// program name, comment and work offset. 10: facing, slots, traces, threads, bores, circular
 /// milling, engraving and chamfers; tools say their units and shank, and can be thread mills.
 /// 11: every operation takes several faces, and can take all that are like them.
-/// 12: 3D operations.
-pub const FORMAT: u32 = 12;
+/// 12: 3D operations. 13: setups flipped over, to cut the part's underside.
+pub const FORMAT: u32 = 13;
 
 /// The largest sidecar read (bytes). Projects are small; anything bigger is not ours.
 pub const MAX_SIDECAR_BYTES: usize = 8 * 1024 * 1024;

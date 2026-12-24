@@ -72,7 +72,7 @@ pub struct Warning {
     pub kind: WarningKind,
     /// Index of the operation in the setup.
     pub operation: usize,
-    /// The tip where it starts, in design coordinates.
+    /// The tip where it starts, in the setup's own coordinates.
     pub at: [f64; 3],
     /// The thickest material in the way, or how deep a gouge ends up (mm).
     pub depth: f64,
@@ -218,7 +218,7 @@ pub struct Simulation {
 }
 
 impl Simulation {
-    /// Sets the program `moves` (operation index and motion, design coordinates, as
+    /// Sets the program `moves` (operation index and motion, the setup's own coordinates, as
     /// [`crate::post::Program::moves`]) up against `stock`, each operation cut with its tool in
     /// `tools`. `cells` is how many columns to use (0 for the default); fewer is coarser and faster.
     pub fn new(stock: &Bounds, tools: &[&Tool], moves: &[(usize, Move)], cells: usize) -> Result<Self> {
@@ -404,7 +404,7 @@ impl Simulation {
         (&self.warnings, self.warning_count)
     }
 
-    /// Where the tip is now (design coordinates), and the operation it is in.
+    /// Where the tip is now (the setup's own coordinates), and the operation it is in.
     pub fn position(&self) -> ([f64; 3], usize) {
         match self.segments.get(self.next) {
             Some(s) => (lerp(s.a, s.b, self.done), s.operation),
@@ -771,7 +771,7 @@ impl Simulation {
         out
     }
 
-    /// The height of material left at `(x, y)` (design coordinates), if it is over the stock.
+    /// The height of material left at `(x, y)` (the setup's own coordinates), if it is over the stock.
     pub fn height_at(&self, x: f64, y: f64) -> Option<f64> {
         let i = (x - self.x0) / self.cell;
         let j = (y - self.y0) / self.cell;

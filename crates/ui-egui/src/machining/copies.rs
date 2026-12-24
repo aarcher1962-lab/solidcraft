@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
 
 use cad_values::Vec3;
 use solidcraft_engine::geom::{Aabb3, Mesh};
-use solidcraft_feature_machining::{Bounds, Layout};
+use solidcraft_feature_machining::{Bounds, Layout, turned_over};
 
 use crate::SolveApp;
 use crate::gpu::{GpuScene, PaletteIndex, SceneSlot};
@@ -54,19 +54,19 @@ pub(crate) fn bounds(app: &SolveApp) -> Option<Aabb3> {
 }
 
 /// Makes the scene again when the layout, a body or its look changed. `layout` is the array
-/// showing and its body (`None` for every body).
-pub(super) fn update(app: &mut SolveApp, ctx: &egui::Context, layout: Option<(Option<&str>, Layout)>) {
+/// showing, its body (`None` for every body) and whether its setup is flipped over.
+pub(super) fn update(app: &mut SolveApp, ctx: &egui::Context, layout: Option<(Option<&str>, Layout, bool)>) {
     if app.preview.active {
         // A dialog's preview takes the place: the copies are made again once it ends.
         app.machining.copies = Copies { key: app.machining.copies.key, ..Copies::default() };
         return;
     }
-    let made = layout.filter(|(_, l)| l.parts() > 1).and_then(|(body, layout)| {
+    let made = layout.filter(|(_, l, _)| l.parts() > 1).and_then(|(body, layout, flip)| {
         let world = app.session.world_state().ok()?;
         let bodies: Vec<_> = world.bodies.iter().filter(|b| body.map_or_else(|| app.body_visible(&b.name), |name| b.name == name)).collect();
         let looks: Vec<_> = bodies.iter().map(|b| crate::viewport::body_face_rgba(app, b)).collect();
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        (app.session.uid, app.session.revision, body, layout.columns, layout.rows).hash(&mut h);
+        (app.session.uid, app.session.revision, body, layout.columns, layout.rows, flip).hash(&mut h);
         layout.step().map(f64::to_bits).hash(&mut h);
         (&looks, solidcraft_theme::is_dark()).hash(&mut h);
         for b in &bodies {
@@ -77,7 +77,7 @@ pub(super) fn update(app: &mut SolveApp, ctx: &egui::Context, layout: Option<(Op
             return Some((made_for, None));
         }
         let meshes: Vec<_> = bodies.iter().zip(looks).map(|(b, look)| (b.mesh(), look)).collect();
-        Some((made_for, Some(build(&layout, &meshes, crate::preview::colors(app).edge))))
+        Some((made_for, Some(build(&layout, flip, &meshes, crate::preview::colors(app).edge))))
     });
     let copies = &mut app.machining.copies;
     match made {
@@ -90,7 +90,12 @@ pub(super) fn update(app: &mut SolveApp, ctx: &egui::Context, layout: Option<(Op
 }
 
 /// The copies of `meshes`, each with its body's and its faces' colours, and their box.
-fn build<M: std::ops::Deref<Target = Mesh>>(layout: &Layout, meshes: &[(M, ([u8; 4], Vec<[u8; 4]>))], edge: [u8; 4]) -> (GpuScene, Aabb3) {
+fn build<M: std::ops::Deref<Target = Mesh>>(
+    layout: &Layout,
+    flip: bool,
+    meshes: &[(M, ([u8; 4], Vec<[u8; 4]>))],
+    edge: [u8; 4],
+) -> (GpuScene, Aabb3) {
     let mut scene = GpuScene::default();
     let edge = scene.color([edge[0], edge[1], edge[2], ALPHA]);
     let mut see_through = |c: &[u8; 4]| scene.color([c[0], c[1], c[2], ALPHA]);
@@ -99,9 +104,11 @@ fn build<M: std::ops::Deref<Target = Mesh>>(layout: &Layout, meshes: &[(M, ([u8;
     let each: usize = meshes.iter().map(|(m, _)| m.triangles.len()).sum();
     let mut room = MAX_TRIANGLES;
     let mut all = Aabb3::EMPTY;
+    let part = layout.part.map(|p| p.turned_over(flip));
     for by in layout.offsets().into_iter().skip(1) {
-        let by = Vec3::new(by[0], by[1], 0.0);
-        if let Some(p) = &layout.part {
+        let [x, y, _] = turned_over([by[0], by[1], 0.0], flip);
+        let by = Vec3::new(x, y, 0.0);
+        if let Some(p) = &part {
             all.add(Vec3::new(p.min[0], p.min[1], p.min[2]) + by);
             all.add(Vec3::new(p.max[0], p.max[1], p.max[2]) + by);
         }
@@ -110,7 +117,7 @@ fn build<M: std::ops::Deref<Target = Mesh>>(layout: &Layout, meshes: &[(M, ([u8;
             for ((mesh, _), (ink, faces)) in meshes.iter().zip(&inks) {
                 add_mesh(&mut scene, mesh, by, *ink, faces, edge);
             }
-        } else if let Some(p) = &layout.part {
+        } else if let Some(p) = &part {
             add_box(&mut scene, p, by, edge);
         }
     }
