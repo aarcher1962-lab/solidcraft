@@ -23,6 +23,7 @@ mod browser;
 mod card;
 mod copies;
 mod corners;
+mod cutter;
 mod dialogs;
 mod figures;
 mod form;
@@ -290,6 +291,8 @@ pub struct Machining {
     body_pick: Option<body::BodyPick>,
     /// The body the view shows alone.
     focus: body::Focus,
+    /// How far the simulated cutter has turned (radians).
+    spin: f64,
     /// The array's copies, for the view.
     copies: copies::Copies,
     /// The operation being dragged in the card's list, to change the order it runs in.

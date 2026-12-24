@@ -107,9 +107,11 @@ pub struct SimulateReport {
     /// How far the replay got, and the whole program's length (minutes).
     pub minutes: f64,
     pub total_minutes: f64,
-    /// The operation the cutter is in, and its name.
+    /// The operation the cutter is in: its place in the program, from 0, its name and its tool.
     pub operation: u32,
     pub operation_name: String,
+    #[schemars(with = "Option<Value>")]
+    pub tool: Option<Tool>,
     /// The tip and the cutter's radius (mm).
     pub position: [f64; 3],
     pub tool_radius: f64,
@@ -140,6 +142,8 @@ pub struct SimulateReport {
 struct Kept {
     key: (u64, u64, String, usize),
     names: Vec<String>,
+    /// Each operation's tool.
+    tools: Vec<Tool>,
     /// The body the setup cuts.
     body: Option<String>,
     flip: bool,
@@ -234,8 +238,20 @@ pub(crate) fn simulate(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let sim = Simulation::new(&stock, &tools, &program.moves, cells).map_err(|e| bad(CMD, e.to_string()))?;
         let names = setup.operations.iter().map(|o| o.name.clone()).collect();
-        *guard =
-            Some(Kept { key, names, body: setup.body.clone(), flip: setup.origin.flip, too_close, stock, sim, design: None, problems: None, marks });
+        let tools = setup.operations.iter().map(|o| o.tool.clone()).collect();
+        *guard = Some(Kept {
+            key,
+            names,
+            tools,
+            body: setup.body.clone(),
+            flip: setup.origin.flip,
+            too_close,
+            stock,
+            sim,
+            design: None,
+            problems: None,
+            marks,
+        });
     }
     let Some(k) = guard.as_mut() else {
         return Err(bad(CMD, "the simulation could not be kept"));
@@ -308,6 +324,7 @@ fn report(setup: u32, k: &Kept, side: usize, check: Option<sim::DesignCheck>, pr
         total_minutes: k.sim.total_minutes(),
         operation: u32::try_from(op).unwrap_or(u32::MAX),
         operation_name: name(op),
+        tool: k.tools.get(op).cloned(),
         position,
         tool_radius: k.sim.radius(op).unwrap_or(0.0),
         removed: k.sim.removed(),

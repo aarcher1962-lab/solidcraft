@@ -90,6 +90,8 @@ fn an_array_is_posted_whole_and_simulated_once() {
 
     // The simulation: the first part alone, in the stock up to its neighbours, cut as designed.
     let sim = s.execute("machining.simulate", &json!({"setup": 1, "cells": 60000, "check": true, "problems": true})).expect("simulated");
+    let first = s.execute("machining.project", &json!({})).expect("project");
+    assert_eq!(sim["tool"], setup(&json!({ "project": first }))["operations"][0]["tool"], "the view draws the operation's own tool");
     let path = s.execute("machining.toolpath", &json!({"operation": 2})).expect("path");
     assert!(sim["total_minutes"].as_f64() < all["minutes"].as_f64().map(|m| m / 3.0), "{path}");
     assert_eq!(sim["stock_volume"].as_f64().map(f64::round), Some(50.0 * 35.0 * 6.0));

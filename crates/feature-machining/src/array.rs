@@ -18,9 +18,23 @@ pub enum Array {
     #[default]
     Single,
     /// This many columns and rows; stock sized from the model grows to hold them all.
-    Count { columns: u32, rows: u32, spacing_x: f64, spacing_y: f64 },
+    Count {
+        columns: u32,
+        rows: u32,
+        spacing_x: f64,
+        spacing_y: f64,
+        /// Stock left all the way round the outside of the parts, along X and Y.
+        #[serde(default)]
+        border: f64,
+    },
     /// As many columns and rows as a stock of a fixed size holds.
-    Fill { spacing_x: f64, spacing_y: f64 },
+    Fill {
+        spacing_x: f64,
+        spacing_y: f64,
+        /// Stock left all the way round the outside of the parts: no part comes nearer the edge.
+        #[serde(default)]
+        border: f64,
+    },
 }
 
 /// The stock and the parts in it, in the setup's own coordinates (see [`crate::setup`]).
@@ -40,7 +54,15 @@ impl Array {
     pub fn spacing(&self) -> [f64; 2] {
         match *self {
             Array::Single => [0.0; 2],
-            Array::Count { spacing_x, spacing_y, .. } | Array::Fill { spacing_x, spacing_y } => [spacing_x, spacing_y],
+            Array::Count { spacing_x, spacing_y, .. } | Array::Fill { spacing_x, spacing_y, .. } => [spacing_x, spacing_y],
+        }
+    }
+
+    /// The stock left round the outside of the parts; none for a single part.
+    pub fn border(&self) -> f64 {
+        match *self {
+            Array::Single => 0.0,
+            Array::Count { border, .. } | Array::Fill { border, .. } => border,
         }
     }
 
@@ -50,6 +72,10 @@ impl Array {
             if !(gap.is_finite() && (0.0..=MAX_MARGIN).contains(&gap)) {
                 return Err(MachiningError::Invalid(format!("the {axis} spacing must be between 0 and {MAX_MARGIN} mm (got {gap})")));
             }
+        }
+        let border = self.border();
+        if !(border.is_finite() && (0.0..=MAX_MARGIN).contains(&border)) {
+            return Err(MachiningError::Invalid(format!("the stock round the edge must be between 0 and {MAX_MARGIN} mm (got {border})")));
         }
         if let Array::Count { columns, rows, .. } = *self {
             if columns == 0 || rows == 0 {
@@ -69,6 +95,7 @@ impl Array {
             return Ok(Layout { part, stock: stock.place(part)?, columns: 1, rows: 1, spacing });
         };
         let size = p.size();
+        let border = self.border();
         let (columns, rows) = match *self {
             Array::Single => (1, 1),
             Array::Count { columns, rows, .. } => (columns, rows),
@@ -79,13 +106,16 @@ impl Array {
                 stock.validate()?;
                 // Parts set in from a side of the stock leave that much less room.
                 let at = place.position();
-                let room = |size: f64, p: AxisPlace| if p.side == Side3::Centre { size } else { size - p.offset };
+                let room = |size: f64, p: AxisPlace| if p.side == Side3::Centre { size } else { size - p.offset } - 2.0 * border;
                 (fitting(room(x, at.x), size[0], spacing[0])?, fitting(room(y, at.y), size[1], spacing[1])?)
             }
         };
         check_parts(columns, rows)?;
         let across = |n: u32, axis: usize| f64::from(n - 1) * (size[axis] + spacing[axis]);
-        let all = Bounds { min: p.min, max: [p.max[0] + across(columns, 0), p.max[1] + across(rows, 1), p.max[2]] };
+        let all = Bounds {
+            min: [p.min[0] - border, p.min[1] - border, p.min[2]],
+            max: [p.max[0] + across(columns, 0) + border, p.max[1] + across(rows, 1) + border, p.max[2]],
+        };
         Ok(Layout { part, stock: stock.place(Some(all))?, columns, rows, spacing })
     }
 }
@@ -180,7 +210,7 @@ mod tests {
 
     #[test]
     fn columns_and_rows_size_the_stock() {
-        let a = Array::Count { columns: 3, rows: 2, spacing_x: 10.0, spacing_y: 5.0 };
+        let a = Array::Count { columns: 3, rows: 2, spacing_x: 10.0, spacing_y: 5.0, border: 0.0 };
         let l = a.layout(&Stock::ModelBox, Some(part())).expect("laid out");
         // 3 × 80 + 2 × 10, and 2 × 50 + 5.
         assert_eq!(l.stock.size(), [260.0, 105.0, 22.0]);
@@ -194,7 +224,7 @@ mod tests {
 
     #[test]
     fn a_fixed_stock_is_filled_with_as_many_as_fit() {
-        let a = Array::Fill { spacing_x: 10.0, spacing_y: 5.0 };
+        let a = Array::Fill { spacing_x: 10.0, spacing_y: 5.0, border: 0.0 };
         let count = |x: f64, y: f64| a.layout(&fixed(x, y), Some(part())).map(|l| (l.columns, l.rows));
         assert_eq!(count(260.0, 105.0), Ok((3, 2)), "exactly enough");
         assert_eq!(count(259.9, 159.9), Ok((2, 2)), "a hair too little for the next");
@@ -202,6 +232,29 @@ mod tests {
         assert!(count(79.0, 50.0).is_err(), "not even one");
         assert!(a.layout(&Stock::ModelBox, Some(part())).is_err(), "nothing to fill");
         assert!(count(10_000.0, 10_000.0).is_err() || count(10_000.0, 10_000.0).is_ok_and(|(c, r)| c * r <= MAX_PARTS));
+    }
+
+    #[test]
+    fn a_border_is_left_round_the_outside() {
+        let a = Array::Count { columns: 3, rows: 2, spacing_x: 10.0, spacing_y: 5.0, border: 12.0 };
+        let l = a.layout(&Stock::ModelBox, Some(part())).expect("laid out");
+        // 260 × 105 without it, and 12 more on each of the four sides; none above or below.
+        assert_eq!(l.stock, Bounds { min: [-2.0, 8.0, 0.0], max: [282.0, 137.0, 22.0] });
+        assert_eq!(l.offsets()[1], [90.0, 0.0], "the gaps between parts stay");
+        // A stock of a fixed size keeps its size: the parts keep off its edge.
+        let count = |x: f64, y: f64| {
+            let a = Array::Fill { spacing_x: 10.0, spacing_y: 5.0, border: 12.0 };
+            a.layout(&fixed(x, y), Some(part())).map(|l| (l.columns, l.rows, l.stock.min))
+        };
+        assert_eq!(count(284.0, 129.0), Ok((3, 2, [-2.0, 8.0, 0.0])), "exactly enough");
+        assert_eq!(count(283.9, 129.0).map(|c| c.0), Ok(2), "a hair too little for the next");
+        assert!(count(100.0, 100.0).is_err(), "not even one with its border");
+        for border in [-1.0, f64::NAN, f64::INFINITY, 1e300] {
+            assert!(Array::Fill { spacing_x: 0.0, spacing_y: 0.0, border }.layout(&fixed(500.0, 500.0), Some(part())).is_err());
+        }
+        // Projects saved before it have none.
+        let old: Array = serde_json::from_str(r#"{"mode": "fill", "spacing_x": 1.0, "spacing_y": 2.0}"#).expect("reads");
+        assert_eq!(old, Array::Fill { spacing_x: 1.0, spacing_y: 2.0, border: 0.0 });
     }
 
     #[test]
@@ -216,21 +269,21 @@ mod tests {
     #[test]
     fn bad_arrays_are_refused() {
         for a in [
-            Array::Count { columns: 0, rows: 1, spacing_x: 0.0, spacing_y: 0.0 },
-            Array::Count { columns: u32::MAX, rows: u32::MAX, spacing_x: 0.0, spacing_y: 0.0 },
-            Array::Count { columns: 1, rows: 1, spacing_x: -1.0, spacing_y: 0.0 },
-            Array::Fill { spacing_x: f64::NAN, spacing_y: 0.0 },
-            Array::Fill { spacing_x: 0.0, spacing_y: 1e300 },
+            Array::Count { columns: 0, rows: 1, spacing_x: 0.0, spacing_y: 0.0, border: 0.0 },
+            Array::Count { columns: u32::MAX, rows: u32::MAX, spacing_x: 0.0, spacing_y: 0.0, border: 0.0 },
+            Array::Count { columns: 1, rows: 1, spacing_x: -1.0, spacing_y: 0.0, border: 0.0 },
+            Array::Fill { spacing_x: f64::NAN, spacing_y: 0.0, border: 0.0 },
+            Array::Fill { spacing_x: 0.0, spacing_y: 1e300, border: 0.0 },
         ] {
             assert!(a.layout(&fixed(100.0, 100.0), Some(part())).is_err(), "{a:?}");
         }
         let flat = Bounds::new([0.0; 3], [0.0; 3]).expect("a point");
-        assert!(Array::Fill { spacing_x: 0.0, spacing_y: 0.0 }.layout(&fixed(100.0, 100.0), Some(flat)).is_err());
+        assert!(Array::Fill { spacing_x: 0.0, spacing_y: 0.0, border: 0.0 }.layout(&fixed(100.0, 100.0), Some(flat)).is_err());
     }
 
     #[test]
     fn the_first_block_stops_at_the_neighbours() {
-        let a = Array::Count { columns: 2, rows: 1, spacing_x: 10.0, spacing_y: 5.0 };
+        let a = Array::Count { columns: 2, rows: 1, spacing_x: 10.0, spacing_y: 5.0, border: 0.0 };
         let o = Stock::Offset(Offsets { x_minus: 3.0, x_plus: 3.0, y_minus: 3.0, y_plus: 3.0, ..Offsets::default() });
         let b = a.layout(&o, Some(part())).expect("laid out").first_block();
         assert_eq!((b.min, b.max), ([7.0, 17.0, 0.0], [100.0, 73.0, 22.0]));
@@ -243,7 +296,7 @@ mod tests {
         let moves = ring.iter().map(|[x, y]| Move::Line { to: [*x, *y, 0.0], feed: 500.0 }).collect();
         let path = Toolpath { moves, ..Toolpath::default() };
         let gap = |x: f64, y: f64| {
-            let a = Array::Count { columns: 2, rows: 2, spacing_x: x, spacing_y: y };
+            let a = Array::Count { columns: 2, rows: 2, spacing_x: x, spacing_y: y, border: 0.0 };
             a.layout(&Stock::ModelBox, Some(part())).expect("laid out").too_close(&path, 6.0)
         };
         assert_eq!(gap(6.0, 6.0), None);

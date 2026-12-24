@@ -78,8 +78,8 @@ pub static COMMANDS: &[CommandSpec] = &[
              mm past each side of it, {mode: \"from_model\", side, top, bottom, round?} the same with one margin for the four sides (round: sizes rounded up to a multiple), \
              or {mode: \"fixed\", x, y, z, place?: centre|lower_left|{at: {x?, y?, z?: {side?: low|centre|high, offset?}}}} in mm, its bottom on the bodies' bottom unless placed), \
              stock_body? (a body whose box is the stock; \"\" for none), program? ({name?, comment?, work_offset?: 54 to 59}), \
-             array? ({mode: \"single\"}, {mode: \"count\", columns, rows, spacing_x, spacing_y} that many copies along X+ and Y+, the stock \
-             growing to hold them, or {mode: \"fill\", spacing_x, spacing_y} as many as a fixed stock holds; mm), \
+             array? ({mode: \"single\"}, {mode: \"count\", columns, rows, spacing_x, spacing_y, border?} that many copies along X+ and Y+, the stock \
+             growing to hold them, or {mode: \"fill\", spacing_x, spacing_y, border?} as many as a fixed stock holds; border is stock left round the outside of them all; mm), \
              origin? ({from?: stock|part|design|point, corner?: front_left|front_right|back_left|back_right|centre|front_centre|back_centre|left_centre|right_centre, \
              height?: stock_top|stock_bottom|middle, point?: [x, y, z], turn?: x_plus|y_plus|x_minus|y_minus (the design direction the machine's X runs along), flip?: bool (the machine's Z+ is the design's Z-, to cut the underside: stock, \
              copies and heights are then as the part lies upside down)}; \
@@ -458,7 +458,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "setup (id), minutes? (into the program; default the end), cells? (height-map columns, default about a million), \
              side? (columns along the returned map's longer side, default 160, at most 1000), check? (bool), problems? (bool) → minutes, total_minutes, flipped (everything below is then in the design turned half round X: Y and Z negated), operation, \
-             operation_name, position (tip), tool_radius, removed, stock_volume (mm³), stock_top, stock_bottom, \
+             operation_name, position (tip), tool (the operation's), tool_radius, removed, stock_volume (mm³), stock_top, stock_bottom, \
              too_close? (why parts laid out this close would be cut into), warnings ({kind: rapid_into_stock|above_flutes, operation, at, depth, minutes, text}), warning_count, detail (mm), \
              heights ({x0, y0, cell, nx, ny, z: row by row}), check (when check: true; {class: one per heights column, \
              0 no part, 1 as designed, 2 gouge, 3 stock left; part_area, gouge_area, left_area (mm²), gouge_depth, left_depth, \

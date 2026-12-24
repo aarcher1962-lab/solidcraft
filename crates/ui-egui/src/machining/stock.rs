@@ -35,8 +35,8 @@ pub(super) fn stock_page(
     // Filling needs a stock of a fixed size: another kind keeps the columns and rows it filled.
     let mut send = |next: Stock, commit: bool| {
         let array = match (array, next, placed) {
-            (Array::Fill { spacing_x, spacing_y }, Stock::ModelBox | Stock::Offset(_) | Stock::FromModel { .. }, Ok(l)) => {
-                Array::Count { columns: l.columns, rows: l.rows, spacing_x, spacing_y }
+            (Array::Fill { spacing_x, spacing_y, border }, Stock::ModelBox | Stock::Offset(_) | Stock::FromModel { .. }, Ok(l)) => {
+                Array::Count { columns: l.columns, rows: l.rows, spacing_x, spacing_y, border }
             }
             (Array::Fill { .. }, Stock::ModelBox | Stock::Offset(_) | Stock::FromModel { .. }, Err(_)) => Array::Single,
             _ => array,
@@ -195,6 +195,7 @@ fn array_fields(
     if ui.radio(array == Array::Single, text.array_modes[0].as_str()).clicked() && array != Array::Single {
         send(stock, Array::Single, true);
     }
+    let mut border = array.border();
     let counting = matches!(array, Array::Count { .. });
     if ui.radio(counting, text.array_modes[1].as_str()).clicked() && !counting {
         let (columns, rows) = match (array, layout) {
@@ -207,7 +208,7 @@ fn array_fields(
             (Stock::Fixed { .. }, None) => Stock::ModelBox,
             _ => stock,
         };
-        send(stock, Array::Count { columns, rows, spacing_x, spacing_y }, true);
+        send(stock, Array::Count { columns, rows, spacing_x, spacing_y, border }, true);
     }
     if let Array::Count { mut columns, mut rows, .. } = array {
         let mut changed = (false, false);
@@ -216,10 +217,10 @@ fn array_fields(
                 let (c, commit) = ui_kit::row(ui, label, |ui| numeric::number(ui, value, 1..=MAX_PARTS, 0.05, ""));
                 changed = (changed.0 || c, changed.1 || commit);
             }
-            changed = spacing_rows(ui, text, [&mut spacing_x, &mut spacing_y], &gap, changed);
+            changed = spacing_rows(ui, text, [&mut spacing_x, &mut spacing_y, &mut border], &gap, changed);
         });
         if changed.0 || changed.1 {
-            send(stock, Array::Count { columns, rows, spacing_x, spacing_y }, changed.1);
+            send(stock, Array::Count { columns, rows, spacing_x, spacing_y, border }, changed.1);
         }
         if let Some(l) = layout {
             let [x, y, z] = l.stock.size();
@@ -231,7 +232,7 @@ fn array_fields(
     let filling = matches!(array, Array::Fill { .. });
     if ui.radio(filling, text.array_modes[2].as_str()).clicked() && !filling {
         let stock = if matches!(stock, Stock::Fixed { .. }) { stock } else { fixed_at(layout, model) };
-        send(stock, Array::Fill { spacing_x, spacing_y }, true);
+        send(stock, Array::Fill { spacing_x, spacing_y, border }, true);
     }
     if let (Array::Fill { .. }, Stock::Fixed { mut x, mut y, mut z, place }) = (array, stock) {
         let size = solidcraft_feature_machining::setup::MIN_STOCK..=solidcraft_feature_machining::setup::MAX_STOCK;
@@ -241,10 +242,10 @@ fn array_fields(
                 let (c, commit) = length_row(ui, label, value, size.clone());
                 changed = (changed.0 || c, changed.1 || commit);
             }
-            changed = spacing_rows(ui, text, [&mut spacing_x, &mut spacing_y], &gap, changed);
+            changed = spacing_rows(ui, text, [&mut spacing_x, &mut spacing_y, &mut border], &gap, changed);
         });
         if changed.0 || changed.1 {
-            send(Stock::Fixed { x, y, z, place }, Array::Fill { spacing_x, spacing_y }, changed.1);
+            send(Stock::Fixed { x, y, z, place }, Array::Fill { spacing_x, spacing_y, border }, changed.1);
         }
         if let Some(l) = layout {
             let line = text.parts_fit.replace("{count}", &l.parts().to_string());
@@ -254,11 +255,11 @@ fn array_fields(
     }
 }
 
-/// The gaps between parts; returns `changed` with theirs added (changed, and finished).
+/// The gaps between parts and the stock left round them; returns `changed` with theirs added (changed, and finished).
 fn spacing_rows(
     ui: &mut egui::Ui,
     text: &Texts,
-    spacing: [&mut f64; 2],
+    spacing: [&mut f64; 3],
     range: &std::ops::RangeInclusive<f64>,
     mut changed: (bool, bool),
 ) -> (bool, bool) {

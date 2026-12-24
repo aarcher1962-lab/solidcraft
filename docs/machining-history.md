@@ -208,6 +208,12 @@ changed by later ones, and paths are as they were at the time.
   - The Setup dialog stays modal but moves by its title bar (`ui-kit`'s `ModalHost::offset`). A click outside no longer cancels it, as a near miss of a corner would lose what was typed. The card is hidden meanwhile.
   - A zero picked in the design is kept in design coordinates, so flipping leaves it where it was.
 
+- **Browser order, tool names, a solid cutter, stock round an array.**
+  - Machining's rows come first in the Browser: below the design's, a big design pushed them out of sight.
+  - A typed tool name is kept however its field is left (Escape drops it) and goes with any other change; it used to need Enter. A new tool is called New tool, with its name selected to type over.
+  - The simulated cutter is a shaded solid from the tool's own sizes, sorted by depth and drawn between the stock behind it and in front of it. It and its arrows turn clockwise while the simulation moves, at a speed that can be followed, not the spindle's.
+  - `border` on both arrays is stock left round the outside of all the parts. Counting rows and columns, the stock grows by it; filling a fixed stock, the parts keep off the edge by it.
+
 ## Bites
 1. Machining tab, card, sidecar project, New Setup. *(done)*
 2. Setup: stock and work origin. *(done)*
@@ -228,3 +234,4 @@ changed by later ones, and paths are as they were at the time.
 17. The 3D operations. *(done)*
 18. Each workspace's own tabs in the ribbon's + list. *(done)*
 19. Flip Z, the stock's corners as the work zero, dialogs dragged by the title bar. *(done)*
+20. Machining first in the Browser, tool names that stay, a solid cutter that spins, stock round an array. *(done)*

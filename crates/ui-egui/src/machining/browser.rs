@@ -1,4 +1,4 @@
-//! Machining's rows at the bottom of the Browser, shown only in the Machining workspace: a
+//! Machining's rows at the top of the Browser, above the design's, shown only in the Machining workspace: a
 //! "Machining" heading, each setup under it and each setup's operations under the setup, in the
 //! order they run. The rows read the engine's project (kept with the design and in its sidecar
 //! file), so leaving the workspace hides them and coming back shows them again unchanged.

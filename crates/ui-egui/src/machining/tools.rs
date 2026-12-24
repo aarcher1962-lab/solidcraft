@@ -19,8 +19,10 @@ pub struct ToolsCard {
     selected: Option<u32>,
     /// A tool being changed, not yet sent.
     draft: Option<Tool>,
-    /// The name being typed, sent on Enter.
+    /// The name being typed, sent when its field is left or with any other change.
     name: Option<(u32, String)>,
+    /// A tool just made: its name is to be typed.
+    name_new: Option<u32>,
     /// The part of the tool whose row the pointer is over: bright in the picture.
     lit: Option<figures::Part>,
 }
@@ -131,7 +133,9 @@ fn run(app: &mut SolveApp, id: &str, params: &Value) {
                 card.selected = Some(tool);
             }
             card.report = Some(reply.get("library").cloned().unwrap_or(reply));
+            card.name = None;
         }
+        // A name being typed stays, to go with the next change.
         Err(e) => {
             let text = e.to_string();
             app.set_status(text.clone(), true);
@@ -142,7 +146,6 @@ fn run(app: &mut SolveApp, id: &str, params: &Value) {
         }
     }
     app.machining.tools.draft = None;
-    app.machining.tools.name = None;
 }
 
 /// `mm`-style number: up to `places` decimals, trailing zeros dropped.
@@ -160,11 +163,21 @@ fn send(tool: &Tool) -> Value {
     json!({"tool": tool.id, "changes": changes})
 }
 
+/// A new tool's name until it is given one: "New tool", numbered when that is taken.
+fn unused_name(all: &[Tool]) -> String {
+    let base = tr!("ui.machining.new_tool_name");
+    let taken = |name: &str| all.iter().any(|t| t.name == name);
+    if !taken(base) {
+        return base.to_string();
+    }
+    (2..=all.len() + 2).map(|n| format!("{base} {n}")).find(|n| !taken(n)).unwrap_or_else(|| base.to_string())
+}
+
 /// `t` with its sizes given in `units`. The tool stays the same size; a new one not changed yet
 /// becomes the usual size of that system.
 fn retagged(t: &Tool, units: Units) -> Tool {
-    let fresh = Tool { id: t.id, ..Tool::new(t.shape, t.units()) };
-    if *t == fresh { Tool { id: t.id, ..Tool::new(t.shape, units) } } else { Tool { units: Some(units), ..t.clone() } }
+    let usual = |units: Units| Tool { id: t.id, name: t.name.clone(), ..Tool::new(t.shape, units) };
+    if *t == usual(t.units()) { usual(units) } else { Tool { units: Some(units), ..t.clone() } }
 }
 
 /// Draws the tool library card while it is open.
@@ -207,6 +220,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let mut select: Option<u32> = None;
     let mut draft_changed = false;
     let mut name_typed = false;
+    let mut name_dropped = false;
+    let name_new = app.machining.tools.name_new;
     let closed = ui_kit::Window::new(egui::Id::unique("sc_machining_tools"), "library", &title).show_body(ctx, |ui| {
         // Above the rows and out of their scrolling, so the picture stays while they are read.
         let listed: Vec<&Tool>;
@@ -230,7 +245,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             }
             ui.horizontal(|ui| {
                 if ui_kit::button(ui, w.new_tool.as_str(), ui_kit::Button::Small).clicked() {
-                    action = Some(("machining.tools.add", json!({"units": units})));
+                    action = Some(("machining.tools.add", json!({"units": units, "name": unused_name(&all)})));
                 }
                 if let Some(t) = &tool
                     && ui_kit::button(ui, w.remove_tool.as_str(), ui_kit::Button::Small).clicked()
@@ -247,12 +262,21 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             let Some(t) = tool.as_mut() else {
                 return;
             };
-            let (enter, typed) = ui_kit::text_row(ui, &w.name, &mut name, "");
-            name_typed = typed;
-            if enter {
-                let mut named = t.clone();
-                named.name = name.clone();
-                action = Some(("machining.tools.edit", send(&named)));
+            let (enter, field) = ui_kit::row(ui, &w.name, |ui| ui_kit::text_field_reserving(ui, &mut name, "", 0.0));
+            name_typed = field.changed();
+            if name_new == Some(t.id) {
+                // Ready to be typed over.
+                field.request_focus();
+                ui_kit::select_all_text(ui.ctx(), field.id, &name);
+            }
+            // Left by Escape, the name stays as it was. Left any other way, it is kept.
+            name_dropped = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if !name_dropped && !name.trim().is_empty() && name.trim() != t.name {
+                // Every change below is sent with it.
+                t.name = name.trim().to_string();
+                if (enter || field.lost_focus()) && action.is_none() {
+                    action = Some(("machining.tools.edit", send(t)));
+                }
             }
             let kinds: Vec<&str> = w.kinds.iter().map(String::as_str).collect();
             let mut kind = match t.shape {
@@ -355,13 +379,30 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if name_typed && let Some(t) = &tool {
         card.name = Some((t.id, name));
     }
+    if name_dropped {
+        card.name = None;
+    }
+    card.name_new = None;
+    // Going to another tool, or away, keeps what was typed for this one.
+    let leaving = select.is_some() || closed || action.as_ref().is_some_and(|(id, _)| *id == "machining.tools.add");
+    let typed = card.draft.is_some() || card.name.is_some();
+    if leaving
+        && typed
+        && let Some(t) = &tool
+    {
+        run(app, "machining.tools.edit", &send(t));
+    }
     if let Some(id) = select {
+        let card = &mut app.machining.tools;
         card.selected = Some(id);
         card.draft = None;
         card.name = None;
     }
     if let Some((id, params)) = action {
         run(app, id, &params);
+        if id == "machining.tools.add" && app.machining.tools.error.is_none() {
+            app.machining.tools.name_new = app.machining.tools.selected;
+        }
     }
     if closed {
         app.machining.tools.open = false;

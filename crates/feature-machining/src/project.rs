@@ -23,8 +23,9 @@ use crate::{MachiningError, Result};
 /// program name, comment and work offset. 10: facing, slots, traces, threads, bores, circular
 /// milling, engraving and chamfers; tools say their units and shank, and can be thread mills.
 /// 11: every operation takes several faces, and can take all that are like them.
-/// 12: 3D operations. 13: setups flipped over, to cut the part's underside.
-pub const FORMAT: u32 = 13;
+/// 12: 3D operations. 13: setups flipped over, to cut the part's underside. 14: arrays leave stock
+/// round their outside.
+pub const FORMAT: u32 = 14;
 
 /// The largest sidecar read (bytes). Projects are small; anything bigger is not ours.
 pub const MAX_SIDECAR_BYTES: usize = 8 * 1024 * 1024;
@@ -428,12 +429,12 @@ mod tests {
     fn a_setup_keeps_its_body_and_array_and_is_named_after_the_body() {
         let mut p = Project::default();
         let id = p.add_setup(None, Some("Plate")).expect("room");
-        let array = Array::Count { columns: 3, rows: 2, spacing_x: 10.0, spacing_y: 5.0 };
+        let array = Array::Count { columns: 3, rows: 2, spacing_x: 10.0, spacing_y: 5.0, border: 0.0 };
         p.edit_setup(id, None, None, Some(array), None).expect("edited");
         let back = Project::from_json(&p.to_json().expect("writes")).expect("reads");
         assert_eq!((back.setups[0].name.as_str(), back.setups[0].body.as_deref()), ("Plate_Setup 1", Some("Plate")));
         assert_eq!(back.setups[0].array, array);
-        assert!(p.edit_setup(id, None, None, Some(Array::Fill { spacing_x: -1.0, spacing_y: 0.0 }), None).is_err());
+        assert!(p.edit_setup(id, None, None, Some(Array::Fill { spacing_x: -1.0, spacing_y: 0.0, border: 0.0 }), None).is_err());
         assert!(
             Project::from_json(r#"{"setups": [{"array": {"mode": "count", "columns": 0, "rows": 1, "spacing_x": 0, "spacing_y": 0}}]}"#).is_err()
         );

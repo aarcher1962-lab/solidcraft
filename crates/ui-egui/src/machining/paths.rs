@@ -142,7 +142,7 @@ pub(crate) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
     let stock = as_set_up.turned_over(flip);
     let simulated = app.machining.sim.as_ref().filter(|s| s.setup == setup.id);
     if let Some(sim) = simulated {
-        sim::paint(sim, look, part_colour(app, &setup), painter, proj);
+        sim::paint(sim, look, app.machining.spin, part_colour(app, &setup), painter, proj);
         sim::paint_edges(look, &stock, painter, proj);
     } else {
         sim::paint_box(look, &stock, painter, proj);

@@ -10,7 +10,7 @@
 
 use egui::{Color32, Pos2, Shape};
 use serde_json::{Value, json};
-use solidcraft_feature_machining::{Bounds, turned_over};
+use solidcraft_feature_machining::{Bounds, Tool, turned_over};
 
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::{SolveApp, ui_kit};
@@ -25,6 +25,8 @@ const PLAY_SECONDS: f64 = 30.0;
 const SPEEDS: [(f64, &str); 7] = [(0.1, "0.1×"), (0.5, "0.5×"), (1.0, "1×"), (1.5, "1.5×"), (2.0, "2×"), (5.0, "5×"), (10.0, "10×")];
 /// How many times faster than Play the two shuttle directions run.
 const SHUTTLE: f64 = 3.0;
+/// How fast the drawn cutter turns while it moves (radians a second): slow enough to follow.
+const SPIN: f64 = 5.0;
 /// How near (points) the pointer must be to a problem's tick to land on it.
 const TICK_REACH: f32 = 5.0;
 /// How opaque a translucent stock is, and the marks on it (gouges, stock left).
@@ -82,8 +84,9 @@ pub(super) struct SimView {
     minutes: f64,
     total: f64,
     operation: String,
+    /// The tool it uses.
+    tool: Option<Tool>,
     position: [f64; 3],
-    radius: f64,
     removed: f64,
     warnings: Vec<String>,
     warning_count: usize,
@@ -206,6 +209,7 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let speed = SPEEDS.get(app.machining.look.speed).map_or(1.0, |(x, _)| *x);
     let dt = f64::from(ctx.input(|i| i.stable_dt)).clamp(0.0, 0.1);
+    app.machining.spin = (app.machining.spin + dt * SPIN) % std::f64::consts::TAU;
     let next = (minutes + dt * total / PLAY_SECONDS * speed * motion.rate()).clamp(0.0, total);
     run(app, setup, Some(next));
     if let Some(sim) = app.machining.sim.as_mut() {
@@ -270,8 +274,8 @@ fn read(setup: u32, design: (u64, u64), motion: Motion, r: &Value) -> Option<Sim
         minutes: num(&r["minutes"])?,
         total: num(&r["total_minutes"])?,
         operation: r["operation_name"].as_str().unwrap_or_default().to_string(),
+        tool: serde_json::from_value(r["tool"].clone()).ok(),
         position: point(&r["position"])?,
-        radius: num(&r["tool_radius"]).unwrap_or(0.0),
         removed: num(&r["removed"]).unwrap_or(0.0),
         warnings,
         warning_count: r["warning_count"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or(0),
@@ -512,7 +516,7 @@ pub(super) fn apply(app: &mut SolveApp, actions: Vec<SimAction>) {
 }
 
 /// `a` with a share `k` of `b` in it.
-fn mix(a: Color32, b: Color32, k: f32) -> Color32 {
+pub(super) fn mix(a: Color32, b: Color32, k: f32) -> Color32 {
     let m = |x: u8, y: u8| (f32::from(x) * (1.0 - k) + f32::from(y) * k) as u8;
     Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
 }
@@ -527,7 +531,7 @@ fn shaded(c: Color32, n: [f64; 3], back: [f64; 3], alpha: u8) -> Color32 {
 
 /// The view, for points in the design or in a flipped setup's own coordinates.
 #[derive(Clone, Copy)]
-struct View<'a> {
+pub(super) struct View<'a> {
     proj: &'a crate::viewport::Proj,
     flip: bool,
 }
@@ -547,10 +551,49 @@ impl View<'_> {
         let e = self.proj.cam.eye();
         turned_over([e.x, e.y, e.z], self.flip)
     }
+
+    /// The directions to the right, up, and to the eye.
+    pub(super) fn axes(self) -> ([f64; 3], [f64; 3], [f64; 3]) {
+        let (r, u, _) = self.proj.cam.basis();
+        (turned_over([r.x, r.y, r.z], self.flip), turned_over([u.x, u.y, u.z], self.flip), self.back())
+    }
+
+    /// The way from `p` to the eye, of any length.
+    pub(super) fn to_eye(self, p: [f64; 3]) -> [f64; 3] {
+        if self.proj.cam.fov > 0.0 {
+            let e = self.eye();
+            [e[0] - p[0], e[1] - p[1], e[2] - p[2]]
+        } else {
+            self.back()
+        }
+    }
+
+    /// Greater for a point nearer the eye.
+    pub(super) fn nearness(self, p: [f64; 3]) -> f64 {
+        if self.proj.cam.fov > 0.0 {
+            let [x, y, z] = self.to_eye(p);
+            -(x * x + y * y + z * z)
+        } else {
+            let b = self.back();
+            p[0] * b[0] + p[1] * b[1] + p[2] * b[2]
+        }
+    }
+
+    /// Screen points to a mm at `p`; 0 behind the eye.
+    pub(super) fn scale(self, p: [f64; 3]) -> f64 {
+        let (r, ..) = self.axes();
+        let beside = [p[0] + r[0], p[1] + r[1], p[2] + r[2]];
+        self.on_screen_at(p).zip(self.on_screen_at(beside)).map_or(0.0, |(a, b)| f64::from(a.distance(b)))
+    }
 }
 
 /// Adds the face with these corners to `mesh`; one with a corner behind the eye is left out.
 fn add_face(mesh: &mut egui::Mesh, proj: View<'_>, corners: [[f64; 3]; 4], colour: Color32) {
+    add_shaded(mesh, proj, corners, [colour; 4]);
+}
+
+/// [`add_face`] with a colour for each corner.
+pub(super) fn add_shaded(mesh: &mut egui::Mesh, proj: View<'_>, corners: [[f64; 3]; 4], colours: [Color32; 4]) {
     let mut on_screen = [Pos2::ZERO; 4];
     for (out, c) in on_screen.iter_mut().zip(corners) {
         match proj.on_screen_at(c) {
@@ -559,7 +602,7 @@ fn add_face(mesh: &mut egui::Mesh, proj: View<'_>, corners: [[f64; 3]; 4], colou
         }
     }
     let base = mesh.vertices.len() as u32;
-    for p in on_screen {
+    for (p, colour) in on_screen.into_iter().zip(colours) {
         mesh.colored_vertex(p, colour);
     }
     mesh.add_triangle(base, base + 1, base + 2);
@@ -618,18 +661,21 @@ pub(super) fn paint_edges(look: Look, stock: &Bounds, painter: &egui::Painter, p
 }
 
 /// Draws the stock as cut so far (when [`Look`] shows it), the finished surfaces in the colour
-/// `part`, the cutter, and where each problem was.
-pub(super) fn paint(sim: &SimView, look: Look, part: Color32, painter: &egui::Painter, proj: &crate::viewport::Proj) {
+/// `part`, the cutter turned by `spin`, and where each problem was.
+pub(super) fn paint(sim: &SimView, look: Look, spin: f64, part: Color32, painter: &egui::Painter, proj: &crate::viewport::Proj) {
     let view = View { proj, flip: sim.flipped };
-    if look.show_stock {
-        paint_stock(sim, look, part, painter, view);
+    let (behind, in_front) = if look.show_stock { stock_meshes(sim, look, part, view) } else { Default::default() };
+    painter.add(Shape::mesh(behind));
+    if let Some(tool) = &sim.tool {
+        painter.add(Shape::mesh(super::cutter::mesh(tool, sim.position, spin, sim.top, view)));
     }
-    paint_cutter(sim, painter, view);
+    painter.add(Shape::mesh(in_front));
+    paint_problems(sim, painter, view);
 }
 
 /// The stock as cut so far. Columns are drawn farthest first, so nearer ones cover them (a height
-/// map needs no depth buffer).
-fn paint_stock(sim: &SimView, look: Look, part: Color32, painter: &egui::Painter, view: View<'_>) {
+/// map needs no depth buffer). Two parts: what the cutter covers, and what covers the cutter.
+fn stock_meshes(sim: &SimView, look: Look, part: Color32, view: View<'_>) -> (egui::Mesh, egui::Mesh) {
     let t = solidcraft_theme::Tokens::get();
     let m = &sim.map;
     let back = view.back();
@@ -646,8 +692,7 @@ fn paint_stock(sim: &SimView, look: Look, part: Color32, painter: &egui::Painter
     // The design's height in a column; the stock's bottom where there is no part.
     let design = |i: usize, j: usize| sim.check.as_ref().and_then(|c| c.design.get(j * m.nx + i).copied().flatten()).unwrap_or(sim.bottom);
     let height = |i: usize, j: usize| m.z.get(j * m.nx + i).copied().filter(|z| z.is_finite()).map_or(sim.bottom, f64::from);
-    let mut mesh = egui::Mesh::default();
-    let mut quad = |corners: [[f64; 3]; 4], colour: Color32| add_face(&mut mesh, view, corners, colour);
+    let (mut behind, mut in_front) = (egui::Mesh::default(), egui::Mesh::default());
     // The design's lowest and highest in a column and those round it: the stock's edge and the
     // design's can fall a column apart, most of all along a curve.
     let near = |i: usize, j: usize| {
@@ -699,8 +744,22 @@ fn paint_stock(sim: &SimView, look: Look, part: Color32, painter: &egui::Painter
     // Which of a column's sides face the eye: towards +X (and +Y) or away.
     let plus_x = |i: usize| if perspective { ex > i as f64 } else { back[0] > 0.0 };
     let plus_y = |j: usize| if perspective { ey > j as f64 } else { back[1] > 0.0 };
+    // Towards the eye from the cutter, seen from above; a column nearer the eye than the cutter's
+    // own footprint covers it. From below, all of the stock does.
+    let radius = sim.tool.as_ref().map_or(0.0, |t| t.diameter / 2.0);
+    let [tx, ty, tz] = sim.position;
+    let [bx, by, bz] = view.to_eye([tx, ty, tz]);
+    let level = cad_geom::det::hypot(bx, by);
+    let from_below = if perspective { eye[2] < sim.bottom } else { bz < 0.0 };
+    let covers = |i: usize, j: usize| {
+        let (x, y) = (m.x0 + (i as f64 + 0.5) * m.cell - tx, m.y0 + (j as f64 + 0.5) * m.cell - ty);
+        let (along, aside) = ((x * bx + y * by) / level.max(1e-9), (x * by - y * bx) / level.max(1e-9));
+        from_below || (level > 1e-6 && along > cad_geom::det::sqrt((radius * radius - aside * aside).max(0.0)))
+    };
     for (i, j) in order {
         let h = height(i, j);
+        let mesh = if covers(i, j) { &mut in_front } else { &mut behind };
+        let mut quad = |corners: [[f64; 3]; 4], colour: Color32| add_face(mesh, view, corners, colour);
         let (xa, ya) = (m.x0 + i as f64 * m.cell, m.y0 + j as f64 * m.cell);
         let (xb, yb) = (xa + m.cell, ya + m.cell);
         // The sides that face the eye, down to the neighbour (or the stock bottom).
@@ -730,34 +789,12 @@ fn paint_stock(sim: &SimView, look: Look, part: Color32, painter: &egui::Painter
         };
         quad([[xa, ya, h], [xb, ya, h], [xb, yb, h], [xa, yb, h]], shade(colour, [0.0, 0.0, 1.0], alpha));
     }
-    painter.add(Shape::mesh(mesh));
+    (behind, in_front)
 }
 
-/// The cutter (its outline at the tip and a little above, joined at the sides) and a cross where
-/// the tip was at each problem so far.
-fn paint_cutter(sim: &SimView, painter: &egui::Painter, proj: View<'_>) {
+/// A cross where the tip was at each problem so far.
+fn paint_problems(sim: &SimView, painter: &egui::Painter, proj: View<'_>) {
     let t = solidcraft_theme::Tokens::get();
-    let [x, y, z] = sim.position;
-    let r = sim.radius.max(0.1);
-    let stroke = egui::Stroke::new(1.5, t.accent);
-    let ring = |z: f64| -> Vec<Pos2> {
-        (0..=32)
-            .filter_map(|k| {
-                let a = std::f64::consts::TAU * f64::from(k) / 32.0;
-                let (s, c) = (cad_geom::det::sin(a), cad_geom::det::cos(a));
-                proj.on_screen_at([x + r * c, y + r * s, z])
-            })
-            .collect()
-    };
-    let above = z + 4.0 * r;
-    painter.add(Shape::line(ring(z), stroke));
-    painter.add(Shape::line(ring(above), stroke));
-    for (dx, dy) in [(r, 0.0), (-r, 0.0), (0.0, r), (0.0, -r)] {
-        if let (Some(a), Some(b)) = (proj.on_screen_at([x + dx, y + dy, z]), proj.on_screen_at([x + dx, y + dy, above])) {
-            painter.line_segment([a, b], stroke);
-        }
-    }
-    // Each problem: a cross where the tip was.
     let cross = egui::Stroke::new(2.0, t.error);
     for (_, at, _) in sim.problems.iter().filter(|(minutes, ..)| *minutes <= sim.minutes + 1e-6) {
         if let Some(p) = proj.on_screen_at(*at) {

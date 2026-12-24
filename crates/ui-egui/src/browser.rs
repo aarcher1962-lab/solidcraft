@@ -2261,13 +2261,14 @@ fn rows_scrolling(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Actions, shr
             }
             crate::render_workspace::scene::output(app, rows);
         } else {
-            component_rows(app, rows, 0, 0, acts, &mut cache);
-            // Machining (fork-only): its setups and operations, last, in its workspace alone.
+            // Machining (fork-only): its setups and operations, in its workspace alone. First, as
+            // the rows of a big design would push them out of sight.
             if !app.tree.search.on()
                 && let Some(menu) = crate::machining::browser_rows(app, rows)
             {
                 acts.menu = Some(menu);
             }
+            component_rows(app, rows, 0, 0, acts, &mut cache);
         }
     });
     crate::panel_runtime::report_content_extent(ui, top, output.content_height, true);

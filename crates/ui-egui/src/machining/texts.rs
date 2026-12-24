@@ -79,7 +79,7 @@ pub(super) struct Texts {
     pub(super) array_modes: [String; 3],
     pub(super) columns: String,
     pub(super) rows: String,
-    pub(super) spacing: [String; 2],
+    pub(super) spacing: [String; 3],
     pub(super) stock_dims: [String; 3],
     pub(super) stock_needed: String,
     pub(super) parts_fit: String,
@@ -192,7 +192,11 @@ impl Texts {
             ],
             columns: tr!(app, "ui.machining.array_columns").to_string(),
             rows: tr!(app, "ui.machining.array_rows").to_string(),
-            spacing: [tr!(app, "ui.machining.spacing_x").to_string(), tr!(app, "ui.machining.spacing_y").to_string()],
+            spacing: [
+                tr!(app, "ui.machining.spacing_x").to_string(),
+                tr!(app, "ui.machining.spacing_y").to_string(),
+                tr!(app, "ui.machining.array_border").to_string(),
+            ],
             stock_dims: [
                 tr!(app, "ui.machining.stock_x").to_string(),
                 tr!(app, "ui.machining.stock_y").to_string(),
