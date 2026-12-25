@@ -115,6 +115,9 @@ pub struct Setup {
     pub origin: WorkOrigin,
     /// What the posted program is called and where it runs.
     pub program: ProgramOptions,
+    /// The view leaves out its stock and toolpaths. It still cuts, posts and simulates.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
     /// Its operations, in cutting order.
     pub operations: Vec<Operation>,
 }
@@ -262,6 +265,12 @@ impl Project {
     pub fn set_program(&mut self, id: u32, program: ProgramOptions) -> Result<()> {
         program.validate()?;
         self.setup_mut(id)?.program = program.clean();
+        Ok(())
+    }
+
+    /// Shows or hides a setup in the view.
+    pub fn show_setup(&mut self, id: u32, visible: bool) -> Result<()> {
+        self.setup_mut(id)?.hidden = !visible;
         Ok(())
     }
 

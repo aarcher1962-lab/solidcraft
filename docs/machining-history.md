@@ -228,6 +228,12 @@ changed by later ones, and paths are as they were at the time.
   - The dialog now opens on the operation's copy, listed as "(as saved)" when the library's differs. Going to the other units and back returns to it. Any tool picked from the library is sent.
   - The card shows why the chosen operation can't be cut only while that is so; it was kept until the next command.
 
+- **Setups and tools in the Browser.**
+  - A setup's eye (`Setup.hidden`) leaves out its stock, zero, array copies and toolpaths. The body stays, and the setup still cuts, posts and simulates. Older builds ignore the setting, so the format stays 16.
+  - Under each operation is its tool. Edit there opens the tool card on the operation's own copy (`machining.operation.edit`'s `tool_changes`); the library and other operations keep theirs.
+  - While the pointer is over a setup's row the view shows that setup alone: its body, copies, stock and toolpaths. A click makes it the setup worked on. Its toolpaths are drawn on every part of its array, but facing the whole stock only once, as it is cut.
+  - Past 200,000 points the copies' toolpaths are drawn coarser; the first part's never are.
+
 ## Bites
 1. Machining tab, card, sidecar project, New Setup. *(done)*
 2. Setup: stock and work origin. *(done)*
@@ -251,3 +257,4 @@ changed by later ones, and paths are as they were at the time.
 20. Machining first in the Browser, tool names that stay, a solid cutter that spins, stock round an array. *(done)*
 21. Triangular holding tabs. *(done)*
 22. Holding tabs placed by clicking, and an operation keeps its own tool. *(done)*
+23. Setups shown and hidden, tools and hover in the Browser. *(done)*

@@ -2,6 +2,7 @@
 //! The library itself is the engine's (`machining.tools.*`), kept per user.
 
 use serde_json::{Value, json};
+use solidcraft_feature_machining::Operation;
 use solidcraft_feature_machining::tools::{Shape, Tool, Units};
 
 use super::{figures, numeric};
@@ -14,6 +15,8 @@ const KINDS: [&str; 5] = ["flat_end_mill", "ball_end_mill", "v_bit", "drill", "t
 #[derive(Default)]
 pub struct ToolsCard {
     open: bool,
+    /// The operation whose own copy of its tool the card edits, instead of the library.
+    of: Option<u32>,
     report: Option<Value>,
     error: Option<String>,
     selected: Option<u32>,
@@ -120,11 +123,55 @@ pub(super) fn library_tools(app: &mut SolveApp) -> Vec<Tool> {
 
 /// The ribbon's Tool Library: opens the card.
 pub(crate) fn start(app: &mut SolveApp) {
+    close_own(app);
     app.machining.tools.open = true;
     run(app, "machining.tools.list", &json!({}));
 }
 
+/// Opens the card on the tool of `operation` alone. An operation cuts with a copy of its tool, so
+/// changing it leaves the library and the other operations as they are.
+pub(super) fn open_own(app: &mut SolveApp, operation: u32) {
+    app.machining.op_dialog = None;
+    app.machining.setup_dialog = None;
+    let card = &mut app.machining.tools;
+    (card.open, card.of) = (true, Some(operation));
+    (card.draft, card.name, card.name_new, card.error) = (None, None, None, None);
+}
+
+/// Closes the card if it is on an operation's tool.
+pub(super) fn close_own(app: &mut SolveApp) {
+    let card = &mut app.machining.tools;
+    if card.of.take().is_some() {
+        card.open = false;
+        (card.draft, card.name, card.error) = (None, None, None);
+    }
+}
+
+/// The operation `id`, as last reported.
+fn operation(app: &SolveApp, id: u32) -> Option<Operation> {
+    super::setups(app.machining.report.as_ref()?).into_iter().flat_map(|s| s.operations).find(|o| o.id == id)
+}
+
+/// Sends a change of the operation's own tool.
+fn change_own(app: &mut SolveApp, operation: u32, params: &Value) {
+    let changes = params.get("changes").cloned().unwrap_or_default();
+    let done = super::dialogs::try_run(app, "machining.operation.edit", &json!({"operation": operation, "tool_changes": changes}));
+    let card = &mut app.machining.tools;
+    card.draft = None;
+    match done {
+        Ok(_) => (card.error, card.name) = (None, None),
+        Err(e) => {
+            card.error = Some(e.clone());
+            app.set_status(e, true);
+        }
+    }
+}
+
 fn run(app: &mut SolveApp, id: &str, params: &Value) {
+    if let Some(operation) = app.machining.tools.of {
+        change_own(app, operation, params);
+        return;
+    }
     match app.session.execute(id, params) {
         Ok(reply) => {
             let card = &mut app.machining.tools;
@@ -186,9 +233,16 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     let report = app.machining.tools.report.clone().unwrap_or(Value::Null);
-    let mut all = tools(&report);
+    let of = app.machining.tools.of.map(|id| operation(app, id));
+    if matches!(of, Some(None)) {
+        // The operation is gone.
+        close_own(app);
+        return;
+    }
+    let of = of.flatten();
+    let mut all = of.as_ref().map_or_else(|| tools(&report), |o| vec![o.tool.clone()]);
     all.sort_by(Tool::list_order);
-    let selected = app.machining.tools.selected;
+    let selected = of.as_ref().map(|o| o.tool.id).or(app.machining.tools.selected);
     let chosen = all.iter().find(|t| Some(t.id) == selected);
     // The system listed: the chosen tool's, else the one last picked.
     let mut units = chosen.map(Tool::units).or(app.machining.units).or_else(|| all.first().map(Tool::units)).unwrap_or(Units::Metric);
@@ -205,7 +259,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         .map(|(_, n)| n)
         .or_else(|| tool.as_ref().map(|t| t.name.clone()))
         .unwrap_or_default();
-    let kept = report.get("path").and_then(Value::as_str).map(|p| tr!(app, "ui.machining.kept_in", file = p).to_string());
+    let kept = report.get("path").filter(|_| of.is_none()).and_then(Value::as_str).map(|p| tr!(app, "ui.machining.kept_in", file = p).to_string());
     let summary = tool.as_ref().map(|t| match t.units() {
         Units::Metric => tr!(app, "ui.machining.tool_summary", load = &short(t.chip_load(), 4), step = &short(t.stepover_mm(), 2)).to_string(),
         Units::Imperial => {
@@ -214,7 +268,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
     });
     let w = Words::new(app);
-    let title = tr!(app, "cmd.machining.tools.list").to_string();
+    let title = match &of {
+        Some(o) => tr!(app, "ui.machining.tool_of", operation = &o.name).to_string(),
+        None => tr!(app, "cmd.machining.tools.list").to_string(),
+    };
     let error = app.machining.tools.error.clone();
     let mut action: Option<(&'static str, Value)> = None;
     let mut select: Option<u32> = None;
@@ -225,7 +282,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let closed = ui_kit::Window::new(egui::Id::unique("sc_machining_tools"), "library", &title).show_body(ctx, |ui| {
         // Above the rows and out of their scrolling, so the picture stays while they are read.
         let listed: Vec<&Tool>;
-        if units_row(ui, &mut units) {
+        if of.is_some() {
+            ui_kit::text(ui, tr!("ui.machining.tool_of_note"), ui_kit::Text::Note("machining_tool_of_note"));
+            listed = Vec::new();
+        } else if units_row(ui, &mut units) {
             listed = all.iter().filter(|t| t.units() == units).collect();
             select = tool.as_ref().and_then(|t| t.nearest(listed.iter().copied())).or(listed.first().copied()).map(|t| t.id).or(Some(0));
         } else {
@@ -233,7 +293,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
         if let Some(t) = &tool {
             let mut index = listed.iter().position(|x| x.id == t.id).unwrap_or(usize::MAX);
-            if tool_row(ui, &w.tool, "machining_tool", &mut index, &listed) {
+            if of.is_none() && tool_row(ui, &w.tool, "machining_tool", &mut index, &listed) {
                 select = listed.get(index).map(|t| t.id).or(select);
             }
             figures::tool(ui, t, lit);
@@ -243,16 +303,19 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 let none = if all.is_empty() { w.no_tools.as_str() } else { tr!("ui.machining.no_tools_in_units") };
                 ui_kit::text(ui, none, ui_kit::Text::Note("machining_no_tools"));
             }
-            ui.horizontal(|ui| {
-                if ui_kit::button(ui, w.new_tool.as_str(), ui_kit::Button::Small).clicked() {
-                    action = Some(("machining.tools.add", json!({"units": units, "name": unused_name(&all)})));
-                }
-                if let Some(t) = &tool
-                    && ui_kit::button(ui, w.remove_tool.as_str(), ui_kit::Button::Small).clicked()
-                {
-                    action = Some(("machining.tools.remove", json!({"tool": t.id})));
-                }
-            });
+            // An operation always has its one tool.
+            if of.is_none() {
+                ui.horizontal(|ui| {
+                    if ui_kit::button(ui, w.new_tool.as_str(), ui_kit::Button::Small).clicked() {
+                        action = Some(("machining.tools.add", json!({"units": units, "name": unused_name(&all)})));
+                    }
+                    if let Some(t) = &tool
+                        && ui_kit::button(ui, w.remove_tool.as_str(), ui_kit::Button::Small).clicked()
+                    {
+                        action = Some(("machining.tools.remove", json!({"tool": t.id})));
+                    }
+                });
+            }
             if let Some(error) = &error {
                 ui_kit::text(ui, error, ui_kit::Text::Error("machining_tool_error"));
             }
@@ -367,7 +430,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             }
         });
     });
-    app.machining.units = Some(units);
+    if of.is_none() {
+        app.machining.units = Some(units);
+    }
     if now_lit != lit {
         ctx.request_repaint();
     }
@@ -406,6 +471,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     if closed {
         app.machining.tools.open = false;
+        app.machining.tools.of = None;
         app.machining.tools.draft = None;
         app.machining.tools.name = None;
     }

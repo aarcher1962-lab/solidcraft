@@ -187,6 +187,10 @@ fn only_what_a_toolpath_is_made_from_makes_it_again() {
     assert!(wanted_paths(&report("a", true, 1), None).is_empty(), "a closed eye draws nothing");
     assert_eq!(wanted_paths(&report("b", true, 1), Some(2)), shown, "the chosen one is still summed up");
     assert_ne!(wanted_paths(&report("a", false, 3), None), shown);
+    let mut setup_hidden = report("a", false, 1);
+    setup_hidden["setups"][0]["hidden"] = json!(true);
+    assert!(wanted_paths(&setup_hidden, None).is_empty(), "so does its setup's");
+    assert_eq!(wanted_paths(&setup_hidden, Some(2)), shown);
     assert!(wanted_paths(&Value::Null, Some(2)).is_empty());
 }
 

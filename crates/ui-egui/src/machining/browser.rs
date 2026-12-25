@@ -4,14 +4,16 @@
 //! file), so leaving the workspace hides them and coming back shows them again unchanged.
 //!
 //! Dragging an operation up or down its setup's rows changes the order it runs in, as in the card.
-//! Each operation's eye shows or hides its toolpath in the view, as a body's does the body.
-//! Right-clicking a setup or an operation opens its menu ([`menu_items`], run by [`run_menu`]).
+//! Under each operation is the tool it cuts with.
+//! Each operation's eye shows or hides its toolpath in the view, as a body's does the body, and a
+//! setup's its stock and all its toolpaths. While the pointer is over a setup, the view shows it.
+//! Right-clicking a setup, an operation or its tool opens its menu ([`menu_items`], run by [`run_menu`]).
 
 use egui::Pos2;
 use serde_json::{Value, json};
 use solidcraft_feature_machining::{Kind, Strategy};
 
-use super::{SetupView, dialogs, refresh, setups, sim};
+use super::{SetupView, dialogs, refresh, setups, sim, tools};
 use crate::SolveApp;
 use crate::browser::{Row, Spec, is_open, node_row, toggle};
 use crate::context_menu::Target;
@@ -31,6 +33,8 @@ const SIMULATE_SETUP: &str = "ui.machiningSimulateSetup";
 const DELETE_SETUP: &str = "ui.machiningDeleteSetup";
 const EDIT_OPERATION: &str = "ui.machiningEditOperation";
 const SHOW_OPERATION: &str = "ui.machiningShowOperation";
+const SHOW_SETUP: &str = "ui.machiningShowSetup";
+const EDIT_TOOL: &str = "ui.machiningEditTool";
 const DELETE_OPERATION: &str = "ui.machiningDeleteOperation";
 
 /// The icon of an operation's row: its ribbon command's.
@@ -103,7 +107,17 @@ pub(crate) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>) -> Option<(Pos2, Tar
         let r = node_row(
             rows,
             Spec { key: &key, ..Default::default() },
-            Row { depth: 1, fold, icon: "list", label: &setup.name, name: true, selected: chosen_setup == Some(setup.id), ..Default::default() },
+            Row {
+                depth: 1,
+                fold,
+                eye: Some(!setup.hidden),
+                icon: "list",
+                label: &setup.name,
+                name: true,
+                selected: chosen_setup == Some(setup.id),
+                dim: setup.hidden,
+                ..Default::default()
+            },
         );
         if r.fold {
             toggle(app, &key, true);
@@ -117,6 +131,12 @@ pub(crate) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>) -> Option<(Pos2, Tar
         if let Some(p) = r.secondary {
             menu = Some((p, Target::MachiningSetup { id: setup.id }));
         }
+        if r.eye {
+            super::show_setup(app, setup.id, setup.hidden);
+        }
+        if r.hovered {
+            app.machining.hovering = Some(setup.id);
+        }
         if !open {
             continue;
         }
@@ -128,22 +148,28 @@ pub(crate) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>) -> Option<(Pos2, Tar
             let label = format!("{}. {}", n + 1, op.name);
             let selected = chosen_setup == Some(setup.id) && chosen_op == Some(op.id);
             // An open eye with nothing to draw says why.
-            let problem = app.machining.path_of(op.id).filter(|_| !op.hidden).and_then(|p| p.summary.as_ref().err().cloned());
+            let hidden = setup.hidden.then(|| tr!(app, "ui.machining.setup_hidden").to_string()).filter(|_| !op.hidden);
+            let tool_open = is_open(app, &key, true);
+            let problem = app.machining.path_of(op.id).filter(|_| !op.hidden).and_then(|p| p.summary.as_ref().err().cloned()).or(hidden);
             let r = node_row(
                 rows,
                 Spec { key: &key, drag: Some(DRAG), ..Default::default() },
                 Row {
                     depth: 2,
+                    fold: Some(tool_open),
                     eye: Some(!op.hidden),
                     eye_note: problem.as_deref(),
                     icon: kind_icon(&op.kind),
                     label: &label,
                     name: true,
                     selected,
-                    dim: op.hidden,
+                    dim: op.hidden || setup.hidden,
                     ..Default::default()
                 },
             );
+            if r.fold {
+                toggle(app, &key, true);
+            }
             if r.eye {
                 super::show_path(app, op.id, op.hidden);
             }
@@ -163,6 +189,25 @@ pub(crate) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>) -> Option<(Pos2, Tar
             released |= app.machining.row_dragging == Some(op.id) && r.resp.as_ref().is_some_and(egui::Response::drag_stopped);
             if let Some(rect) = r.rect {
                 shown.push((n, rect));
+            }
+            if !tool_open {
+                continue;
+            }
+            let key = format!("machining:tool:{}", op.id);
+            let r = node_row(
+                rows,
+                Spec { key: &key, ..Default::default() },
+                Row { depth: 3, icon: "library", label: &op.tool.name, name: true, dim: op.hidden || setup.hidden, ..Default::default() },
+            );
+            if r.clicked || r.double {
+                select_setup(app, setup.id);
+                app.machining.operation = Some(op.id);
+            }
+            if r.double {
+                tools::open_own(app, op.id);
+            }
+            if let Some(p) = r.secondary {
+                menu = Some((p, Target::MachiningTool { operation: op.id }));
             }
         }
         let Some(moving) = app.machining.row_dragging else { continue };
@@ -214,6 +259,7 @@ pub(crate) fn menu_items(app: &SolveApp, target: &Target) -> Vec<Item> {
                 Item::action(EDIT_SETUP, tr!(app, "ui.machining.menu_edit_setup"), "edit").with(p.clone()),
                 Item::action(NEW_OPERATION, tr!(app, "cmd.machining.operation.add"), "new").with(p.clone()),
                 Item::action(SIMULATE_SETUP, tr!(app, "ui.machining.menu_simulate_setup"), "play").with(p.clone()),
+                Item::action(SHOW_SETUP, tr!(app, "ui.machining.menu_show_setup"), "eye").with(p.clone()),
                 Item::sep(),
                 Item::action(DELETE_SETUP, tr!(app, "ui.machining.menu_delete_setup"), "delete").with(p),
             ]
@@ -227,6 +273,9 @@ pub(crate) fn menu_items(app: &SolveApp, target: &Target) -> Vec<Item> {
                 Item::action(DELETE_OPERATION, tr!(app, "ui.machining.menu_delete_operation"), "delete").with(p),
             ]
         }
+        Target::MachiningTool { operation } => {
+            vec![Item::action(EDIT_TOOL, tr!(app, "ui.machining.menu_edit_tool"), "edit").with(json!({"operation": operation}))]
+        }
         _ => Vec::new(),
     }
 }
@@ -236,7 +285,7 @@ pub(crate) fn menu_valid(app: &SolveApp, target: &Target) -> bool {
     let all = setups(app.machining.report.as_ref().unwrap_or(&Value::Null));
     match target {
         Target::MachiningSetup { id } => all.iter().any(|s| s.id == *id),
-        Target::MachiningOperation { id } => all.iter().any(|s| s.operations.iter().any(|o| o.id == *id)),
+        Target::MachiningOperation { id } | Target::MachiningTool { operation: id } => all.iter().any(|s| s.operations.iter().any(|o| o.id == *id)),
         _ => false,
     }
 }
@@ -284,6 +333,22 @@ pub(crate) fn run_menu(app: &mut SolveApp, item: &Item, p: &Value) -> bool {
                 && let Some(op) = current(app).into_iter().flat_map(|s| s.operations).find(|o| o.id == id)
             {
                 super::show_path(app, id, op.hidden);
+            }
+        }
+        SHOW_SETUP => {
+            if let Some(id) = number("setup")
+                && let Some(setup) = current(app).into_iter().find(|s| s.id == id)
+            {
+                super::show_setup(app, id, setup.hidden);
+            }
+        }
+        EDIT_TOOL => {
+            if let Some(id) = number("operation")
+                && let Some(setup) = current(app).into_iter().find(|s| s.operations.iter().any(|o| o.id == id))
+            {
+                select_setup(app, setup.id);
+                app.machining.operation = Some(id);
+                tools::open_own(app, id);
             }
         }
         DELETE_OPERATION => {

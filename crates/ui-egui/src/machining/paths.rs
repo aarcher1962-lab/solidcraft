@@ -43,11 +43,12 @@ pub(super) fn wanted_paths(report: &Value, chosen: Option<u32>) -> Vec<(u32, Str
     };
     let mut wanted = Vec::new();
     for setup in list(report, "setups") {
-        let placed = without(&setup, &["operations", "name"]);
+        let placed = without(&setup, &["operations", "name", "hidden"]);
+        let setup_hidden = setup.get("hidden").and_then(Value::as_bool).unwrap_or(false);
         for op in list(&setup, "operations") {
             let Some(id) = op.get("id").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()) else { continue };
             let hidden = op.get("hidden").and_then(Value::as_bool).unwrap_or(false);
-            if !hidden || chosen == Some(id) {
+            if !(hidden || setup_hidden) || chosen == Some(id) {
                 wanted.push((id, format!("{placed}{}", without(&op, &["name", "hidden"]))));
             }
         }
@@ -58,7 +59,16 @@ pub(super) fn wanted_paths(report: &Value, chosen: Option<u32>) -> Vec<(u32, Str
 /// Shows or hides an operation's toolpath (its eye in the Browser). It cuts, posts and simulates
 /// the same either way, so the card keeps what it was showing.
 pub(super) fn show_path(app: &mut SolveApp, operation: u32, visible: bool) {
-    match app.session.execute("machining.operation.edit", &json!({"operation": operation, "visible": visible})) {
+    show_in_view(app, "machining.operation.edit", &json!({"operation": operation, "visible": visible}));
+}
+
+/// Shows or hides a setup's stock and toolpaths (its eye in the Browser).
+pub(super) fn show_setup(app: &mut SolveApp, setup: u32, visible: bool) {
+    show_in_view(app, "machining.setup.edit", &json!({"setup": setup, "visible": visible}));
+}
+
+fn show_in_view(app: &mut SolveApp, id: &str, params: &Value) {
+    match app.session.execute(id, params) {
         Ok(reply) => {
             app.machining.report = Some(reply.get("project").cloned().unwrap_or(reply));
             app.machining.reported_for = Some((app.session.uid, app.session.revision));
@@ -117,9 +127,12 @@ pub(crate) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
 /// Draws the setup worked on: its stock, toolpaths and zero.
 fn paint_setup(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj) {
     let t = solidcraft_theme::Tokens::get();
-    if !app.machining.open {
+    let all = setups(app.machining.report.as_ref().unwrap_or(&Value::Null));
+    let pointed = hovered(app, &all);
+    let alone = pointed.is_some();
+    if !app.machining.open && !alone {
         if active(app) {
-            draw_paths(app, painter, proj, &t);
+            draw_paths(app, painter, proj, &t, &all, None);
         }
         return;
     }
@@ -133,22 +146,24 @@ fn paint_setup(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::
         draw_zero(painter, proj, &layout.stock, &origin, layout.part, &t);
         return;
     }
-    let Some(report) = &app.machining.report else {
+    // The setup pointed at in the Browser takes the place of the one worked on.
+    let Some(setup) = pointed.or_else(|| chosen(app, &all)) else {
+        draw_paths(app, painter, proj, &t, &all, None);
         return;
     };
-    let all = setups(report);
-    let Some(setup) = chosen(app, &all) else {
-        draw_paths(app, painter, proj, &t);
+    let simulated = app.machining.sim.as_ref().filter(|s| s.setup == setup.id);
+    if setup.hidden && simulated.is_none() {
+        draw_paths(app, painter, proj, &t, &all, None);
         return;
-    };
+    }
     // The Stock page's draft while it is being typed, else the saved stock.
     let (stock, array) = drafted(app, &setup);
     let flip = setup.origin.flip;
-    let Some(as_set_up) = setup.layout(&stock, &array).ok().map(|l| l.stock).or(setup.stock_box.map(|b| b.turned_over(flip))) else {
+    let layout = setup.layout(&stock, &array).ok();
+    let Some(as_set_up) = layout.map(|l| l.stock).or(setup.stock_box.map(|b| b.turned_over(flip))) else {
         return;
     };
     let stock = as_set_up.turned_over(flip);
-    let simulated = app.machining.sim.as_ref().filter(|s| s.setup == setup.id);
     if let Some(sim) = simulated {
         sim::paint(sim, look, app.machining.spin, part_colour(app, &setup), painter, proj);
         sim::paint_edges(look, &stock, painter, proj);
@@ -157,25 +172,52 @@ fn paint_setup(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::
     }
     // A simulation shows the cut stock instead.
     if simulated.is_none() {
-        draw_paths(app, painter, proj, &t);
+        let only = std::slice::from_ref(&setup);
+        draw_paths(app, painter, proj, &t, if alone { only } else { &all }, layout.map(|l| (setup.id, l)));
     }
     draw_zero(painter, proj, &as_set_up, &setup.origin, setup.part_as_set_up(), &t);
 }
 
-/// The toolpath of every operation whose eye is open, in every setup.
-fn draw_paths(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj, t: &solidcraft_theme::Tokens) {
-    let all = setups(app.machining.report.as_ref().unwrap_or(&Value::Null));
+/// Most points drawn for the copies of an array; past it their curves are drawn coarser.
+const MAX_COPY_POINTS: usize = 200_000;
+
+/// The toolpath of every operation of `all` whose eye, and its setup's, is open. Those of the setup
+/// in `spread` are drawn on every part of its layout, each where the machine cuts it.
+fn draw_paths(
+    app: &SolveApp,
+    painter: &egui::Painter,
+    proj: &crate::viewport::Proj,
+    t: &solidcraft_theme::Tokens,
+    all: &[SetupView],
+    spread: Option<(u32, Layout)>,
+) {
     // Cuts in the sketch colour (the stock is green), rapids thin and dim.
     let cut = egui::Stroke::new(1.5, t.sketch_accent);
     let rapid = egui::Stroke::new(1.0, t.text_dim);
-    let shown = all.iter().flat_map(|s| &s.operations).filter(|o| !o.hidden).filter_map(|o| app.machining.path_of(o.id));
-    for (is_rapid, points) in shown.flat_map(|p| &p.strokes) {
-        let stroke = if *is_rapid { rapid } else { cut };
-        for pair in points.windows(2) {
-            if let [a, b] = pair
-                && let (Some(a), Some(b)) = (proj.on_screen_at(*a), proj.on_screen_at(*b))
-            {
-                painter.line_segment([a, b], stroke);
+    for setup in all.iter().filter(|s| !s.hidden) {
+        let shown: Vec<(&Operation, &PathView)> =
+            setup.operations.iter().filter(|o| !o.hidden).filter_map(|o| Some((o, app.machining.path_of(o.id)?))).collect();
+        let layout = spread.as_ref().filter(|(id, l)| *id == setup.id && l.parts() > 1).map(|(_, l)| l);
+        let parts = layout.map_or_else(|| vec![[0.0; 2]], Layout::offsets);
+        let points: usize = shown.iter().flat_map(|(_, p)| &p.strokes).map(|(_, points)| points.len()).sum();
+        let coarser = points.saturating_mul(parts.len().saturating_sub(1)).div_ceil(MAX_COPY_POINTS).max(1);
+        for (n, by) in parts.into_iter().enumerate() {
+            let [dx, dy, _] = turned_over([by[0], by[1], 0.0], setup.origin.flip);
+            let every = if n == 0 { 1 } else { coarser };
+            // Facing the whole stock is done once for every part.
+            for (_, path) in shown.iter().filter(|(o, _)| n == 0 || !o.kind.whole_stock()) {
+                for (is_rapid, points) in &path.strokes {
+                    let stroke = if *is_rapid { rapid } else { cut };
+                    let last = points.len().saturating_sub(1);
+                    let mut from = None;
+                    for (_, [x, y, z]) in points.iter().enumerate().filter(|(i, _)| i % every == 0 || *i == last) {
+                        let to = proj.on_screen_at([x + dx, y + dy, *z]);
+                        if let (Some(a), Some(b)) = (from, to) {
+                            painter.line_segment([a, b], stroke);
+                        }
+                        from = to;
+                    }
+                }
             }
         }
     }

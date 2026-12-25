@@ -155,6 +155,10 @@ pub enum Target {
     MachiningOperation {
         id: u32,
     },
+    /// The tool of an operation, under it.
+    MachiningTool {
+        operation: u32,
+    },
     /// The Named Views folder, and one view (saved or standard) in it.
     NamedViews,
     NamedView {
@@ -900,7 +904,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::FrameTubes => crate::dialogs_frame::menu_items(app),
         Target::LoftOutline => crate::loft_handles::menu_items(app),
         Target::TsplineCage => crate::tspline_edit::menu_items(app),
-        Target::MachiningSetup { .. } | Target::MachiningOperation { .. } => crate::machining::menu_items(app, target),
+        Target::MachiningSetup { .. } | Target::MachiningOperation { .. } | Target::MachiningTool { .. } => crate::machining::menu_items(app, target),
         Target::Joint { id } => joint_items(app, *id),
         Target::JointOrigin { name } => joint_origin_items(app, name),
         Target::Link { index } => link_items(app, *index),
@@ -4121,7 +4125,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         Target::ViewToSheet { .. } => crate::drawing_sheet_page::selected_drawing_view(app).is_some(),
         Target::LoftOutline => crate::loft_handles::menu_valid(app),
         Target::TsplineCage => crate::tspline_edit::active(app),
-        Target::MachiningSetup { .. } | Target::MachiningOperation { .. } => crate::machining::menu_valid(app, target),
+        Target::MachiningSetup { .. } | Target::MachiningOperation { .. } | Target::MachiningTool { .. } => crate::machining::menu_valid(app, target),
     };
     if found {
         return Ok(());

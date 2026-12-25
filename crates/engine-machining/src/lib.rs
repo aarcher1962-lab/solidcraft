@@ -75,7 +75,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SETUP_EDIT_CONTRACT)
         .output(output_schema_for::<SetupChanged>)
         .params(
-            "setup (id), name?, stock? ({mode: \"model_box\"} the bodies' box, {mode: \"offset\", x_minus?, x_plus?, y_minus?, y_plus?, z_minus?, z_plus?, round?} \
+            "setup (id), name?, visible? (draw its stock and toolpaths), stock? ({mode: \"model_box\"} the bodies' box, {mode: \"offset\", x_minus?, x_plus?, y_minus?, y_plus?, z_minus?, z_plus?, round?} \
              mm past each side of it, {mode: \"from_model\", side, top, bottom, round?} the same with one margin for the four sides (round: sizes rounded up to a multiple), \
              or {mode: \"fixed\", x, y, z, place?: centre|lower_left|{at: {x?, y?, z?: {side?: low|centre|high, offset?}}}} in mm, its bottom on the bodies' bottom unless placed), \
              stock_body? (a body whose box is the stock; \"\" for none), program? ({name?, comment?, work_offset?: 54 to 59}), \
@@ -398,7 +398,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&OPERATION_EDIT_CONTRACT)
         .output(output_schema_for::<ops::OperationChanged>)
-        .params("operation (id), name?, visible? (draw its toolpath), tool? (library tool id, copied in), face?, side?, direction?, bottom_offset?, stock_to_leave?, clearance?, tabs? ({count?, width?, height?, shape?}), faces?, edges?, options? (the kind's own settings by name), peck? (drill), load? (adaptive), level_depth? (adaptive), stepdown? ({mode?: auto|passes|depth, passes?, depth?}) → operation, project"),
+        .params("operation (id), name?, visible? (draw its toolpath), tool? (library tool id, copied in), tool_changes? (to the operation's own copy, as machining.tools.edit takes them), face?, side?, direction?, bottom_offset?, stock_to_leave?, clearance?, tabs? ({count?, width?, height?, shape?}), faces?, edges?, options? (the kind's own settings by name), peck? (drill), load? (adaptive), level_depth? (adaptive), stepdown? ({mode?: auto|passes|depth, passes?, depth?}) → operation, project"),
     CommandSpec::new("machining.operation.remove", "Remove Operation", solidcraft_engine::checked!("machining.operation.remove", ops::remove))
         .icon("delete")
         .read_only()
@@ -521,6 +521,9 @@ impl From<Bounds> for BoxReport {
 #[serde(deny_unknown_fields)]
 pub struct SetupEditParams {
     pub setup: u32,
+    /// Whether the view draws its stock and toolpaths. A hidden one still cuts, posts and simulates.
+    #[serde(default)]
+    pub visible: Option<bool>,
     #[serde(default)]
     pub name: Option<String>,
     /// `{mode: "from_model", side, top, bottom}` or `{mode: "fixed", x, y, z}` (mm).
@@ -587,6 +590,8 @@ pub struct SetupReport {
     /// Why the stock can't be placed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+    /// The view leaves out its stock and toolpaths.
+    pub hidden: bool,
     /// Its operations, in cutting order, each with its tool copy.
     #[schemars(with = "Vec<Value>")]
     pub operations: Vec<Operation>,
@@ -702,6 +707,7 @@ pub fn report(entry: &store::Entry, parts: &Parts) -> ProjectReport {
                 stock_box,
                 origin_point,
                 problem,
+                hidden: s.hidden,
                 operations: s.operations.clone(),
             }
         })
@@ -817,6 +823,7 @@ fn setup_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let array: Option<Array> = field(CMD, p, "array")?;
     let stock_body: Option<String> = field(CMD, p, "stock_body")?;
     let program: Option<ProgramOptions> = field(CMD, p, "program")?;
+    let visible: Option<bool> = field(CMD, p, "visible")?;
     let parts = parts(s);
     let ((), entry) = store::edit(s, CMD, |project: &mut Project| {
         project.edit_setup(setup, name.as_deref(), stock, array, origin).map_err(|e| bad(CMD, e.to_string()))?;
@@ -828,6 +835,9 @@ fn setup_edit(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let Some(program) = &program {
             project.set_program(setup, program.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+        }
+        if let Some(visible) = visible {
+            project.show_setup(setup, visible).map_err(|e| bad(CMD, e.to_string()))?;
         }
         // A stock that can't hold the parts (a fixed block too small) is refused, changing nothing.
         if (stock.is_some() || array.is_some() || stock_body.is_some())

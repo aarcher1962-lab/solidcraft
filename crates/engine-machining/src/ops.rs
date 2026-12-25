@@ -294,6 +294,10 @@ pub struct EditParams {
     /// A library tool to copy in, replacing the operation's copy.
     #[serde(default)]
     pub tool: Option<u32>,
+    /// Changes to the operation's own copy of its tool; the library's stays as it is.
+    #[serde(default)]
+    #[schemars(with = "Option<Value>")]
+    pub tool_changes: Option<Map<String, Value>>,
     #[serde(default)]
     #[schemars(with = "Option<Value>")]
     pub face: Option<FaceRef>,
@@ -881,13 +885,21 @@ pub(crate) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         stepdown: e.stepdown,
     };
     // Try the changes on a copy first, so a value its kind doesn't have changes nothing.
-    let (mut kind, alike, body, flip) = store::with(s, CMD, |entry| {
+    let (mut kind, own_tool, alike, body, flip) = store::with(s, CMD, |entry| {
         entry
             .project
             .operation(e.operation)
-            .map(|(x, o)| (o.kind.clone(), o.alike, x.body.clone(), x.origin.flip))
+            .map(|(x, o)| (o.kind.clone(), o.tool.clone(), o.alike, x.body.clone(), x.origin.flip))
             .ok_or_else(|| bad(CMD, format!("no operation {}", e.operation)))
     })?;
+    let tool = match &e.tool_changes {
+        Some(changes) => {
+            let changed = tools::merged(&tool.unwrap_or(own_tool), changes).map_err(|err| bad(CMD, err))?;
+            changed.validate().map_err(|err| bad(CMD, err.to_string()))?;
+            Some(changed)
+        }
+        None => tool,
+    };
     let alike = e.alike.unwrap_or(alike);
     if e.edges.is_some() && !kind.picks().edges() {
         return Err(bad(CMD, format!("a {} operation doesn't follow edges", kind.id())));

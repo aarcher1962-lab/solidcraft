@@ -161,6 +161,7 @@ pub(in crate::machining) fn open_new_operation(app: &mut SolveApp, kind: &'stati
     let units = tool.and_then(|id| library.iter().find(|t| t.id == id)).map(Tool::units).or(app.machining.units).unwrap_or(Units::Metric);
     let (side, direction, numbers) = settings(&new_kind);
     app.machining.setup_dialog = None;
+    tools::close_own(app);
     let mut dialog = OpDialog {
         op: None,
         setup: setup.id,
@@ -195,6 +196,7 @@ pub(in crate::machining) fn open_operation(app: &mut SolveApp, setup: &SetupView
     let (side, direction, numbers) = settings(&op.kind);
     let passes = app.machining.path_of(id).and_then(|p| p.summary.as_ref().ok().map(|(n, _, _)| *n));
     app.machining.setup_dialog = None;
+    tools::close_own(app);
     // The library's tag, when it is of the same tool, says which list that is in.
     let library = tools::library_tools(app);
     let units = library.iter().find(|t| t.id == op.tool.id && t.diameter == op.tool.diameter).map_or_else(|| op.tool.units(), Tool::units);

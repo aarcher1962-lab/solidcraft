@@ -215,6 +215,7 @@ pub(crate) fn simulate(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     // Hiding a toolpath changes nothing that is cut, so the kept simulation still holds.
     let mut cut = setup.clone();
+    cut.hidden = false;
     cut.operations.iter_mut().for_each(|o| o.hidden = false);
     let fingerprint = serde_json::to_string(&cut).map_err(|e| bad(CMD, e.to_string()))?;
     let key = (s.uid, s.revision, fingerprint, cells);

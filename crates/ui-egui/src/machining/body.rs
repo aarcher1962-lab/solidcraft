@@ -25,6 +25,8 @@ pub(super) struct BodyPick {
 #[derive(Default)]
 pub(super) struct Focus {
     body: Option<String>,
+    /// The body of the setup pointed at in the Browser: shown alone meanwhile.
+    hover: Option<String>,
     /// Bodies the user has shown since.
     shown: BTreeSet<String>,
     /// The bodies the design hid when last looked at, to notice one shown again.
@@ -34,11 +36,15 @@ pub(super) struct Focus {
 /// Whether the view leaves body `name` out because a setup of another one is worked on.
 pub(crate) fn hides(app: &SolveApp, name: &str) -> bool {
     let f = &app.machining.focus;
+    if let Some(only) = &f.hover {
+        return only != name;
+    }
     f.body.as_ref().is_some_and(|b| b != name && !f.shown.contains(name))
 }
 
 /// Adds what [`hides`] answers from to a scene's key.
 pub(crate) fn hash_focus(app: &SolveApp, h: &mut impl Hasher) {
+    app.machining.focus.hover.hash(h);
     app.machining.focus.body.hash(h);
     app.machining.focus.shown.hash(h);
 }
@@ -136,12 +142,23 @@ pub(super) fn update(app: &mut SolveApp, ctx: &egui::Context, setup_body: Option
     let hidden = &app.session.visibility.hidden_bodies;
     let focus = &mut app.machining.focus;
     if focus.body != wanted {
-        *focus = Focus { body: wanted, shown: BTreeSet::new(), hidden: hidden.clone() };
+        *focus = Focus { body: wanted, hover: None, shown: BTreeSet::new(), hidden: hidden.clone() };
         ctx.request_repaint();
     } else if focus.body.is_some() && focus.hidden != *hidden {
         // Shown again some other way (an undo, a program): it is shown here too.
         focus.shown.extend(focus.hidden.iter().filter(|b| !hidden.contains(b)).cloned());
         focus.hidden.clone_from(hidden);
+        ctx.request_repaint();
+    }
+}
+
+/// Shows `body`, of the setup pointed at in the Browser, alone for as long as it is; `None` goes
+/// back to the body of the setup worked on.
+pub(super) fn point_at(app: &mut SolveApp, ctx: &egui::Context, body: Option<String>) {
+    let other = body.filter(|b| app.machining.focus.body.as_ref() != Some(b));
+    let wanted = other.filter(|name| app.session.world_state().is_ok_and(|w| w.bodies.iter().any(|b| b.name == *name)));
+    if app.machining.focus.hover != wanted {
+        app.machining.focus.hover = wanted;
         ctx.request_repaint();
     }
 }

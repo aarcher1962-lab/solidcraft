@@ -250,7 +250,7 @@ pub(crate) fn edit_tool(_s: &mut Session, p: &Value) -> Result<Value> {
 
 /// `current` with `changes` laid over it: `cutting` field by field, anything else whole. The id
 /// can't change.
-fn merged(current: &Tool, changes: &Map<String, Value>) -> std::result::Result<Tool, String> {
+pub(crate) fn merged(current: &Tool, changes: &Map<String, Value>) -> std::result::Result<Tool, String> {
     let mut v = serde_json::to_value(current).map_err(|e| e.to_string())?;
     let Value::Object(map) = &mut v else {
         return Err("the tool could not be read".into());

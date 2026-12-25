@@ -102,7 +102,7 @@ pub(super) struct OpDialog {
 }
 
 /// Runs `id`; on success the card shows the project it reports and its new setup or operation.
-fn try_run(app: &mut SolveApp, id: &str, params: &Value) -> Result<Value, String> {
+pub(super) fn try_run(app: &mut SolveApp, id: &str, params: &Value) -> Result<Value, String> {
     let reply = app.session.execute(id, params).map_err(|e| plain_error(&e))?;
     if let Some(setup) = reply.get("setup").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()) {
         app.machining.selected = Some(setup);

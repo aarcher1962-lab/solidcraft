@@ -58,12 +58,19 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             select_first(app);
         }
     }
+    let hovering = app.machining.hovering.take();
+    if app.machining.hovered != hovering {
+        app.machining.hovered = hovering;
+        ctx.request_repaint();
+    }
     if !app.machining.open {
         if active(app) {
             ensure_paths(app, None);
         }
         body::update(app, ctx, None);
-        copies::update(app, ctx, None);
+        let pointed = hovered(app, &setups(app.machining.report.as_ref().unwrap_or(&Value::Null)));
+        show_copies(app, ctx, pointed.as_ref());
+        body::point_at(app, ctx, pointed.and_then(|s| s.body));
         return;
     }
     let setup = chosen(app, &setups(app.machining.report.as_ref().unwrap_or(&Value::Null)));
@@ -89,7 +96,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let layout = placed.as_ref().and_then(|(_, _, l)| l.as_ref().ok()).copied();
     match dialogs::setup_preview(app).map(|(body, layout, o)| (body.map(str::to_string), layout, o.flip)) {
         Some((body, layout, flip)) => copies::update(app, ctx, Some((body.as_deref(), layout, flip))),
-        None => copies::update(app, ctx, setup.as_ref().zip(layout).map(|(s, l)| (s.body.as_deref(), l, s.origin.flip))),
+        None => {
+            let pointed = hovered(app, &all);
+            show_copies(app, ctx, pointed.as_ref().or(setup.as_ref().filter(|s| !s.hidden || app.machining.sim.is_some())));
+            body::point_at(app, ctx, pointed.and_then(|s| s.body));
+        }
     }
     // The chosen setup's size and zero, worded with their values.
     let stock_line = layout.map(|l| {
@@ -403,6 +414,15 @@ fn operations_list(ui: &mut egui::Ui, setup: &SetupView, chosen: Option<u32>, dr
             actions.push(Action::Move(moving, to));
         }
     }
+}
+
+/// Shows the copies of `setup`'s array, if it has any.
+fn show_copies(app: &mut SolveApp, ctx: &egui::Context, setup: Option<&SetupView>) {
+    let placed = setup.and_then(|s| {
+        let (stock, array) = drafted(app, s);
+        Some((s.body.as_deref(), s.layout(&stock, &array).ok()?, s.origin.flip))
+    });
+    copies::update(app, ctx, placed);
 }
 
 /// Where row `from`, dragged with the pointer at `pointer`, would land among the `rows`: its place

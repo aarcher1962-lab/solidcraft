@@ -737,3 +737,25 @@ fn holes_of_one_diameter_are_found_and_drilled_together() {
         assert!(s.execute("machining.alike", &p).is_err(), "{p}");
     }
 }
+
+#[test]
+fn a_setup_hides_and_an_operations_own_tool_changes_alone() {
+    let mut s = session();
+    s.execute("solid.box", &json!({"length": 100, "width": 60, "height": 8, "body_name": "Plate"})).expect("box");
+    s.execute("machining.setup.add", &json!({})).expect("setup");
+    let hidden = s.execute("machining.setup.edit", &json!({"setup": 1, "visible": false})).expect("hidden");
+    assert_eq!(hidden["project"]["setups"][0]["hidden"], true);
+    let bottom = flat_face(&mut s, "Plate", -1.0);
+    let added = s.execute("machining.operation.add", &json!({"setup": 1, "tool": 1, "face": {"body": "Plate", "index": bottom}})).expect("contour");
+    let op = added["operation"].as_u64().expect("id");
+    let tool = |v: &Value| v["project"]["setups"][0]["operations"][0]["tool"].clone();
+    let library = s.execute("machining.tools.list", &json!({})).expect("library");
+    let edited = s.execute("machining.operation.edit", &json!({"operation": op, "tool_changes": {"cutting": {"feed": 777}}})).expect("own tool");
+    assert_eq!(tool(&edited)["cutting"]["feed"], 777.0);
+    assert_eq!(tool(&edited)["diameter"], tool(&added)["diameter"]);
+    assert_eq!(s.execute("machining.tools.list", &json!({})).expect("library"), library, "the library's stays");
+    for bad in [json!({"diameter": -1}), json!({"id": 9}), json!({"nonsense": 1})] {
+        assert!(s.execute("machining.operation.edit", &json!({"operation": op, "tool_changes": bad})).is_err());
+    }
+    assert_eq!(tool(&s.execute("machining.setup.edit", &json!({"setup": 1, "visible": true})).expect("shown")), tool(&edited));
+}

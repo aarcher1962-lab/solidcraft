@@ -46,7 +46,7 @@ pub(crate) use paths::paint;
 pub(crate) use sim::showing as simulating;
 
 use card::{Action, body_row, drop_place, mm, move_operation};
-use paths::{ensure_paths, show_path};
+use paths::{ensure_paths, show_path, show_setup};
 use stock::{BodyStock, drafted, stock_page};
 use texts::Texts;
 
@@ -300,6 +300,10 @@ pub struct Machining {
     dragging: Option<u32>,
     /// The operation being dragged in the Browser, likewise.
     row_dragging: Option<u32>,
+    /// The setup whose Browser row the pointer is over, which the view shows meanwhile; and the
+    /// one found so far this frame.
+    hovered: Option<u32>,
+    hovering: Option<u32>,
 }
 
 /// A toolpath as the card keeps it: what it was made for, its strokes and its summary.
@@ -360,6 +364,8 @@ struct SetupView {
     origin_point: Option<[f64; 3]>,
     #[serde(default)]
     problem: Option<String>,
+    #[serde(default)]
+    hidden: bool,
     #[serde(default)]
     operations: Vec<Operation>,
 }
@@ -568,6 +574,14 @@ fn setup_names(report: &Value) -> Vec<String> {
 fn chosen(app: &SolveApp, all: &[SetupView]) -> Option<SetupView> {
     let selected = app.machining.selected.filter(|_| app.machining.body_pick.is_none());
     all.iter().find(|s| Some(s.id) == selected).cloned()
+}
+
+/// The setup shown for as long as the pointer is over its row in the Browser: not while a dialog, a
+/// pick or a simulation has the view.
+fn hovered(app: &SolveApp, all: &[SetupView]) -> Option<SetupView> {
+    let m = &app.machining;
+    let busy = m.setup_dialog.is_some() || m.op_dialog.is_some() || m.body_pick.is_some() || m.row_dragging.is_some() || m.sim.is_some();
+    all.iter().find(|s| !busy && active(app) && Some(s.id) == m.hovered && !s.hidden).cloned()
 }
 
 /// One tab's rows, with ids of their own: a field must not take over the keyboard, or a number half
