@@ -11,8 +11,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use solidcraft_feature_machining::tools::Units;
 use solidcraft_feature_machining::{
-    Array, Bounds, Direction, KIND_IDS, Kind, Layout, Offsets, Operation, ProgramOptions, Side, StepMode, Stepdown, Stock, StockPlace, Tabs,
-    WorkOrigin,
+    Array, Bounds, Direction, KIND_IDS, Kind, Layout, Offsets, Operation, ProgramOptions, Side, StepMode, Stepdown, Stock, StockPlace, TabShape,
+    Tabs, WorkOrigin,
 };
 
 use crate::context_menu::Target;
@@ -591,6 +591,7 @@ fn length_row(ui: &mut egui::Ui, label: &str, value: &mut f64, range: std::ops::
 /// The sides and directions in the order the card lists them.
 const SIDES: [Side; 3] = [Side::Outside, Side::Inside, Side::On];
 const DIRECTIONS: [Direction; 2] = [Direction::Climb, Direction::Conventional];
+const TAB_SHAPES: [TabShape; 2] = [TabShape::Rectangular, TabShape::Triangular];
 
 /// The operation the card edits: the chosen one in this setup, else the setup's first.
 fn chosen_operation(app: &SolveApp, setup: &SetupView) -> Option<Operation> {

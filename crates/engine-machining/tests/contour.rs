@@ -171,7 +171,7 @@ fn holding_tabs_are_set_through_the_commands() {
         )
         .expect("contour");
     let op = added["operation"].as_u64().expect("id");
-    assert_eq!(added["project"]["setups"][0]["operations"][0]["tabs"], json!({"count": 4, "width": 6.0, "height": 1.5}));
+    assert_eq!(added["project"]["setups"][0]["operations"][0]["tabs"], json!({"count": 4, "width": 6.0, "height": 1.5, "shape": "rectangular"}));
     let tab_top = model_low - 0.3 + 1.5;
     let at_tab_top = |path: &Value| {
         path["preview"]
@@ -186,6 +186,9 @@ fn holding_tabs_are_set_through_the_commands() {
     assert!(at_tab_top(&path), "the deep passes go over the tabs");
 
     // Taller than the cut: refused when the toolpath is made, with the reason.
+    // Triangular ones keep the rest, and still reach the tab's top.
+    let sloped = s.execute("machining.operation.edit", &json!({"operation": op, "tabs": {"shape": "triangular"}})).expect("sloped");
+    assert_eq!(sloped["project"]["setups"][0]["operations"][0]["tabs"], json!({"count": 4, "width": 6.0, "height": 1.5, "shape": "triangular"}));
     s.execute("machining.operation.edit", &json!({"operation": op, "tabs": {"height": 20}})).expect("stored");
     let refused = s.execute("machining.toolpath", &json!({"operation": op})).expect_err("too tall");
     assert!(refused.to_string().contains("tabs"), "{refused}");

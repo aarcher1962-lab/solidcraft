@@ -46,7 +46,7 @@ cargo run --release -p solidcraft
 **The design**
 - Machining never changes the design, its file or its undo. The project is
   `<design>.machining.json` beside it, written after every change once the design has a file.
-- The project file is format 14. Older formats load; a newer or unreadable one is refused and never
+- The project file is format 15. Older formats load; a newer or unreadable one is refused and never
   overwritten. A new saved setting needs a default, and a new format when older builds can't read it.
 - The tool library is per user (`%LOCALAPPDATA%\SolidCraft\Machining\tools.json`, format 3). An
   operation keeps its own copy of its tool. Sizes are kept in mm whatever units show.

@@ -7,7 +7,7 @@ use cavalier_contours::polyline::{PlineSource, PlineSourceMut, Polyline, seg_arc
 use cavalier_contours::shape_algorithms::{Shape, ShapeOffsetOptions};
 use serde::{Deserialize, Serialize};
 
-use crate::operation::{Contour, Direction, Drill, Pocket, Side, Stepdown};
+use crate::operation::{Contour, Direction, Drill, Pocket, Side, Stepdown, TabShape, Tabs};
 use crate::profile::{Hole, Profile};
 use crate::tools::Tool;
 use crate::{MachiningError, Result};
@@ -276,9 +276,30 @@ fn segs_of(pl: &Polyline<f64>) -> Vec<Seg> {
     v.iter().enumerate().filter_map(|(i, a)| v.get(i + 1).or(last).map(|b| Seg::new(*a, *b))).filter(|s| s.length > 1e-9).collect()
 }
 
-/// Where the cutter goes over each tab, as distances along the path: `count` spans of `span` mm
-/// spread evenly, none at the start (where the cutter plunges).
-fn tab_spans(segs: &[Seg], count: u32, span: f64) -> Result<Vec<(f64, f64)>> {
+/// Where one pass goes over a holding tab: from `from` to `to` along the path (mm), rising to `top`
+/// over the first `ramp` mm and falling again over the last; with no ramp, straight up and down.
+#[derive(Debug, Clone, Copy)]
+struct Lift {
+    from: f64,
+    to: f64,
+    ramp: f64,
+    top: f64,
+}
+
+impl Lift {
+    /// The cutter's height `d` mm along the path, in a pass at `z`.
+    fn height(&self, d: f64, z: f64) -> f64 {
+        if self.ramp <= 0.0 {
+            return self.top;
+        }
+        let up = ((d - self.from).min(self.to - d) / self.ramp).clamp(0.0, 1.0);
+        z + (self.top - z) * up
+    }
+}
+
+/// The middle of each of `count` tabs, as distances along the path: spread evenly, none at the
+/// start (where the cutter plunges). Refused when `span` mm for each doesn't fit.
+fn tab_centres(segs: &[Seg], count: u32, span: f64) -> Result<Vec<f64>> {
     if count == 0 {
         return Ok(Vec::new());
     }
@@ -287,41 +308,59 @@ fn tab_spans(segs: &[Seg], count: u32, span: f64) -> Result<Vec<(f64, f64)>> {
     if !(span * n < total * 0.8) {
         return Err(MachiningError::Invalid(format!("{count} tabs of this width don't fit round a {total:.1} mm path: use fewer or narrower tabs")));
     }
-    Ok((0..count)
-        .map(|i| {
-            let centre = total * (f64::from(i) + 0.5) / n;
-            (centre - span / 2.0, centre + span / 2.0)
-        })
-        .collect())
+    Ok((0..count).map(|i| total * (f64::from(i) + 0.5) / n).collect())
 }
 
-/// One pass round the path at `z`, lifting to `tab_top` over each span in `tabs`.
-fn cut_round(b: &mut Builder, segs: &[Seg], tabs: &[(f64, f64)], z: f64, tab_top: f64, feed: f64, plunge: f64) -> Result<()> {
+/// How a pass at `z` goes over the tabs centred at `centres`, which stand on `bottom`. The cutter
+/// is `diameter` wide, so it stays up that much longer than the tab is: what is left is the size asked for.
+fn lifts(centres: &[f64], tabs: &Tabs, diameter: f64, bottom: f64, z: f64) -> Vec<Lift> {
+    let top = bottom + tabs.height;
+    if z >= top - 1e-9 {
+        return Vec::new();
+    }
+    // Every pass follows the same slope, so a higher one meets it further in.
+    let (half, ramp) = match tabs.shape {
+        TabShape::Rectangular => ((tabs.width + diameter) / 2.0, 0.0),
+        TabShape::Triangular => {
+            let ramp = tabs.width / 2.0 * (top - z) / tabs.height;
+            (diameter / 2.0 + ramp, ramp)
+        }
+    };
+    centres.iter().map(|c| Lift { from: c - half, to: c + half, ramp, top }).collect()
+}
+
+/// One pass round the path at `z`, going up over each of `lifts`.
+fn cut_round(b: &mut Builder, segs: &[Seg], lifts: &[Lift], z: f64, feed: f64, plunge: f64) -> Result<()> {
     let mut start = 0.0;
     for seg in segs {
         let end = start + seg.length;
-        // Where this piece crosses a tab's edge, in order.
-        let mut cuts: Vec<f64> = tabs.iter().flat_map(|&(a, b)| [a, b]).filter(|d| *d > start + 1e-9 && *d < end - 1e-9).collect();
+        // Where this piece crosses a tab's edge, or the end of its slope, in order.
+        let edges = lifts.iter().flat_map(|l| [l.from, l.from + l.ramp, l.to - l.ramp, l.to]);
+        let mut cuts: Vec<f64> = edges.filter(|d| *d > start + 1e-9 && *d < end - 1e-9).collect();
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
         cuts.push(end);
         let mut from = start;
         for to in cuts {
             let mid = (from + to) / 2.0;
-            let on_tab = tabs.iter().any(|&(a, b)| mid > a && mid < b);
-            let height = if on_tab { tab_top } else { z };
-            // Step up onto a tab, or back down after one, where the piece starts.
+            let lift = lifts.iter().find(|l| mid > l.from && mid < l.to);
+            let height = |d: f64| lift.map_or(z, |l| l.height(d, z));
+            // Step up onto a rectangular tab, or back down after one, where the piece starts.
             if let Some(at) = b.at
-                && (at[2] - height).abs() > 1e-9
+                && (at[2] - height(from)).abs() > 1e-6
             {
-                b.line([at[0], at[1], height], plunge)?;
+                b.line([at[0], at[1], height(from)], plunge)?;
             }
             let p = if to >= end { seg.to } else { seg.at(to - start) };
-            let target = [p[0], p[1], height];
+            let target = [p[0], p[1], height(to)];
+            // Down a slope the cutter goes no faster into the material than it plunges.
+            let run = (to - from).max(0.0);
+            let drop = height(from) - height(to);
+            let length = hypot(run, drop);
+            let feed = if drop > 1e-6 { feed.min(plunge * length / drop) } else { feed };
             match seg.arc {
                 None => b.line(target, feed)?,
-                Some((centre, sweep)) => {
-                    let length = (to - from).max(0.0);
-                    b.push(Move::Arc { to: target, centre, anticlockwise: sweep > 0.0, feed }, length)?;
-                }
+                Some((centre, sweep)) => b.push(Move::Arc { to: target, centre, anticlockwise: sweep > 0.0, feed }, length)?,
             }
             from = to;
         }
@@ -435,7 +474,7 @@ fn clear_rings(
                     }
                     b.line([first[0], first[1], z], plunge)?;
                 }
-                cut_round(b, &ring, &[], z, z, feed, plunge)?;
+                cut_round(b, &ring, &[], z, feed, plunge)?;
                 last_level = Some(level);
             }
         }

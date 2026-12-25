@@ -176,7 +176,7 @@ pub fn slot(outline: &Profile, s: &Slot, tool: &Tool, stock_top: f64) -> Result<
         for ring in &wall {
             if let (Some(first), Some(home)) = (ring.first(), home) {
                 b.line([first.from[0], first.from[1], z], feed)?;
-                cut_round(&mut b, ring, &[], z, z, feed, plunge)?;
+                cut_round(&mut b, ring, &[], z, feed, plunge)?;
                 b.line(home, feed)?;
             }
         }

@@ -54,13 +54,12 @@ pub fn contour(profile: &Profile, c: &Contour, tool: &Tool, stock_top: f64) -> R
         let vertices: Vec<_> = path.iter_vertexes().collect();
         let Some(first) = vertices.first().copied() else { continue };
         let segs: Vec<Seg> = vertices.iter().enumerate().map(|(i, v1)| Seg::new(*v1, vertices.get(i + 1).copied().unwrap_or(first))).collect();
-        let tabs = tab_spans(&segs, c.tabs.count, c.tabs.width + tool.diameter)?;
+        let tabs = tab_centres(&segs, c.tabs.count, c.tabs.width + tool.diameter)?;
         b.rapid([first.x, first.y, clear])?;
         b.rapid([first.x, first.y, feed_height])?;
         for &z in &depths {
             b.line([first.x, first.y, z], plunge)?;
-            let over_tabs = if z < tab_top - 1e-9 { tabs.as_slice() } else { &[] };
-            cut_round(&mut b, &segs, over_tabs, z, tab_top, feed, plunge)?;
+            cut_round(&mut b, &segs, &lifts(&tabs, &c.tabs, tool.diameter, bottom, z), z, feed, plunge)?;
         }
         b.rapid([first.x, first.y, clear])?;
     }

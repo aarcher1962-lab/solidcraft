@@ -143,7 +143,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              faces? ([{body, index}] for drill, bore, thread, circular (round walls), engrave, trace and chamfer (flat faces); default: every face picked), edges? ([{body, index}] for trace and chamfer; default: every edge picked), options? (the kind's own settings by name, as machining.project lists them, e.g. {pitch: 1.25} or {width: 1}), peck? (drill: mm between chip-clearing lifts, 0 none), \
              face? ({body, index}; default: the face picked in the design; flat and square to Z; a pocket's floor), \
              name?, side? (contours only: outside|inside|on), direction? (climb|conventional), bottom_offset? (mm below (-) or above the face), \
-             stock_to_leave? (mm), clearance? (mm above the stock), tabs? (contours only: {count?, width?, height?}: holding tabs left on the deepest passes; count 0 for none), \
+             stock_to_leave? (mm), clearance? (mm above the stock), tabs? (contours only: {count?, width?, height?, shape? (rectangular | triangular: up and down on a slope, never standing still)}: holding tabs left on the deepest passes; count 0 for none), \
              load? (adaptive: widest sideways bite, mm; 0 = a tenth of the tool), level_depth? (adaptive: mm per level; 0 = twice the tool, within its flutes; the same as stepdown depth), \
              stepdown? ({mode?: auto|passes|depth, passes?, depth? (mm)}: auto is the tool's stepdown (adaptive: levels twice the tool, \
              within its flutes; drill: the peck, and the tool's stepdown a helix turn); passes: that many equal passes (drill: pecks or turns); \
@@ -397,7 +397,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&OPERATION_EDIT_CONTRACT)
         .output(output_schema_for::<ops::OperationChanged>)
-        .params("operation (id), name?, visible? (draw its toolpath), tool? (library tool id, copied in), face?, side?, direction?, bottom_offset?, stock_to_leave?, clearance?, tabs? ({count?, width?, height?}), faces?, edges?, options? (the kind's own settings by name), peck? (drill), load? (adaptive), level_depth? (adaptive), stepdown? ({mode?: auto|passes|depth, passes?, depth?}) → operation, project"),
+        .params("operation (id), name?, visible? (draw its toolpath), tool? (library tool id, copied in), face?, side?, direction?, bottom_offset?, stock_to_leave?, clearance?, tabs? ({count?, width?, height?, shape?}), faces?, edges?, options? (the kind's own settings by name), peck? (drill), load? (adaptive), level_depth? (adaptive), stepdown? ({mode?: auto|passes|depth, passes?, depth?}) → operation, project"),
     CommandSpec::new("machining.operation.remove", "Remove Operation", solidcraft_engine::checked!("machining.operation.remove", ops::remove))
         .icon("delete")
         .read_only()

@@ -469,10 +469,10 @@ pub(super) fn cut_level(b: &mut Builder, steps: &[Step], above: f64, z: f64, dir
                     hop(b, first, lift, above + 0.5, above)?;
                     for sub in pass_depths(above, z, pitch)? {
                         b.line([first[0], first[1], sub], plunge)?;
-                        cut_round(b, segs, &[], sub, sub, feed, plunge)?;
+                        cut_round(b, segs, &[], sub, feed, plunge)?;
                     }
                 } else {
-                    cut_round(b, segs, &[], z, z, feed, plunge)?;
+                    cut_round(b, segs, &[], z, feed, plunge)?;
                 }
             }
         }

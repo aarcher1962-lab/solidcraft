@@ -24,8 +24,8 @@ use crate::{MachiningError, Result};
 /// milling, engraving and chamfers; tools say their units and shank, and can be thread mills.
 /// 11: every operation takes several faces, and can take all that are like them.
 /// 12: 3D operations. 13: setups flipped over, to cut the part's underside. 14: arrays leave stock
-/// round their outside.
-pub const FORMAT: u32 = 14;
+/// round their outside. 15: holding tabs can be triangular.
+pub const FORMAT: u32 = 15;
 
 /// The largest sidecar read (bytes). Projects are small; anything bigger is not ours.
 pub const MAX_SIDECAR_BYTES: usize = 8 * 1024 * 1024;

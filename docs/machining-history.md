@@ -214,6 +214,11 @@ changed by later ones, and paths are as they were at the time.
   - The simulated cutter is a shaded solid from the tool's own sizes, sorted by depth and drawn between the stock behind it and in front of it. It and its arrows turn clockwise while the simulation moves, at a speed that can be followed, not the spindle's.
   - `border` on both arrays is stock left round the outside of all the parts. Counting rows and columns, the stock grows by it; filling a fixed stock, the parts keep off the edge by it.
 
+- **Triangular holding tabs.** Tabs are rectangular (the default, and what older projects have) or triangular.
+  - Rectangular: the cutter stops sideways while it goes straight up or down, which can scorch wood.
+  - Triangular: it climbs over half the tab's width while moving on, crosses level for its own diameter, and comes down the same way. The level part makes up for the cutter's width: what is left is a triangle of the width and height asked for. Without it a wide cutter would shave the top off.
+  - Every pass keeps to the one slope. Up goes at the cutting feed; down is held so Z never goes faster than the plunge feed. On an arc the slope is a helix (G2/G3 with Z).
+
 ## Bites
 1. Machining tab, card, sidecar project, New Setup. *(done)*
 2. Setup: stock and work origin. *(done)*
@@ -235,3 +240,4 @@ changed by later ones, and paths are as they were at the time.
 18. Each workspace's own tabs in the ribbon's + list. *(done)*
 19. Flip Z, the stock's corners as the work zero, dialogs dragged by the title bar. *(done)*
 20. Machining first in the Browser, tool names that stay, a solid cutter that spins, stock round an array. *(done)*
+21. Triangular holding tabs. *(done)*

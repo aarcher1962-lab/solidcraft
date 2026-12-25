@@ -82,7 +82,7 @@ fn tabs_lift_the_deepest_passes_over_even_bridges() {
     use crate::operation::Tabs;
     let t = tool();
     // 80 x 50 plate, 8 mm deep in 1 mm passes from a stock top at 8 to a bottom at -0.3.
-    let c = Contour { bottom_offset: -0.3, tabs: Tabs { count: 4, width: 6.0, height: 1.5 }, ..Contour::default() };
+    let c = Contour { bottom_offset: -0.3, tabs: Tabs { count: 4, width: 6.0, height: 1.5, ..Tabs::default() }, ..Contour::default() };
     let path = contour(&rect(80.0, 50.0), &c, &t, 8.0).expect("toolpath");
     let plain = contour(&rect(80.0, 50.0), &Contour { tabs: Tabs::default(), ..c.clone() }, &t, 8.0).expect("plain");
     let tab_top = -0.3 + 1.5;
@@ -117,6 +117,70 @@ fn tabs_lift_the_deepest_passes_over_even_bridges() {
 }
 
 #[test]
+fn triangular_tabs_never_stop_the_cutter_and_leave_the_size_asked_for() {
+    use crate::operation::{TabShape, Tabs};
+    let t = tool();
+    let tabs = Tabs { count: 4, width: 6.0, height: 1.5, shape: TabShape::Triangular };
+    let round = Profile { z: 0.0, vertices: vec![Vertex { x: -20.0, y: 0.0, bulge: 1.0 }, Vertex { x: 20.0, y: 0.0, bulge: 1.0 }] };
+    // Straight sides, and arcs, which climb as helices.
+    for shape in [rect(80.0, 50.0), round] {
+        let c = Contour { bottom_offset: -0.3, tabs, ..Contour::default() };
+        let path = contour(&shape, &c, &t, 8.0).expect("toolpath");
+        let plain = contour(&shape, &Contour { tabs: Tabs::default(), ..c.clone() }, &t, 8.0).expect("plain");
+        // Nothing but the plunges into each pass goes straight up or down.
+        let steps = |p: &Toolpath| {
+            let still = |w: &&[Move]| hypot(w[1].to()[0] - w[0].to()[0], w[1].to()[1] - w[0].to()[1]) < 1e-9;
+            p.moves.windows(2).filter(still).filter(|w| !matches!(w[1], Move::Rapid { .. })).count()
+        };
+        assert_eq!(steps(&path), steps(&plain));
+        // Down a slope it goes into the material no faster than it plunges, and up one at full feed.
+        let (mut ups, mut downs) = (0, 0);
+        for (k, w) in path.moves.windows(2).enumerate() {
+            let (Move::Line { to, feed } | Move::Arc { to, feed, .. }) = w[1] else { continue };
+            let from = w[0].to();
+            let run = match w[1] {
+                Move::Arc { centre, .. } => {
+                    let r = hypot(to[0] - centre[0], to[1] - centre[1]);
+                    let chord = hypot(to[0] - from[0], to[1] - from[1]);
+                    2.0 * r * atan2(chord / 2.0, (r * r - chord * chord / 4.0).max(0.0).sqrt())
+                }
+                _ => hypot(to[0] - from[0], to[1] - from[1]),
+            };
+            let rise = to[2] - from[2];
+            if run < 1e-9 || rise.abs() < 1e-9 {
+                continue;
+            }
+            // Every pass keeps to the one slope: the tab's height over half its width.
+            assert!((rise.abs() / run - 1.5 / 3.0).abs() < 1e-6, "move {k}: {rise} over {run}");
+            if rise > 0.0 {
+                ups += 1;
+                assert!((feed - t.cutting.feed).abs() < 1e-9);
+            } else {
+                downs += 1;
+                assert!(feed * -rise / hypot(run, rise) <= t.cutting.plunge_feed + 1e-6);
+            }
+        }
+        assert!(ups >= 8 && downs >= 8, "four tabs, two passes: {ups} up, {downs} down");
+    }
+
+    // What is left under the first of two tabs, on a straight side, simulated: a triangle 6 long and 1.5 high.
+    let c = Contour { tabs: Tabs { count: 2, ..tabs }, ..Contour::default() };
+    let path = contour(&rect(80.0, 50.0), &c, &t, 5.0).expect("toolpath");
+    let top: Vec<[f64; 3]> = path.moves.iter().map(Move::to).filter(|p| (p[2] - 1.5).abs() < 1e-9).collect();
+    let [a, b, ..] = top.as_slice() else { panic!("goes over the tab") };
+    let (cx, cy) = ((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0);
+    let along = if (a[0] - b[0]).abs() > (a[1] - b[1]).abs() { [1.0, 0.0] } else { [0.0, 1.0] };
+    let stock = crate::Bounds { min: [-10.0, -10.0, 0.0], max: [90.0, 60.0, 5.0] };
+    let moves: Vec<(usize, Move)> = path.moves.iter().map(|m| (0, *m)).collect();
+    let mut sim = crate::sim::Simulation::new(&stock, &[&t], &moves, 4_000_000).expect("simulated");
+    sim.seek(f64::INFINITY);
+    for (d, left) in [(0.0, 1.5), (1.0, 1.0), (-1.0, 1.0), (2.0, 0.5), (-2.0, 0.5), (3.2, 0.0), (-3.2, 0.0)] {
+        let z = sim.height_at(cx + along[0] * d, cy + along[1] * d).expect("in the stock");
+        assert!((z - left).abs() < 0.1, "{d} mm from the middle: {z}, not {left}");
+    }
+}
+
+#[test]
 fn tabs_on_arcs_keep_the_arc_and_bad_tabs_are_refused() {
     use crate::operation::Tabs;
     let t = tool();
@@ -129,9 +193,9 @@ fn tabs_on_arcs_keep_the_arc_and_bad_tabs_are_refused() {
             assert!((hypot(to[0] - centre[0], to[1] - centre[1]) - r).abs() < 1e-6, "split arcs stay on the circle");
         }
     }
-    let too_many = Contour { tabs: Tabs { count: 40, width: 6.0, height: 1.5 }, ..Contour::default() };
+    let too_many = Contour { tabs: Tabs { count: 40, width: 6.0, height: 1.5, ..Tabs::default() }, ..Contour::default() };
     assert!(contour(&circle, &too_many, &t, 5.0).is_err(), "40 tabs don't fit round a 136 mm path");
-    let too_tall = Contour { tabs: Tabs { count: 2, width: 6.0, height: 6.0 }, ..Contour::default() };
+    let too_tall = Contour { tabs: Tabs { count: 2, width: 6.0, height: 6.0, ..Tabs::default() }, ..Contour::default() };
     assert!(contour(&circle, &too_tall, &t, 5.0).is_err());
     for bad in [Tabs { count: 65, ..Tabs::default() }, Tabs { width: f64::NAN, ..Tabs::default() }, Tabs { height: 0.0, ..Tabs::default() }] {
         assert!(Contour { tabs: bad, ..Contour::default() }.validate().is_err(), "{bad:?}");

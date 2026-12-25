@@ -26,7 +26,7 @@ pub mod tools;
 pub use array::{Array, Layout};
 pub use operation::{
     Adaptive, Bore, Chamfer, Circular, Contour, Direction, Drill, EdgeRef, Engrave, FaceArea, FaceRef, Facing, KIND_IDS, Kind, Operation, Picks,
-    Pocket, Side, Slot, StepMode, Stepdown, Strategy, Surfacing, Tabs, Thread, Trace,
+    Pocket, Side, Slot, StepMode, Stepdown, Strategy, Surfacing, TabShape, Tabs, Thread, Trace,
 };
 pub use profile::{Hole, Profile, Run, RunPoint, Vertex};
 pub use project::{FORMAT, MAX_SIDECAR_BYTES, ProgramOptions, Project, Setup, legacy_sidecar_path, sidecar_path};

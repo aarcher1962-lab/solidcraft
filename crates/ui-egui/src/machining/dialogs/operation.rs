@@ -515,6 +515,11 @@ fn geometry_tab(ui: &mut egui::Ui, text: &Texts, d: &mut OpDialog) -> GeometryEd
     if let Some(tabs) = &mut d.numbers.tabs {
         ui_kit::row(ui, &text.tabs, |ui| numeric::number(ui, &mut tabs.count, 0..=solidcraft_feature_machining::operation::MAX_TABS, 0.05, ""));
         if tabs.count > 0 {
+            let shapes: Vec<&str> = text.tab_shapes.iter().map(String::as_str).collect();
+            let mut shape = TAB_SHAPES.iter().position(|s| *s == tabs.shape).unwrap_or(0);
+            if ui_kit::choice_row(ui, &text.tab_shape, "machining_op_tab_shape", &mut shape, &shapes).changed() {
+                tabs.shape = TAB_SHAPES.get(shape).copied().unwrap_or_default();
+            }
             length_row(ui, &text.tab_width, &mut tabs.width, 0.5..=100.0);
             length_row(ui, &text.tab_height, &mut tabs.height, 0.1..=100.0);
         }

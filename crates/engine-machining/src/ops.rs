@@ -8,7 +8,7 @@ use solidcraft_engine::{Result, Session};
 use solidcraft_feature_machining::toolpath::{self, Carving, Move};
 use solidcraft_feature_machining::{
     Bounds, Direction, EdgeRef, FaceArea, FaceRef, Hole, KIND_IDS, Kind, Operation, Picks, Profile, Project, Run, Setup, Side, StepMode, Strategy,
-    turned_over,
+    TabShape, turned_over,
 };
 
 use crate::{ProjectReport, geometry, parts, reply, report, store, surfacing, tools};
@@ -66,7 +66,7 @@ pub struct AddParams {
     pub stock_to_leave: Option<f64>,
     #[serde(default)]
     pub clearance: Option<f64>,
-    /// Holding tabs: any of count, width, height (mm).
+    /// Holding tabs: any of count, width, height (mm), shape (rectangular|triangular).
     #[serde(default)]
     pub tabs: Option<TabsChange>,
     /// Adaptive clearing: the widest sideways bite (mm; 0 for a tenth of the tool).
@@ -240,6 +240,9 @@ pub struct TabsChange {
     #[serde(default)]
     pub count: Option<u32>,
     #[serde(default)]
+    #[schemars(with = "Option<String>")]
+    pub shape: Option<TabShape>,
+    #[serde(default)]
     pub width: Option<f64>,
     #[serde(default)]
     pub height: Option<f64>,
@@ -306,7 +309,7 @@ pub struct EditParams {
     pub stock_to_leave: Option<f64>,
     #[serde(default)]
     pub clearance: Option<f64>,
-    /// Holding tabs: any of count, width, height (mm).
+    /// Holding tabs: any of count, width, height (mm), shape (rectangular|triangular).
     #[serde(default)]
     pub tabs: Option<TabsChange>,
     /// Adaptive clearing: the widest sideways bite (mm; 0 for a tenth of the tool).
@@ -602,6 +605,9 @@ fn apply(kind: &mut Kind, ch: &Changes) -> std::result::Result<(), String> {
                 }
                 if let Some(v) = t.height {
                     c.tabs.height = v;
+                }
+                if let Some(v) = t.shape {
+                    c.tabs.shape = v;
                 }
             }
             if let Some(v) = ch.side {

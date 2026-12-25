@@ -75,6 +75,19 @@ pub enum Direction {
 /// Most holding tabs on one contour.
 pub const MAX_TABS: u32 = 64;
 
+/// How the cutter goes over a holding tab.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabShape {
+    /// Straight up, across and straight down: a block. The cutter stands still sideways while it
+    /// goes up and down.
+    #[default]
+    Rectangular,
+    /// Up and down on a slope while it keeps moving along the outline, so it never rubs in one
+    /// place: a ridge as long as the tab at its foot, coming to an edge at its top.
+    Triangular,
+}
+
 /// Holding tabs: short bridges of material left on the deepest passes so a part cut right
 /// through stays held to the stock. Spread evenly round the outline.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -86,11 +99,12 @@ pub struct Tabs {
     pub width: f64,
     /// Each tab's height above the cut's bottom (mm).
     pub height: f64,
+    pub shape: TabShape,
 }
 
 impl Default for Tabs {
     fn default() -> Self {
-        Self { count: 0, width: 6.0, height: 1.5 }
+        Self { count: 0, width: 6.0, height: 1.5, shape: TabShape::default() }
     }
 }
 
