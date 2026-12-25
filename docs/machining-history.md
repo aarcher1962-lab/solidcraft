@@ -70,7 +70,7 @@ changed by later ones, and paths are as they were at the time.
   - Climb by default: clockwise outside, anticlockwise inside, for a clockwise spindle.
   - Moves: rapid to the clearance height, rapid to 1 mm above the stock, plunge at the plunge feed, cut at the cutting feed, rapid back up. No ramps, lead-ins or holding tabs yet: a through-cut part comes loose on the last pass.
   - Time estimate uses 3000 mm/min for rapids.
-  - The card draws the chosen operation's toolpath while it's open: cuts in the sketch colour, rapids thin and dim. The path is worked out again when the operation, the project or the design changes.
+  - The card draws the chosen operation's toolpath while it's open: cuts in orange (apart from the green stock), rapids thin and dim. The path is worked out again when the operation, the project or the design changes.
   - The library tool is copied into the operation; changing the operation's tool copies the new one in.
 - **Pocket** (bite 6): select the pocket's flat floor and click **New Pocket** (`machining.operation.add` with `kind: "pocket"`). Clears everything inside the floor's outer outline down to the floor plus the bottom offset.
   - Islands: inner loops of the floor whose wall rises (a boss standing on it) are kept, with stock to leave round them. Inner loops whose wall goes down (a hole in the floor) are ignored: the floor is cleared over them. A loop whose wall can't be read counts as an island.

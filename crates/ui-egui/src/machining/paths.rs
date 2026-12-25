@@ -191,8 +191,8 @@ fn draw_paths(
     all: &[SetupView],
     spread: Option<(u32, Layout)>,
 ) {
-    // Cuts in the sketch colour (the stock is green), rapids thin and dim.
-    let cut = egui::Stroke::new(1.5, t.sketch_accent);
+    // Cuts in orange, which stands out from the green stock; rapids thin and dim.
+    let cut = egui::Stroke::new(1.5, sim::mix(t.warning, t.error, 0.4));
     let rapid = egui::Stroke::new(1.0, t.text_dim);
     for setup in all.iter().filter(|s| !s.hidden) {
         let shown: Vec<(&Operation, &PathView)> =
