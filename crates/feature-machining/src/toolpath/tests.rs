@@ -545,3 +545,69 @@ fn the_preview_bends_arcs_and_separates_rapids() {
     }
     assert!(deep.len() > 30, "{}", deep.len());
 }
+
+#[test]
+fn tabs_placed_by_hand_are_cut_where_they_were_put() {
+    use crate::operation::Tabs;
+    let t = tool();
+    let plate = rect(80.0, 50.0);
+    // The start corner is (0, 0): one tab lies right on it, where the cutter would come down.
+    let spots = vec![[30.0, 0.0, 0.0], [80.0, 20.0, 0.0], [0.0, 0.5, 0.0]];
+    let c = Contour { tabs: Tabs { width: 6.0, height: 1.5, ..Tabs::default() }, tab_spots: Some(spots.clone()), ..Contour::default() };
+    let path = contour(&plate, &c, &t, 5.0).expect("toolpath");
+    let stock = crate::Bounds { min: [-10.0, -10.0, 0.0], max: [90.0, 60.0, 5.0] };
+    let moves: Vec<(usize, Move)> = path.moves.iter().map(|m| (0, *m)).collect();
+    let mut sim = crate::sim::Simulation::new(&stock, &[&t], &moves, 1_000_000).expect("simulated");
+    sim.seek(f64::INFINITY);
+    let off = t.diameter / 2.0;
+    let left = |x: f64, y: f64| sim.height_at(x, y).expect("in the stock");
+    // Each stands 1.5 high beside its place, and the slot is cut right down a little further on.
+    for (x, y) in [(30.0, -off), (28.0, -off), (32.0, -off), (80.0 + off, 20.0), (80.0 + off, 22.0), (-off, 0.5), (-off, 1.5)] {
+        assert!((left(x, y) - 1.5).abs() < 0.01, "a tab at {x}, {y}: {}", left(x, y));
+    }
+    for (x, y) in [(26.0, -off), (34.0, -off), (80.0 + off, 16.0), (80.0 + off, 24.0), (-off, 6.0), (40.0, 50.0 + off)] {
+        assert!(left(x, y).abs() < 0.01, "cut through at {x}, {y}: {}", left(x, y));
+    }
+    // None at all is a plain cut, whatever the count says.
+    let none = Contour { tab_spots: Some(Vec::new()), tabs: Tabs { count: 4, ..c.tabs }, ..c.clone() };
+    assert_eq!(contour(&plate, &none, &t, 5.0).expect("plain"), contour(&plate, &Contour::default(), &t, 5.0).expect("plain"));
+
+    // Two tabs keep a tab and the cutter's width apart, on their edge and round a corner.
+    let plan = TabPlan::new(std::slice::from_ref(&plate), &c, &t);
+    let span = 6.0 + t.diameter;
+    assert!(plan.fits(&spots));
+    assert!(!plan.room(&spots, [30.0 + span - 0.1, 0.0, 0.0]) && !plan.room(&spots, [30.0 - span + 0.1, 0.0, 0.0]));
+    assert!(plan.room(&spots, [30.0 + span + 0.1, 0.0, 0.0]) && plan.room(&spots, [40.0, 50.0, 0.0]));
+    assert!(!plan.room(&spots, [2.0, 0.0, 0.0]), "round the corner from the one at the start");
+    let close = Contour { tab_spots: Some(vec![[30.0, 0.0, 0.0], [35.0, 0.0, 0.0]]), ..c.clone() };
+    assert!(contour(&plate, &close, &t, 5.0).expect_err("too close").to_string().contains("too close together"));
+    // A click beside an edge lands on it.
+    let (at, away) = plan.snap([30.0, 1.0, 0.0]).expect("an edge");
+    assert!(hypot(at[0] - 30.0, at[1]) < 1e-9 && (away - 1.0).abs() < 1e-9);
+    for bad in [vec![[f64::NAN; 3]], vec![[1e9, 0.0, 0.0]], vec![[0.0; 3]; 65]] {
+        assert!(Contour { tab_spots: Some(bad), ..Contour::default() }.validate().is_err());
+    }
+}
+
+#[test]
+fn tabs_placed_by_hand_go_to_their_own_face_and_follow_arcs() {
+    use crate::operation::Tabs;
+    let t = tool();
+    let circle =
+        |x: f64, z: f64| Profile { z, vertices: vec![Vertex { x: x - 20.0, y: 0.0, bulge: 1.0 }, Vertex { x: x + 20.0, y: 0.0, bulge: 1.0 }] };
+    let outlines = [circle(0.0, 0.0), circle(100.0, -2.0)];
+    // Seen from below, Y and Z are the other way up: the design's (100, 20, 2) is at (100, -20, -2).
+    let c =
+        Contour { tabs: Tabs { count: 2, ..Tabs::default() }, tab_spots: Some(vec![[100.0, 20.0, 2.0], [0.0, -20.0, 0.0]]), ..Contour::default() };
+    let shared = shared_out(&c, &outlines, true);
+    let own: Vec<_> = shared.iter().map(|c| c.tab_spots.clone().unwrap_or_default()).collect();
+    assert_eq!(own.iter().map(Vec::len).collect::<Vec<_>>(), [1, 1]);
+    assert!(hypot(own[0][0][0], own[0][0][1] - 20.0) < 1e-9 && hypot(own[1][0][0] - 100.0, own[1][0][1] + 20.0) < 1e-9, "{own:?}");
+    for (outline, c) in outlines.iter().zip(&shared) {
+        let path = contour(outline, c, &t, 5.0).expect("toolpath");
+        let top = outline.z + 1.5;
+        let up: Vec<[f64; 3]> = path.moves.iter().map(Move::to).filter(|p| (p[2] - top).abs() < 1e-9).collect();
+        let spot = c.tab_spots.as_ref().and_then(|s| s.first()).expect("its tab");
+        assert!(!up.is_empty() && up.iter().all(|p| hypot(p[0] - spot[0], p[1] - spot[1]) < 6.0), "{up:?} near {spot:?}");
+    }
+}

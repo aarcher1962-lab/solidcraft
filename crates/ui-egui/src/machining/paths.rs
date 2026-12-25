@@ -108,6 +108,14 @@ pub(super) fn part_colour(app: &SolveApp, setup: &SetupView) -> egui::Color32 {
 /// In the Machining workspace, the toolpaths whose eyes are open; while the card is open, also the
 /// chosen setup's stock box and its work zero's axes.
 pub(crate) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj) {
+    paint_setup(app, painter, proj);
+    if let Some(placing) = app.machining.op_dialog.as_ref().and_then(|d| d.placing.as_ref()) {
+        tab_spots::paint(placing, painter, proj);
+    }
+}
+
+/// Draws the setup worked on: its stock, toolpaths and zero.
+fn paint_setup(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj) {
     let t = solidcraft_theme::Tokens::get();
     if !app.machining.open {
         if active(app) {

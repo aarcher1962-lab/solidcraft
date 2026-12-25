@@ -33,6 +33,7 @@ mod paths;
 mod sim;
 mod solid_figures;
 mod stock;
+mod tab_spots;
 mod texts;
 mod tools;
 

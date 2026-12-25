@@ -115,7 +115,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let picking_point = app.machining.setup_dialog.as_ref().and_then(|d| d.picking);
     let bodies = body::bodies(app);
     let posted = app.machining.posted.clone();
-    let error = app.machining.error.clone();
+    // Why the chosen operation can't be cut is said for as long as it is so, and no longer.
+    let problem = summary.as_ref().and_then(|s| s.as_ref().err()).cloned();
+    let error = app.machining.error.clone().or(problem);
     let page = app.machining.card_tab.min(PAGE_STOCK);
     let dragging = app.machining.dragging;
     let mut actions: Vec<Action> = Vec::new();

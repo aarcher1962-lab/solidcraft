@@ -219,6 +219,15 @@ changed by later ones, and paths are as they were at the time.
   - Triangular: it climbs over half the tab's width while moving on, crosses level for its own diameter, and comes down the same way. The level part makes up for the cutter's width: what is left is a triangle of the width and height asked for. Without it a wide cutter would shave the top off.
   - Every pass keeps to the one slope. Up goes at the cutting feed; down is held so Z never goes faster than the plunge feed. On an arc the slope is a helix (G2/G3 with Z).
 
+- **Holding tabs placed by hand** (project format 16, `Contour.tab_spots`; none spreads them evenly as before).
+  - Places are kept in design coordinates on the face's outline, so flipping a setup leaves them. The cutter's path takes each at its nearest point, on the outline it belongs to.
+  - Two keep a tab's width plus the cutter's diameter apart along the path, round corners too. The path starts between tabs, as the cutter comes down there.
+  - While they are placed, the outline is blue where one can go and red where there is no room, and clicks don't change the faces picked. The count is how many there are.
+  - `machining.outlines` gives the outlines; `toolpath::TabPlan` answers where there is room.
+- **An operation's own tool.** An operation cuts with a copy of its tool, but the dialog looked the tool up in the library by number, so one changed there since showed as another tool, and picking the right one with that number was not sent.
+  - The dialog now opens on the operation's copy, listed as "(as saved)" when the library's differs. Going to the other units and back returns to it. Any tool picked from the library is sent.
+  - The card shows why the chosen operation can't be cut only while that is so; it was kept until the next command.
+
 ## Bites
 1. Machining tab, card, sidecar project, New Setup. *(done)*
 2. Setup: stock and work origin. *(done)*
@@ -241,3 +250,4 @@ changed by later ones, and paths are as they were at the time.
 19. Flip Z, the stock's corners as the work zero, dialogs dragged by the title bar. *(done)*
 20. Machining first in the Browser, tool names that stay, a solid cutter that spins, stock round an array. *(done)*
 21. Triangular holding tabs. *(done)*
+22. Holding tabs placed by clicking, and an operation keeps its own tool. *(done)*

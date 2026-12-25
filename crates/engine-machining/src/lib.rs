@@ -36,6 +36,7 @@ const NEW_OPERATION_CONTRACT: TypedContract<ops::NewParams> = TypedContract::new
 const OPERATION_EDIT_CONTRACT: TypedContract<ops::EditParams> = TypedContract::new();
 const OPERATION_REMOVE_CONTRACT: TypedContract<ops::RemoveParams> = TypedContract::new();
 const OPERATION_MOVE_CONTRACT: TypedContract<ops::MoveParams> = TypedContract::new();
+const OUTLINES_CONTRACT: TypedContract<ops::OutlinesParams> = TypedContract::new();
 const ALIKE_CONTRACT: TypedContract<ops::AlikeParams> = TypedContract::new();
 const TOOLPATH_CONTRACT: TypedContract<ops::ToolpathParams> = TypedContract::new();
 const POST_CONTRACT: TypedContract<post::PostParams> = TypedContract::new();
@@ -143,7 +144,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              faces? ([{body, index}] for drill, bore, thread, circular (round walls), engrave, trace and chamfer (flat faces); default: every face picked), edges? ([{body, index}] for trace and chamfer; default: every edge picked), options? (the kind's own settings by name, as machining.project lists them, e.g. {pitch: 1.25} or {width: 1}), peck? (drill: mm between chip-clearing lifts, 0 none), \
              face? ({body, index}; default: the face picked in the design; flat and square to Z; a pocket's floor), \
              name?, side? (contours only: outside|inside|on), direction? (climb|conventional), bottom_offset? (mm below (-) or above the face), \
-             stock_to_leave? (mm), clearance? (mm above the stock), tabs? (contours only: {count?, width?, height?, shape? (rectangular | triangular: up and down on a slope, never standing still)}: holding tabs left on the deepest passes; count 0 for none), \
+             stock_to_leave? (mm), clearance? (mm above the stock), tabs? (contours only: {count?, width?, height?, shape? (rectangular | triangular: up and down on a slope, never standing still)}: holding tabs left on the deepest passes; count 0 for none, spread evenly; to place them by hand, options {tab_spots: [[x, y, z], ...]}, points on the faces' outlines in the design, or null), \
              load? (adaptive: widest sideways bite, mm; 0 = a tenth of the tool), level_depth? (adaptive: mm per level; 0 = twice the tool, within its flutes; the same as stepdown depth), \
              stepdown? ({mode?: auto|passes|depth, passes?, depth? (mm)}: auto is the tool's stepdown (adaptive: levels twice the tool, \
              within its flutes; drill: the peck, and the tool's stepdown a helix turn); passes: that many equal passes (drill: pecks or turns); \
@@ -424,6 +425,17 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "kind (an operation kind), faces ([{body, index}]), setup? (id: one flipped over looks from below) → faces: those, then what is like them on the same body, as an operation with \
              `alike` cuts: every flat face on the same plane, or every hole (or boss) of the same diameter; not what something stands over",
+        ),
+    CommandSpec::new("machining.outlines", "Face Outlines", solidcraft_engine::checked!("machining.outlines", ops::outlines))
+        .icon("inspect")
+        .read_only()
+        .noundo()
+        .doc_only()
+        .contract(&OUTLINES_CONTRACT)
+        .output(output_schema_for::<ops::OutlinesReport>)
+        .params(
+            "setup (id), faces ([{body, index}], flat) → flipped, outlines ([{z, vertices: [{x, y, bulge}]}]): each face's outer outline, which a contour goes round, \
+             in the setup's own coordinates (flipped: the design's x, -y, -z)",
         ),
     CommandSpec::new("machining.toolpath", "Toolpath", solidcraft_engine::checked!("machining.toolpath", ops::toolpath))
         .icon("inspect")

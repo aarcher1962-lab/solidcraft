@@ -93,9 +93,8 @@ pub(super) fn show_setup(app: &mut SolveApp, ctx: &egui::Context) {
     if let Some(what) = d.picking {
         // The card says what to click meanwhile; the dialog comes back with the point.
         let pressed = ctx.input(|i| i.pointer.primary_clicked().then(|| i.pointer.interact_pos()).flatten());
-        let in_view = |p: &egui::Pos2| ctx.layer_id_at(*p).is_none_or(|l| l.order == egui::Order::Background || ui_kit::container::is_canvas(l));
         if what == Picking::Corner {
-            if let Some(origin) = pressed.filter(in_view).and_then(|p| corners::at(ctx, p)) {
+            if let Some(origin) = pressed.filter(|p| tab_spots::in_view(ctx, *p)).and_then(|p| corners::at(ctx, p)) {
                 d.origin = origin;
                 d.picking = None;
                 ctx.request_repaint();

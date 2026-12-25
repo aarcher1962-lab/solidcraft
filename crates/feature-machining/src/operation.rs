@@ -191,6 +191,9 @@ pub struct Contour {
     pub clearance: f64,
     /// Holding tabs left on the deepest passes.
     pub tabs: Tabs,
+    /// Where each tab was placed by hand: points on the faces' outlines, in design coordinates.
+    /// `None` spreads `tabs.count` of them evenly round each outline.
+    pub tab_spots: Option<Vec<[f64; 3]>>,
     /// How the depth is split into passes.
     pub stepdown: Stepdown,
 }
@@ -205,6 +208,7 @@ impl Default for Contour {
             stock_to_leave: 0.0,
             clearance: 5.0,
             tabs: Tabs::default(),
+            tab_spots: None,
             stepdown: Stepdown::default(),
         }
     }
@@ -224,6 +228,13 @@ impl Contour {
             return Err(MachiningError::Invalid("the clearance must be between 0.5 and 500 mm".into()));
         }
         self.tabs.validate()?;
+        let spots = self.tab_spots.as_deref().unwrap_or_default();
+        if spots.len() > MAX_TABS as usize {
+            return Err(MachiningError::Invalid(format!("a contour can have at most {MAX_TABS} tabs")));
+        }
+        if !spots.iter().flatten().all(|v| v.is_finite() && v.abs() <= crate::profile::MAX_COORD) {
+            return Err(MachiningError::Invalid("a holding tab's place is out of range".into()));
+        }
         self.stepdown.validate()
     }
 }

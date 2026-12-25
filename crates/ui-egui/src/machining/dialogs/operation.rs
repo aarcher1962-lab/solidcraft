@@ -167,8 +167,8 @@ pub(in crate::machining) fn open_new_operation(app: &mut SolveApp, kind: &'stati
         setup_name: setup.name,
         kind: new_kind,
         tool,
-        original_tool: None,
         own_tool: None,
+        own: false,
         name: String::new(),
         side,
         direction,
@@ -180,6 +180,7 @@ pub(in crate::machining) fn open_new_operation(app: &mut SolveApp, kind: &'stati
         passes: None,
         tab: TAB_TOOL,
         error: None,
+        placing: None,
     };
     take_picked(app, &mut dialog, false);
     // What was picked before may be for something else: only a pick made now is refused.
@@ -194,20 +195,21 @@ pub(in crate::machining) fn open_operation(app: &mut SolveApp, setup: &SetupView
     let (side, direction, numbers) = settings(&op.kind);
     let passes = app.machining.path_of(id).and_then(|p| p.summary.as_ref().ok().map(|(n, _, _)| *n));
     app.machining.setup_dialog = None;
-    // The library's own tag wins over the copy's: it says which list the tool is in.
-    let units = tools::library_tools(app).iter().find(|t| t.id == op.tool.id).map_or_else(|| op.tool.units(), Tool::units);
+    // The library's tag, when it is of the same tool, says which list that is in.
+    let library = tools::library_tools(app);
+    let units = library.iter().find(|t| t.id == op.tool.id && t.diameter == op.tool.diameter).map_or_else(|| op.tool.units(), Tool::units);
     let mut dialog = OpDialog {
         op: Some(op.id),
         setup: setup.id,
         setup_name: setup.name.clone(),
         kind: op.kind,
         tool: Some(op.tool.id),
-        original_tool: Some(op.tool.id),
         units,
         seen: Vec::new(),
         alike: op.alike,
         shown: Default::default(),
-        own_tool: Some(op.tool),
+        own_tool: Some(Tool { units: Some(units), ..op.tool }),
+        own: true,
         name: op.name,
         side,
         direction,
@@ -215,6 +217,7 @@ pub(in crate::machining) fn open_operation(app: &mut SolveApp, setup: &SetupView
         passes,
         tab: TAB_TOOL,
         error: None,
+        placing: None,
     };
     show_cut(app, &mut dialog);
     app.machining.op_dialog = Some(dialog);
@@ -223,15 +226,20 @@ pub(in crate::machining) fn open_operation(app: &mut SolveApp, setup: &SetupView
 
 pub(super) fn show_operation(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(mut d) = app.machining.op_dialog.take() else { return };
-    // Picking in the design while the dialog is open changes what it cuts.
-    if app.session.selection != d.seen {
+    // Picking in the design while the dialog is open changes what it cuts, except while holding
+    // tabs are placed: then a click places one.
+    if d.placing.is_some() {
+        if app.session.selection != d.seen {
+            app.session.selection.clone_from(&d.seen);
+        }
+    } else if app.session.selection != d.seen {
         let shift = ctx.input(|i| i.modifiers.shift || i.modifiers.command || i.modifiers.ctrl);
         take_picked(app, &mut d, shift);
     }
     let text = Texts::new(app);
     let library = tools::library_tools(app);
-    let tool: Option<Tool> =
-        d.tool.and_then(|id| library.iter().find(|t| t.id == id).cloned().or_else(|| d.own_tool.clone().filter(|own| own.id == id)));
+    let tool = chosen_tool(&d, &library);
+    place_tabs(app, ctx, &mut d, tool.as_ref());
     let kinds: Vec<&str> = KIND_IDS.iter().map(|id| kind_label(id)).collect();
     let kind_label = kind_label(d.kind.id());
     let title = if d.op.is_some() { d.name.clone() } else { text.new_operation.replace("{kind}", kind_label) };
@@ -301,6 +309,11 @@ pub(super) fn show_operation(app: &mut SolveApp, ctx: &egui::Context) {
     }
     if pick.clear {
         d.kind.point_at(Vec::new(), Vec::new());
+        if let Kind::Contour(c) = &mut d.kind
+            && let Some(spots) = &mut c.tab_spots
+        {
+            spots.clear();
+        }
         d.error = None;
     }
     if pick.clear || pick.alike {
@@ -318,6 +331,46 @@ pub(super) fn show_operation(app: &mut SolveApp, ctx: &egui::Context) {
         ui_kit::Action::Cancel if !numeric::took_escape(ctx) => {}
         _ if close && !numeric::took_escape(ctx) => {}
         _ => app.machining.op_dialog = Some(d),
+    }
+}
+
+/// Whether two tools cut alike, whatever they are called.
+fn cuts_alike(a: &Tool, b: &Tool) -> bool {
+    Tool { id: b.id, name: b.name.clone(), units: b.units, ..a.clone() } == *b
+}
+
+/// The operation's own tool when the library has no such tool: it was changed there, or removed.
+fn own_apart<'a>(d: &'a OpDialog, library: &[Tool]) -> Option<&'a Tool> {
+    d.own_tool.as_ref().filter(|own| !library.iter().any(|t| t.id == own.id && cuts_alike(t, own)))
+}
+
+/// The tool chosen: the operation's own until another is picked, else the library's.
+fn chosen_tool(d: &OpDialog, library: &[Tool]) -> Option<Tool> {
+    let own = own_apart(d, library).filter(|_| d.own);
+    own.or_else(|| d.tool.and_then(|id| library.iter().find(|t| t.id == id))).cloned()
+}
+
+/// While holding tabs are placed by hand: takes up a click in the view, and keeps the tab count
+/// and where there is room up to date.
+fn place_tabs(app: &mut SolveApp, ctx: &egui::Context, d: &mut OpDialog, tool: Option<&Tool>) {
+    let Kind::Contour(c) = &mut d.kind else {
+        d.placing = None;
+        return;
+    };
+    // The dialog's fields edit these apart from the kind.
+    c.side = d.side.unwrap_or(c.side);
+    c.stock_to_leave = d.numbers.stock_to_leave.unwrap_or(c.stock_to_leave);
+    c.tabs = d.numbers.tabs.unwrap_or(c.tabs);
+    if let Some(placing) = &mut d.placing
+        && let Some(done) = tab_spots::click(ctx, placing, c)
+    {
+        d.error = done.err().map(str::to_string);
+    }
+    if let Err(e) = tab_spots::update(app, &mut d.placing, d.setup, &d.shown.0, c, tool) {
+        d.error = Some(e);
+    }
+    if let (Some(tabs), Some(spots)) = (&mut d.numbers.tabs, &c.tab_spots) {
+        tabs.count = u32::try_from(spots.len()).unwrap_or(u32::MAX);
     }
 }
 
@@ -382,10 +435,11 @@ fn need(kind: &Kind) -> &'static str {
     }
 }
 
-/// The Tool tab: the library's tools of the system chosen (plus the operation's own copy when the
-/// library no longer has it), and the chosen tool's sizes, feeds and picture.
+/// The Tool tab: the library's tools of the system chosen (plus the operation's own when the
+/// library has none like it), and the chosen tool's sizes, feeds and picture.
 fn tool_tab(ui: &mut egui::Ui, text: &Texts, d: &mut OpDialog, library: &[Tool], tool: Option<&Tool>) {
-    let own = d.own_tool.clone().filter(|own| !library.iter().any(|t| t.id == own.id));
+    // Named apart: the library's tool of that name may be another by now.
+    let own = own_apart(d, library).map(|own| Tool { name: tr!("ui.machining.own_tool", tool = &own.name).to_string(), ..own.clone() });
     let mut all: Vec<&Tool> = library.iter().chain(own.as_ref()).collect();
     all.sort_by(|a, b| a.list_order(b));
     if all.is_empty() {
@@ -394,18 +448,26 @@ fn tool_tab(ui: &mut egui::Ui, text: &Texts, d: &mut OpDialog, library: &[Tool],
     }
     let changed = tools::units_row(ui, &mut d.units);
     let listed: Vec<&Tool> = all.iter().copied().filter(|t| t.units() == d.units).collect();
-    if changed && let Some(t) = tool.filter(|t| t.units() != d.units) {
+    if changed && let Some(own) = d.own_tool.as_ref().filter(|own| own.units() == d.units) {
+        // Back to the operation's system: to its own tool.
+        (d.tool, d.own) = (Some(own.id), true);
+    } else if changed && let Some(t) = tool.filter(|t| t.units() != d.units) {
         // The nearest tool of the other system, one that can cut this when there is one.
         let able: Vec<&Tool> = listed.iter().copied().filter(|t| d.kind.suits(t)).collect();
         d.tool = t.nearest(able).or_else(|| t.nearest(listed.iter().copied())).map(|t| t.id);
+        d.own = false;
     }
     if listed.is_empty() {
         ui_kit::text(ui, tr!("ui.machining.no_tools_in_units"), ui_kit::Text::Note("machining_no_tools_in_units"));
         return;
     }
-    let mut index = d.tool.and_then(|id| listed.iter().position(|t| t.id == id)).unwrap_or(usize::MAX);
+    let is_own = |t: &Tool| own.as_ref().is_some_and(|own| std::ptr::eq(own, t));
+    let on_own = d.own && own.is_some();
+    let mut index = d.tool.and_then(|id| listed.iter().position(|t| t.id == id && is_own(t) == on_own)).unwrap_or(usize::MAX);
     if tools::tool_row(ui, &text.tool, "machining_op_tool", &mut index, &listed) || d.tool.is_none() {
-        d.tool = listed.get(index).or(listed.first()).map(|t| t.id);
+        let picked = listed.get(index).or(listed.first());
+        d.tool = picked.map(|t| t.id);
+        d.own = picked.is_some_and(|t| is_own(t));
     }
     if let Some(t) = tool {
         if !d.kind.suits(t) {
@@ -502,7 +564,10 @@ fn geometry_tab(ui: &mut egui::Ui, text: &Texts, d: &mut OpDialog) -> GeometryEd
         Picks::Surfaces => tr!("ui.machining.pick_any_time_surfaces"),
         _ => tr!("ui.machining.pick_any_time"),
     };
-    ui_kit::text(ui, how, ui_kit::Text::Note("machining_pick_any_time"));
+    // While tabs are placed by hand, a click places one instead.
+    if d.placing.is_none() {
+        ui_kit::text(ui, how, ui_kit::Text::Note("machining_pick_any_time"));
+    }
     let any = !d.kind.faces().is_empty() || !d.kind.edges().is_empty();
     ui.add_enabled_ui(any, |ui| edit.clear = ui_kit::button(ui, tr!("ui.machining.clear_picks"), ui_kit::Button::Small).clicked());
     if let Some(saved) = d.side {
@@ -513,8 +578,28 @@ fn geometry_tab(ui: &mut egui::Ui, text: &Texts, d: &mut OpDialog) -> GeometryEd
         }
     }
     if let Some(tabs) = &mut d.numbers.tabs {
-        ui_kit::row(ui, &text.tabs, |ui| numeric::number(ui, &mut tabs.count, 0..=solidcraft_feature_machining::operation::MAX_TABS, 0.05, ""));
-        if tabs.count > 0 {
+        let mut by_hand = matches!(&d.kind, Kind::Contour(c) if c.tab_spots.is_some());
+        // Placed by hand, the count is how many there are.
+        ui.add_enabled_ui(!by_hand, |ui| {
+            ui_kit::row(ui, &text.tabs, |ui| numeric::number(ui, &mut tabs.count, 0..=solidcraft_feature_machining::operation::MAX_TABS, 0.05, ""));
+        });
+        if ui_kit::checkbox(ui, tr!("ui.machining.tabs_by_hand"), &mut by_hand).changed()
+            && let Kind::Contour(c) = &mut d.kind
+        {
+            c.tab_spots = by_hand.then(Vec::new);
+            if by_hand {
+                tabs.count = 0;
+            }
+            d.error = None;
+        }
+        if by_hand {
+            let note = if d.shown.0.is_empty() { tr!("ui.machining.tabs_need_face") } else { tr!("ui.machining.tabs_by_hand_note") };
+            ui_kit::text(ui, note, ui_kit::Text::Note("machining_tabs_by_hand_note"));
+            if d.placing.as_ref().is_some_and(|p| !p.fits()) {
+                ui_kit::text(ui, tr!("ui.machining.tabs_crowded"), ui_kit::Text::Error("machining_tabs_crowded"));
+            }
+        }
+        if tabs.count > 0 || by_hand {
             let shapes: Vec<&str> = text.tab_shapes.iter().map(String::as_str).collect();
             let mut shape = TAB_SHAPES.iter().position(|s| *s == tabs.shape).unwrap_or(0);
             if ui_kit::choice_row(ui, &text.tab_shape, "machining_op_tab_shape", &mut shape, &shapes).changed() {
@@ -608,7 +693,8 @@ fn apply_operation(app: &mut SolveApp, d: &OpDialog) -> Result<(), String> {
         }
         Some(id) => {
             p.insert("operation".into(), json!(id));
-            if d.original_tool != Some(tool) {
+            // Its own is kept as it is, unless one was picked from the library.
+            if !d.own {
                 p.insert("tool".into(), json!(tool));
             }
         }
@@ -653,12 +739,7 @@ fn apply_operation(app: &mut SolveApp, d: &OpDialog) -> Result<(), String> {
         p.insert("stepdown".into(), json!(step));
     }
     let id = if d.op.is_some() { "machining.operation.edit" } else { "machining.operation.add" };
-    try_run(app, id, &Value::Object(p))?;
-    // One that can't be cut as set, such as with too short a tool, says so at once.
-    super::super::ensure_paths(app, app.machining.operation);
-    let made = app.machining.operation.and_then(|id| app.machining.path_of(id));
-    if let Some(why) = made.and_then(|path| path.summary.as_ref().err().cloned()) {
-        app.machining.error = Some(why);
-    }
-    Ok(())
+    // One that can't be cut as set, such as with too short a tool: the card says so for as long
+    // as that is so.
+    try_run(app, id, &Value::Object(p)).map(|_| ())
 }

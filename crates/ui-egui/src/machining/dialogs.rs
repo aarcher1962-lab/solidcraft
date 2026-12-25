@@ -11,6 +11,7 @@ use solidcraft_feature_machining::{
     Array, Bounds, Direction, EdgeRef, FaceRef, KIND_IDS, Kind, Layout, Picks, ProgramOptions, Side, StepMode, Stock, Strategy, WorkOrigin,
 };
 
+use super::tab_spots::{self, Placing};
 use super::{
     Action, BodyStock, DIRECTIONS, EDITOR_TABS, Numbers, SIDES, STEP_MODES, SetupView, TAB_GEOMETRY, TAB_HEIGHTS, TAB_PASSES, TAB_SHAPES, TAB_TOOL,
     Texts, chosen, chosen_operation, form, length_row, mm, numeric, plain_error, refresh, settings, setups, stock_page, tools,
@@ -76,10 +77,10 @@ pub(super) struct OpDialog {
     /// The kind with its face or holes, side and direction; the lengths are in `numbers`.
     kind: Kind,
     tool: Option<u32>,
-    /// The tool the operation had when the dialog opened (an edit sends a tool only when changed).
-    original_tool: Option<u32>,
-    /// The operation's own copy of its tool, for one the library no longer has.
+    /// The operation's own copy of its tool, which it cuts with whatever became of the library's.
     own_tool: Option<Tool>,
+    /// That copy is the tool chosen, not the library's of the same number.
+    own: bool,
     name: String,
     side: Option<Side>,
     direction: Option<Direction>,
@@ -96,6 +97,8 @@ pub(super) struct OpDialog {
     passes: Option<u64>,
     tab: usize,
     error: Option<String>,
+    /// While holding tabs are placed by hand: the outlines they go on.
+    pub(super) placing: Option<Placing>,
 }
 
 /// Runs `id`; on success the card shows the project it reports and its new setup or operation.

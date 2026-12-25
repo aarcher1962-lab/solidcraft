@@ -192,6 +192,17 @@ fn holding_tabs_are_set_through_the_commands() {
     s.execute("machining.operation.edit", &json!({"operation": op, "tabs": {"height": 20}})).expect("stored");
     let refused = s.execute("machining.toolpath", &json!({"operation": op})).expect_err("too tall");
     assert!(refused.to_string().contains("tabs"), "{refused}");
+    // Placed by hand: the count follows, and the tab is where it was put.
+    let outline = s.execute("machining.outlines", &json!({"setup": 1, "faces": [{"body": "Plate", "index": bottom}]})).expect("outline");
+    let corner = &outline["outlines"][0]["vertices"][0];
+    let spot = [corner["x"].as_f64().expect("x").signum() * 20.0, corner["y"].as_f64().expect("y"), model_low];
+    let placed = s
+        .execute("machining.operation.edit", &json!({"operation": op, "tabs": {"height": 1.5, "count": 9}, "options": {"tab_spots": [spot]}}))
+        .expect("placed");
+    assert_eq!(placed["project"]["setups"][0]["operations"][0]["tabs"]["count"], 1);
+    let path = s.execute("machining.toolpath", &json!({"operation": op})).expect("toolpath");
+    assert!(at_tab_top(&path));
+    s.execute("machining.operation.edit", &json!({"operation": op, "options": {"tab_spots": null}})).expect("spread again");
     // Out of range: refused, changing nothing.
     assert!(s.execute("machining.operation.edit", &json!({"operation": op, "tabs": {"count": 1000}})).is_err());
     s.execute("machining.operation.edit", &json!({"operation": op, "tabs": {"count": 0, "height": 1.5}})).expect("no tabs");

@@ -1,7 +1,7 @@
 //! The Operation dialog's fields that only some kinds have: on the Geometry tab, what is cut; on
 //! the Passes tab, how. Each edits the dialog's copy of the kind.
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use solidcraft_feature_machining::operation::{MAX_SIDE_PASSES, MAX_THREAD_PASSES};
 use solidcraft_feature_machining::tools::{Shape, Tool};
 use solidcraft_feature_machining::{FaceArea, Kind, Strategy, Surfacing};
@@ -33,7 +33,10 @@ const THREADS: &[(&str, f64)] = &[
 
 /// The settings only this kind has, as `machining.operation.add` takes them in `options`.
 pub(super) fn options(kind: &Kind) -> Map<String, Value> {
-    if matches!(kind, Kind::Contour(_) | Kind::Pocket(_) | Kind::Adaptive(_) | Kind::Drill(_)) {
+    if let Kind::Contour(c) = kind {
+        return [("tab_spots".to_string(), json!(c.tab_spots))].into_iter().collect();
+    }
+    if matches!(kind, Kind::Pocket(_) | Kind::Adaptive(_) | Kind::Drill(_)) {
         return Map::new();
     }
     match serde_json::to_value(kind) {

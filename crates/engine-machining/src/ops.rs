@@ -7,8 +7,8 @@ use solidcraft_engine::params::bad;
 use solidcraft_engine::{Result, Session};
 use solidcraft_feature_machining::toolpath::{self, Carving, Move};
 use solidcraft_feature_machining::{
-    Bounds, Direction, EdgeRef, FaceArea, FaceRef, Hole, KIND_IDS, Kind, Operation, Picks, Profile, Project, Run, Setup, Side, StepMode, Strategy,
-    TabShape, turned_over,
+    Bounds, Contour, Direction, EdgeRef, FaceArea, FaceRef, Hole, KIND_IDS, Kind, Operation, Picks, Profile, Project, Run, Setup, Side, StepMode,
+    Strategy, TabShape, turned_over,
 };
 
 use crate::{ProjectReport, geometry, parts, reply, report, store, surfacing, tools};
@@ -448,6 +448,40 @@ pub(crate) fn alike(s: &mut Session, p: &Value) -> Result<Value> {
     reply(CMD, AlikeReport { faces })
 }
 
+/// `machining.outlines`'s parameters.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OutlinesParams {
+    /// The setup that cuts them: one flipped over looks from below.
+    pub setup: u32,
+    /// The flat faces: `{body, index, name?}`.
+    #[schemars(with = "Vec<Value>")]
+    pub faces: Vec<FaceRef>,
+}
+
+/// What `machining.outlines` returns.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct OutlinesReport {
+    /// The setup is flipped: the design's point is (x, -y, -z).
+    pub flipped: bool,
+    /// Each face's outer outline, `{z, vertices: [{x, y, bulge}]}`, in the setup's own coordinates.
+    #[schemars(with = "Vec<Value>")]
+    pub outlines: Vec<Profile>,
+}
+
+/// The outlines a contour of some faces goes round.
+pub(crate) fn outlines(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "machining.outlines";
+    let a: OutlinesParams = parse(CMD, p)?;
+    if a.faces.len() > solidcraft_feature_machining::operation::MAX_PICKS {
+        return Err(bad(CMD, format!("one operation takes at most {} faces", solidcraft_feature_machining::operation::MAX_PICKS)));
+    }
+    let flipped =
+        store::with(s, CMD, |entry| entry.project.setup(a.setup).map(|x| x.origin.flip).ok_or_else(|| bad(CMD, format!("no setup {}", a.setup))))?;
+    let outlines = a.faces.iter().map(|f| geometry::face_profile(s, CMD, f, flipped)).collect::<Result<Vec<_>>>()?;
+    reply(CMD, OutlinesReport { flipped, outlines })
+}
+
 fn kind_of(cmd: &str, id: &str) -> Result<Kind> {
     Kind::new(id).ok_or_else(|| bad(cmd, format!("unknown `kind` `{id}` (expected one of {})", KIND_IDS.join(", "))))
 }
@@ -515,7 +549,11 @@ pub(crate) fn compute(s: &mut Session, cmd: &str, op: &Operation, stock: &Bounds
     let tool = &op.tool;
     let holes = |rounds: Vec<(Hole, bool)>| rounds.into_iter().map(|(h, _)| h).collect::<Vec<_>>();
     match (&op.kind, shapes(s, cmd, &op.kind, op.alike, cut)?) {
-        (Kind::Contour(c), Shapes::Flats(all)) => toolpath::in_turn(&all, |p| p, |p| toolpath::contour(p, c, tool, top)),
+        (Kind::Contour(c), Shapes::Flats(all)) => {
+            let own = toolpath::shared_out(c, &all, cut.flip);
+            let each: Vec<(Profile, Contour)> = all.into_iter().zip(own).collect();
+            toolpath::in_turn(&each, |(p, _)| p, |(p, c)| toolpath::contour(p, c, tool, top))
+        }
         (Kind::Pocket(p), Shapes::Regions(all)) => {
             toolpath::in_turn(&all, |r| &r.0, |(outer, islands)| toolpath::pocket(outer, islands, p, tool, top))
         }
@@ -720,6 +758,15 @@ fn set_options(kind: &mut Kind, options: &Map<String, Value>) -> std::result::Re
     Ok(())
 }
 
+/// The tab count of a contour whose tabs are placed by hand is how many there are.
+fn count_placed(kind: &mut Kind) {
+    if let Kind::Contour(c) = kind
+        && let Some(spots) = &c.tab_spots
+    {
+        c.tabs.count = u32::try_from(spots.len()).unwrap_or(u32::MAX);
+    }
+}
+
 /// The values every kind has.
 fn set(direction: &mut Direction, bottom_offset: &mut f64, stock_to_leave: &mut f64, clearance: &mut f64, ch: &Changes) {
     if let Some(v) = ch.direction {
@@ -805,6 +852,7 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> Result<Value> {
     };
     apply(&mut kind, &changes).map_err(|e| bad(CMD, e))?;
     set_options(&mut kind, &a.options.unwrap_or_default()).map_err(|e| bad(CMD, e))?;
+    count_placed(&mut kind);
     let parts = parts(s);
     let (operation, entry) = store::edit(s, CMD, |project: &mut Project| {
         let id = project.add_operation(a.setup, a.name.as_deref(), tool, kind).map_err(|e| bad(CMD, e.to_string()))?;
@@ -855,6 +903,7 @@ pub(crate) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     }
     apply(&mut kind, &changes).map_err(|err| bad(CMD, err))?;
     set_options(&mut kind, &e.options.unwrap_or_default()).map_err(|err| bad(CMD, err))?;
+    count_placed(&mut kind);
     let parts = parts(s);
     let ((), entry) = store::edit(s, CMD, |project: &mut Project| {
         project

@@ -22,6 +22,7 @@ mod pocket;
 mod round;
 mod slot;
 mod surfacing;
+mod tabs;
 pub use adaptive::adaptive;
 pub use contour::contour;
 pub use drill::{PLUNGE_FIT, drill};
@@ -34,6 +35,7 @@ pub use pocket::{MAX_ISLANDS, MAX_RINGS, pocket};
 pub use round::{bore, circular, thread};
 pub use slot::{is_slot, slot};
 pub use surfacing::{Flow, surfacing};
+pub use tabs::{TabPlan, shared_out};
 
 /// Most depth passes one operation makes.
 pub const MAX_PASSES: usize = 10_000;
