@@ -35,7 +35,7 @@ cargo run --release -p solidcraft
   - `browser.rs`, `body.rs`, `copies.rs`, `sim.rs`, `tools.rs`; pictures in `figures.rs` and
     `solid_figures.rs`.
 - `assets/locales/pending/machining.json`: every string, English only.
-- SpaceMouse keys by mode (Sketch, Model, Machining): `crates/ui-egui/src/key_modes.rs`,
+- SpaceMouse keys by mode (Sketch, Model, Machining, Drawing): `crates/ui-egui/src/key_modes.rs`,
   `apps/solidcraft/src/driver_keys.rs`, `crates/threedx-client`; see `docs/3d-mouse.md`.
 - Tests: `tests.rs` beside the file they test; engine tests in `crates/engine-machining/tests/`.
 - Upstream files touched, a few lines each: `Cargo.toml`, `crates/engine-app`,

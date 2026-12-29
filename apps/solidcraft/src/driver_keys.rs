@@ -1,4 +1,4 @@
-//! The 3Dconnexion driver is told whether the user is in a sketch, the model or Machining, so the
+//! The 3Dconnexion driver is told whether the user is in a sketch, the model, Machining or Drawing, so the
 //! numbered keys of a SpaceMouse Enterprise can do something else in each (fork-only, Windows;
 //! docs/3d-mouse.md). The keys are assigned in 3Dconnexion Settings; what they can do is
 //! `solidcraft_ui_egui::key_modes`. The cap is not part of this: `space_mouse.rs` reads it.

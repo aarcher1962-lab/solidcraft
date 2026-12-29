@@ -51,7 +51,7 @@ With 3DxWare on Windows, SolidCraft follows 3DxWare's profile for it when there 
 ### Keys that follow the mode (Windows, this fork)
 
 With 3DxWare 10 on 64-bit Windows, SolidCraft tells the driver whether you are in a **sketch**, the
-**model** or **Machining**, and the driver keeps separate assignments of the keys for each. So the
+**model**, **Machining** or **Drawing**, and the driver keeps separate assignments of the keys for each. So the
 12 numbered keys of a SpaceMouse Enterprise can do something else in each mode, and its display
 changes with them.
 
@@ -70,7 +70,7 @@ you are typing in a field.
 The parts: `crates/threedx-client` (`modes.rs`, `windows.rs`) talks to the driver's `TDxNavLib.dll`,
 loaded from the Windows system folder and never bundled; `crates/ui-egui/src/key_modes.rs` says
 which mode it is and what each offers; `apps/solidcraft/src/driver_keys.rs` joins the two. The mode
-ids `sketch`, `model` and `machining` never change: the driver keeps the keys under them.
+ids `sketch`, `model`, `machining` and `drawing` never change: the driver keeps the keys under them.
 
 On Linux SolidCraft reads the 3D mouse through `spacenavd` when that daemon runs (its socket
 `/var/run/spnav.sock`), so what you set in `spnavcfg` (swapped or inverted axes, sensitivity, dead

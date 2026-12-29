@@ -1,6 +1,6 @@
 //! What a 3D mouse's own driver is told so that its keys can do something else in each mode
 //! (fork-only; the desktop app passes it on, `apps/solidcraft/src/driver_keys.rs`): the mode the
-//! user is in, Sketch, Model or Machining, and the commands a key can be given in each.
+//! user is in, Sketch, Model, Machining or Drawing, and the commands a key can be given in each.
 //!
 //! The keys are assigned in the driver's own settings. A press comes back as the id of its
 //! command, and runs under the same conditions as the buttons mapped in Preferences.
@@ -14,10 +14,11 @@ pub enum KeyMode {
     Sketch,
     Model,
     Machining,
+    Drawing,
 }
 
 impl KeyMode {
-    pub const ALL: [Self; 3] = [Self::Sketch, Self::Model, Self::Machining];
+    pub const ALL: [Self; 4] = [Self::Sketch, Self::Model, Self::Machining, Self::Drawing];
 
     /// What the driver keeps the mode's keys under: never change one, or its keys are lost.
     pub fn id(self) -> &'static str {
@@ -25,6 +26,7 @@ impl KeyMode {
             Self::Sketch => "sketch",
             Self::Model => "model",
             Self::Machining => "machining",
+            Self::Drawing => "drawing",
         }
     }
 
@@ -33,26 +35,30 @@ impl KeyMode {
             Self::Sketch => "Sketch",
             Self::Model => "Model",
             Self::Machining => "Machining",
+            Self::Drawing => "Drawing",
         }
     }
 
-    /// Whether a ribbon tab's commands are offered in this mode. Model is all that is neither a
-    /// sketch nor machining.
+    /// Whether a ribbon tab's commands are offered in this mode. Model is all that none of the
+    /// others has.
     fn offers(self, tab: &str) -> bool {
         match self {
             Self::Sketch => tab == "SKETCH",
             Self::Machining => tab == crate::machining::TAB,
-            Self::Model => tab != "SKETCH" && tab != crate::machining::TAB && !tab.starts_with("DRAWING"),
+            Self::Drawing => crate::workspace::drawing_tab(tab),
+            Self::Model => tab != "SKETCH" && tab != crate::machining::TAB && !crate::workspace::drawing_tab(tab),
         }
     }
 }
 
-/// The mode the user is in: a sketch being edited, else the Machining workspace, else the model.
+/// The mode the user is in: a sketch being edited (on a sheet too), else the workspace.
 pub fn current(app: &SolveApp) -> KeyMode {
     if crate::workspace::where_now(app).first() == Some(&"SKETCH") {
         KeyMode::Sketch
     } else if crate::machining::active(app) {
         KeyMode::Machining
+    } else if crate::drawing_workspace::active(app) {
+        KeyMode::Drawing
     } else {
         KeyMode::Model
     }
@@ -86,7 +92,7 @@ pub fn commands(app: &SolveApp, mode: KeyMode) -> Vec<KeyCategory> {
     ];
     for spec in solidcraft_engine::command_specs() {
         let Some((tab, panel)) = crate::workspace::destination(spec).filter(|(tab, _)| mode.offers(tab)) else { continue };
-        if spec.planned.is_some() {
+        if !known(spec.id) {
             continue;
         }
         let label = format!("{} › {}", app.tr_label(crate::workspace::tab_label(tab)), app.tr_label(panel));
@@ -99,8 +105,14 @@ pub fn commands(app: &SolveApp, mode: KeyMode) -> Vec<KeyCategory> {
     categories
 }
 
+/// Whether the command `id` exists and does something. The Drawing ribbon's tools do, though the
+/// engine lists them as planned: their buttons open the tool's panel.
 fn known(id: &str) -> bool {
-    solidcraft_engine::find_command(id).is_some_and(|spec| spec.planned.is_none())
+    solidcraft_engine::find_command(id).is_some_and(|spec| spec.planned.is_none()) || opens_in_drawing(id)
+}
+
+fn opens_in_drawing(id: &str) -> bool {
+    solidcraft_engine::find_command(id).is_some() && crate::drawing_workspace::can_open_options(id)
 }
 
 /// What the command `id` of [`commands`] does; nothing for an id that is none of them.
@@ -122,7 +134,12 @@ pub fn run(app: &mut SolveApp, ctx: &egui::Context, pressed: &[String], raw: &mu
             && buttons_active(app, ctx, raw.focused)
             && !behind_card(ctx, &job)
         {
-            run_button_job(app, &job, app.space_mouse.keyboard, raw);
+            // A Drawing tool starts as from its ribbon button, which doesn't ask the engine either.
+            if crate::drawing_workspace::active(app) && opens_in_drawing(id) {
+                app.start(id);
+            } else {
+                run_button_job(app, &job, app.space_mouse.keyboard, raw);
+            }
         }
     }
 }
@@ -153,6 +170,7 @@ mod tests {
             (KeyMode::Sketch, "sketch.line", "solid.extrude"),
             (KeyMode::Model, "solid.extrude", "machining.contour"),
             (KeyMode::Machining, "machining.contour", "sketch.line"),
+            (KeyMode::Drawing, "drawing.view.base.planned", "solid.extrude"),
         ] {
             let offered = ids(&h.app, mode);
             assert!(offered.iter().any(|id| id == own) && !offered.iter().any(|id| id == other), "{mode:?}");
@@ -165,6 +183,40 @@ mod tests {
         }
         assert_eq!(job("view:sideways"), None);
         assert_eq!(job("no.such_command"), None);
+    }
+
+    /// The keys the Drawing profile starts with: each is offered, and Base View's opens its panel.
+    #[test]
+    fn a_drawing_tools_key_opens_it_as_its_ribbon_button_does() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 3})).unwrap();
+        crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.frames(4);
+        assert_eq!(current(&h.app), KeyMode::Drawing);
+        let offered = ids(&h.app, KeyMode::Drawing);
+        for id in [
+            "drawing.view.base.planned",
+            "drawing.view.section.planned",
+            "drawing.view.detail.planned",
+            "drawing.dimension",
+            "drawing.centre_mark",
+            "drawing.centre_line",
+            "drawing.note",
+            "drawing.balloon",
+            "drawing.parts_list",
+            "drawing.update.planned",
+            "edit.undo",
+            "drawing.export",
+        ] {
+            assert!(offered.iter().any(|offered| offered == id), "{id}");
+        }
+        assert!(!offered.iter().any(|id| id == "drawing.hatch"), "not built yet");
+        let mut raw = egui::RawInput { focused: true, ..Default::default() };
+        run(&mut h.app, &egui::Context::default(), &["drawing.view.base.planned".into()], &mut raw);
+        h.frames(3);
+        assert!(h.widget("Finish").is_some(), "Base View's panel is open");
     }
 
     #[test]
