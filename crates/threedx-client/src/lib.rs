@@ -1,6 +1,6 @@
-//! A client of the 3Dconnexion driver (3DxWare) on macOS.
+//! A client of the 3Dconnexion driver (3DxWare), on macOS and Windows.
 //!
-//! The driver's helper app opens the device exclusively while it runs, so reading the HID device
+//! On macOS the driver's helper app opens the device exclusively while it runs, so reading the HID device
 //! directly fails then. The driver offers its own client API instead, in
 //! `3DconnexionClient.framework`: an app registers with the driver and gets the cap's six axes
 //! (after the user's 3DxWare settings) and the buttons as messages on a run loop.
@@ -9,6 +9,9 @@
 //! the app runs without the driver installed ([`Error::NotInstalled`]). The framework is never
 //! bundled or redistributed; its declarations here are our own. On other platforms [`start`]
 //! returns [`Error::Unsupported`].
+//!
+//! On Windows [`Modes`] tells the driver which mode the app is in, for keys that do something else
+//! in each.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -16,6 +19,11 @@ use std::fmt;
 
 #[cfg(target_os = "macos")]
 mod macos;
+mod modes;
+#[cfg(all(target_os = "windows", target_pointer_width = "64"))]
+mod windows;
+
+pub use modes::{Category, Command, CommandSet, Modes};
 
 /// What the driver reports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,7 +41,7 @@ pub enum Event {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
-    /// Not macOS.
+    /// Not on this system.
     Unsupported,
     /// The driver's framework is not installed (or not loadable).
     NotInstalled,
@@ -52,7 +60,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Unsupported => write!(f, "the 3Dconnexion driver client only exists on macOS"),
+            Error::Unsupported => write!(f, "the 3Dconnexion driver client does not exist on this system"),
             Error::NotInstalled => write!(f, "the 3Dconnexion driver is not installed"),
             Error::MissingSymbol(name) => write!(f, "the 3Dconnexion driver lacks {name}"),
             Error::Handlers(code) => write!(f, "the 3Dconnexion driver refused the handlers (error {code})"),

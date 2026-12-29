@@ -1,13 +1,16 @@
 [package]
 name = "solidcraft-3dx-client"
-description = "SolidCraft: a client of the 3Dconnexion driver on macOS (3DxWare), loaded at run time"
+description = "SolidCraft: a client of the 3Dconnexion driver (3DxWare) on macOS and Windows, loaded at run time"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
 
-# The workspace lints, except unsafe_code: denied, not forbidden, so that src/macos.rs can allow
-# it: loading a framework and calling through its function pointers has no safe API. Keep the rest
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+
+# The workspace lints, except unsafe_code: denied, not forbidden, so that src/macos.rs and
+# src/windows.rs can allow it: loading a library and calling through its function pointers has no safe API. Keep the rest
 # in sync with [workspace.lints].
 [lints.rust]
 unsafe_code = "deny"
