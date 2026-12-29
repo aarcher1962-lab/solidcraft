@@ -37,7 +37,7 @@ run_step() {
             ;;
         tests) cargo test -p solidcraft-feature-machining --lib ;;
         lint) CARGO_BUILD_JOBS=2 cargo clippy "${crates[@]}" --lib "${slim[@]}" "${ui[@]}" -- -D warnings ;;
-        engine) cargo test -p solidcraft-engine-machining --no-fail-fast "${slim[@]}" ;;
+        engine) CARGO_BUILD_JOBS=2 cargo test -p solidcraft-engine-machining --no-fail-fast "${slim[@]}" ;;
         lists) cargo xtask lists ;;
         build) CARGO_BUILD_JOBS=2 cargo build -p solidcraft "${slim[@]}" "${ui[@]}" ;;
     esac
