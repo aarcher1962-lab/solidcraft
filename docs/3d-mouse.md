@@ -48,6 +48,30 @@ With 3DxWare on Windows, SolidCraft follows 3DxWare's profile for it when there 
 3DxWare's object mode (tilt to roll, twist to spin) until there is. The mouse-wheel turns that
 3DxWare makes from the cap's motion are ignored, so the view doesn't zoom in steps as the cap tilts.
 
+### Keys that follow the mode (Windows, this fork)
+
+With 3DxWare 10 on 64-bit Windows, SolidCraft tells the driver whether you are in a **sketch**, the
+**model** or **Machining**, and the driver keeps separate assignments of the keys for each. So the
+12 numbered keys of a SpaceMouse Enterprise can do something else in each mode, and its display
+changes with them.
+
+To assign them, go into the mode in SolidCraft, open 3Dconnexion Settings and give each key a
+command from SolidCraft's list: the mode's ribbon commands, undo, redo and save, the views, and Esc,
+Enter, Delete, Tab and Space. Repeat in the other modes. A key runs its command as SolidCraft's own
+button would, only in the window that has the focus, and not while a menu or Preferences is open or
+you are typing in a field.
+
+- 3DxWare keeps these keys in a profile of their own (`SolidCraft`), apart from the one it had for
+  `solidcraft.exe` (`solidcraft-KMJ`), so keys mapped there have to be mapped again here.
+- The cap is not part of this. Its axes still come from `solidcraft-KMJ` and Preferences.
+- **Navigate with the 3D mouse** off (Preferences › 3D mouse) disconnects, and the old profile
+  applies again. Without the driver nothing changes.
+
+The parts: `crates/threedx-client` (`modes.rs`, `windows.rs`) talks to the driver's `TDxNavLib.dll`,
+loaded from the Windows system folder and never bundled; `crates/ui-egui/src/key_modes.rs` says
+which mode it is and what each offers; `apps/solidcraft/src/driver_keys.rs` joins the two. The mode
+ids `sketch`, `model` and `machining` never change: the driver keeps the keys under them.
+
 On Linux SolidCraft reads the 3D mouse through `spacenavd` when that daemon runs (its socket
 `/var/run/spnav.sock`), so what you set in `spnavcfg` (swapped or inverted axes, sensitivity, dead
 zones) applies as it does in other programs, and no udev rule is needed. With nothing set there,

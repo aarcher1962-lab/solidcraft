@@ -35,6 +35,8 @@ mod desktop_theme;
 mod desktop_transparency;
 mod device_lost;
 mod device_recovery;
+#[cfg(target_os = "windows")]
+mod driver_keys;
 mod gpu_probe;
 #[cfg(target_os = "windows")]
 mod local_zone;
@@ -153,6 +155,9 @@ struct App {
     /// Started by the setup's last step.
     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     space_mouse: Option<space_mouse::SpaceMouse>,
+    /// The 3D mouse's driver told of the mode, for keys that do something else in each.
+    #[cfg(target_os = "windows")]
+    driver_keys: driver_keys::DriverKeys,
     #[cfg(target_os = "macos")]
     native_menu: Option<native_menu::NativeMenu>,
     /// A device's own app moving the view (Preferences › Navigation, off by default).
@@ -424,6 +429,8 @@ impl eframe::App for App {
                 space_mouse.tick(&mut self.solve, ctx);
             }
         }
+        #[cfg(target_os = "windows")]
+        self.driver_keys.tick(&self.solve, ctx);
         // Every frame, so switching the bridge off reaches the reader while a picker is open too.
         self.nav_bridge.tick(&mut self.solve, ctx);
         // After the bridge: it names its own app for Preferences first.
@@ -479,6 +486,8 @@ impl eframe::App for App {
         if let Some(seen) = self.nav_bridge.buttons().or_else(|| self.openaxis.buttons()).or(read) {
             solidcraft_ui_egui::space_mouse::buttons_hook(&mut self.solve, ctx, seen, raw);
         }
+        #[cfg(target_os = "windows")]
+        self.driver_keys.raw_input_hook(&mut self.solve, ctx, raw);
         self.solve.raw_input_hook_with_input(ctx, raw, self.pointers.take(ctx.pixels_per_point()));
     }
     /// A frame's UI: the starting page while the setup runs (in the saved language and fonts),
@@ -2912,6 +2921,8 @@ pub fn run() -> eframe::Result {
             unkept: Vec::new(),
             #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             space_mouse: None,
+            #[cfg(target_os = "windows")]
+            driver_keys: driver_keys::DriverKeys::default(),
             #[cfg(target_os = "macos")]
             native_menu: None,
             nav_bridge,

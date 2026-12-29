@@ -195,6 +195,7 @@ pub mod joint_drag;
 pub(crate) mod joint_handles;
 pub(crate) mod joint_references;
 pub(crate) mod joint_symbols;
+pub mod key_modes;
 pub(crate) mod keyboard_profiles;
 pub mod keymap;
 #[cfg(test)]

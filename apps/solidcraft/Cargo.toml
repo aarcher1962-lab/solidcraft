@@ -117,6 +117,8 @@ hidapi = { workspace = true, default-features = false, features = ["windows-nati
 wry = { version = "0.58", default-features = false }
 # The main window's handle for src/native_frame.rs (already in the tree through eframe and winit).
 raw-window-handle = { workspace = true }
+# The 3D mouse's driver told of the app's mode (src/driver_keys.rs).
+solidcraft-3dx-client = { workspace = true }
 # Native crash capture (src/native_crash.rs): the exception filter, the faulting module, a minidump.
 # The window's resize border, DPI size, class icon and DWM frame (src/native_frame.rs): the window
 # procedure, hit test, DPI, the exe's icon, the shadow.
