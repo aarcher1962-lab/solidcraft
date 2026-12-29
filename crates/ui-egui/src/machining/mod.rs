@@ -51,7 +51,7 @@ use stock::{BodyStock, drafted, stock_page};
 use texts::Texts;
 
 /// The ribbon tab's registry name.
-pub const TAB: &str = "MACHINING";
+pub const TAB: &str = solidcraft_engine::ribbon::MACHINING_TAB;
 
 /// The ribbon tab's label, the same in every language (fork text is English only).
 pub const TAB_LABEL: &str = "Machining";

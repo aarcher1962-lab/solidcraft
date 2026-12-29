@@ -18,6 +18,7 @@ cd "$(dirname "$0")/../.." || exit 1
 logs=${MACHINING_LOGS:-${TMPDIR:-/tmp}/machining}
 mkdir -p "$logs"
 export CARGO_INCREMENTAL=0
+export RUSTC_WRAPPER=$PWD/scripts/machining/one-heavy.sh
 slim=(--config profile.dev.debug=false --config profile.dev.codegen-units=256)
 ui=(--config profile.dev.package.solidcraft-ui-egui.opt-level=0)
 crates=(-p solidcraft-feature-machining -p solidcraft-engine-machining -p solidcraft-ui-egui)

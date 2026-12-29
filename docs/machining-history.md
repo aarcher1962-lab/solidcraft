@@ -258,3 +258,4 @@ changed by later ones, and paths are as they were at the time.
 21. Triangular holding tabs. *(done)*
 22. Holding tabs placed by clicking, and an operation keeps its own tool. *(done)*
 23. Setups shown and hidden, tools and hover in the Browser. *(done)*
+24. Merged SolidCraft 0.76.0: the ribbon's sections and labels are now in `crates/engine/src/ribbon.rs`, Rust is 1.100.1, and `scripts/machining/one-heavy.sh` compiles the biggest crates one at a time. *(done)*

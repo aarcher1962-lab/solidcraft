@@ -121,6 +121,10 @@ def shot(name):
 
 def open_machining():
     """The Machining workspace, with a setup on the sample plate."""
+    for _ in range(40):  # the first frames can take a while on a busy machine
+        if handles("ribbon:workspace"):
+            break
+        time.sleep(0.5)
     for end in (":Close", ":Discard all", ":Later"):
         for x in [x for x in handles() if x["name"].endswith(end)][:1]:
             at(x["x"], x["y"])
