@@ -71,6 +71,35 @@ pub struct KeyCategory {
     pub commands: Vec<(String, String)>,
 }
 
+/// The views kept on a key: held it saves the view shown, pressed it goes back to it. They are the
+/// design's own named views, so they stay with it and are listed in the Browser. The driver's own
+/// saved views can't be used: they need the driver to hold the camera.
+const SAVED_VIEWS: [&str; 3] = ["V1", "V2", "V3"];
+const SAVE_VIEW: &str = "save_view:";
+const SHOW_VIEW: &str = "show_view:";
+
+/// The saved view `id` is about, and whether it saves it.
+fn saved_view(id: &str) -> Option<(&'static str, bool)> {
+    let (name, save) = id.strip_prefix(SAVE_VIEW).map(|name| (name, true)).or_else(|| id.strip_prefix(SHOW_VIEW).map(|name| (name, false)))?;
+    SAVED_VIEWS.iter().find(|view| **view == name).map(|view| (*view, save))
+}
+
+fn run_saved_view(app: &mut SolveApp, name: &str, save: bool) {
+    // A sheet has no camera to keep.
+    if crate::drawing_workspace::active(app) {
+        return;
+    }
+    if save {
+        if crate::browser::save_view(app, Some(name)).is_some() {
+            app.set_status(tr!(app, "ui.machining.key_view_saved", view = name), false);
+        }
+    } else if app.session.doc.named_views.iter().any(|view| view.name == name) {
+        crate::browser::restore_saved_view(app, name);
+    } else {
+        app.set_status(tr!(app, "ui.machining.key_view_none", view = name), true);
+    }
+}
+
 const VIEW: &str = "view:";
 const KEY: &str = "key:";
 const VIEWS: [&str; 9] = ["home", "fit", "top", "front", "right", "left", "back", "bottom", "iso"];
@@ -81,6 +110,9 @@ const KEYS: [(&str, ButtonKey); 5] =
 /// keys, then the mode's commands under their places in the ribbon.
 pub fn commands(app: &SolveApp, mode: KeyMode) -> Vec<KeyCategory> {
     let named = |id: String| {
+        if let Some((view, save)) = saved_view(&id) {
+            return (id, if save { format!("Save View {view}") } else { format!("Restore View {view}") });
+        }
         let label = job(&id).map(|job| crate::prefs::button_job_label(app, false, Some(&job))).unwrap_or_default();
         (id, label)
     };
@@ -90,6 +122,10 @@ pub fn commands(app: &SolveApp, mode: KeyMode) -> Vec<KeyCategory> {
         category("Views", VIEWS.iter().map(|view| format!("{VIEW}{view}")).collect()),
         category("Keys", KEYS.iter().map(|(key, _)| format!("{KEY}{key}")).collect()),
     ];
+    if mode != KeyMode::Drawing {
+        let ids = [SHOW_VIEW, SAVE_VIEW].into_iter().flat_map(|action| SAVED_VIEWS.map(|view| format!("{action}{view}")));
+        categories.push(category("Saved Views", ids.collect()));
+    }
     for spec in solidcraft_engine::command_specs() {
         let Some((tab, panel)) = crate::workspace::destination(spec).filter(|(tab, _)| mode.offers(tab)) else { continue };
         if !known(spec.id) {
@@ -130,6 +166,12 @@ fn job(id: &str) -> Option<ButtonJob> {
 /// frame's input. They do nothing where a 3D mouse's buttons do nothing (`buttons_active`).
 pub fn run(app: &mut SolveApp, ctx: &egui::Context, pressed: &[String], raw: &mut egui::RawInput) {
     for id in pressed {
+        if let Some((view, save)) = saved_view(id) {
+            if buttons_active(app, ctx, raw.focused) {
+                run_saved_view(app, view, save);
+            }
+            continue;
+        }
         if let Some(job) = job(id)
             && buttons_active(app, ctx, raw.focused)
             && !behind_card(ctx, &job)
@@ -178,11 +220,32 @@ mod tests {
                 assert!(offered.iter().any(|offered| offered == id), "{mode:?} {id}");
             }
             for (id, label) in commands(&h.app, mode).into_iter().flat_map(|category| category.commands) {
-                assert!(job(&id).is_some() && !label.is_empty(), "{id}");
+                assert!((job(&id).is_some() || saved_view(&id).is_some()) && !label.is_empty(), "{id}");
             }
         }
         assert_eq!(job("view:sideways"), None);
         assert_eq!(job("no.such_command"), None);
+    }
+
+    #[test]
+    fn a_held_key_saves_the_view_with_the_design_and_a_press_goes_back_to_it() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.navigation.look_at_anim = false;
+        h.app.home.open = false;
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput { focused: true, ..Default::default() };
+        let camera = h.app.cam;
+        run(&mut h.app, &ctx, &["show_view:V1".into()], &mut raw);
+        assert_eq!(h.app.cam, camera, "nothing saved yet: the view stays");
+        run(&mut h.app, &ctx, &["save_view:V1".into()], &mut raw);
+        h.app.animate_view("top");
+        assert_ne!(h.app.cam, camera);
+        run(&mut h.app, &ctx, &["show_view:V1".into()], &mut raw);
+        h.frames(3);
+        assert!((h.app.cam.yaw - camera.yaw).abs() < 1e-9 && (h.app.cam.pitch - camera.pitch).abs() < 1e-9);
+        run(&mut h.app, &ctx, &["save_view:V1".into()], &mut raw);
+        assert_eq!(h.app.session.doc.named_views.len(), 1, "saving again replaces it");
+        assert_eq!(saved_view("save_view:V9"), None);
     }
 
     /// The keys the Drawing profile starts with: each is offered, and Base View's opens its panel.

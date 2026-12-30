@@ -191,6 +191,8 @@
     "ui.machining.inner_radius": "Inner radius",
     "ui.machining.inside": "Inside",
     "ui.machining.kept_in": "Kept in {file}",
+    "ui.machining.key_view_none": "No view is saved on {view} in this design yet: hold the key to save one.",
+    "ui.machining.key_view_saved": "This view is saved on {view}, under Named Views",
     "ui.machining.left": "Left",
     "ui.machining.left_centre": "Left middle",
     "ui.machining.left_hand": "Left hand",

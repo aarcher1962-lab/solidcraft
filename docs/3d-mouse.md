@@ -63,6 +63,10 @@ you are typing in a field.
 
 - 3DxWare keeps these keys in a profile of their own (`SolidCraft`), apart from the one it had for
   `solidcraft.exe` (`solidcraft-KMJ`), so keys mapped there have to be mapped again here.
+- **V1, V2 and V3:** the driver's own *save view* and *view 1* to *3* do nothing here, though it says a view was
+  saved: it would have to hold SolidCraft's camera. Give the keys **Save View V1** (held) and
+  **Restore View V1** (pressed) from SolidCraft's list instead. The view is kept in the design as the
+  named view `V1`.
 - The cap is not part of this. Its axes still come from `solidcraft-KMJ` and Preferences.
 - **Navigate with the 3D mouse** off (Preferences › 3D mouse) disconnects, and the old profile
   applies again. Without the driver nothing changes.
