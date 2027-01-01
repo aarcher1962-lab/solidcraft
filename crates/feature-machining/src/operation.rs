@@ -6,8 +6,10 @@ use serde::{Deserialize, Serialize};
 use crate::tools::{Shape, Tool};
 use crate::{MachiningError, Result};
 
+mod linking;
 mod more;
 mod surfacing;
+pub use linking::{Entry, Finishing, Leads, LiftTo, Linking};
 pub use more::{Bore, Chamfer, Circular, EdgeRef, Engrave, FaceArea, Facing, MAX_PICKS, MAX_THREAD_PASSES, Slot, Thread, Trace};
 pub use surfacing::{MAX_SIDE_PASSES, STRATEGIES, Strategy, Surfacing};
 
@@ -196,6 +198,10 @@ pub struct Contour {
     pub tab_spots: Option<Vec<[f64; 3]>>,
     /// How the depth is split into passes.
     pub stepdown: Stepdown,
+    /// A last pass at the finished size.
+    pub finishing: Finishing,
+    /// Curves onto the wall and off it.
+    pub leads: Leads,
 }
 
 impl Default for Contour {
@@ -210,6 +216,8 @@ impl Default for Contour {
             tabs: Tabs::default(),
             tab_spots: None,
             stepdown: Stepdown::default(),
+            finishing: Finishing::default(),
+            leads: Leads::default(),
         }
     }
 }
@@ -217,6 +225,9 @@ impl Default for Contour {
 impl Contour {
     /// Refuses values a contour can't cut with.
     pub fn validate(&self) -> Result<()> {
+        self.finishing.validate()?;
+        self.leads.validate()?;
+        linking::has_wall(self.side, &self.finishing)?;
         flats(&self.faces)?;
         if !self.bottom_offset.is_finite() || self.bottom_offset.abs() > 1000.0 {
             return Err(MachiningError::Invalid("the bottom offset must be between -1000 and 1000 mm".into()));
@@ -256,6 +267,10 @@ pub struct Pocket {
     pub clearance: f64,
     /// How the depth is split into passes.
     pub stepdown: Stepdown,
+    /// A last pass at the finished size.
+    pub finishing: Finishing,
+    /// Curves onto the wall and off it, on the finishing pass.
+    pub leads: Leads,
 }
 
 impl Default for Pocket {
@@ -267,6 +282,8 @@ impl Default for Pocket {
             stock_to_leave: 0.0,
             clearance: 5.0,
             stepdown: Stepdown::default(),
+            finishing: Finishing::default(),
+            leads: Leads::default(),
         }
     }
 }
@@ -274,6 +291,8 @@ impl Default for Pocket {
 impl Pocket {
     /// Refuses values a pocket can't cut with (the same ranges as a contour's).
     pub fn validate(&self) -> Result<()> {
+        self.finishing.validate()?;
+        self.leads.validate()?;
         flats(&self.faces)?;
         Contour {
             bottom_offset: self.bottom_offset,
@@ -310,6 +329,10 @@ pub struct Adaptive {
     pub level_depth: f64,
     /// How the depth is split into levels; automatic: twice the tool, within its flutes.
     pub stepdown: Stepdown,
+    /// A last pass at the finished size.
+    pub finishing: Finishing,
+    /// Curves onto the wall and off it, on the finishing pass.
+    pub leads: Leads,
 }
 
 fn is_zero(v: &f64) -> bool {
@@ -327,6 +350,8 @@ impl Default for Adaptive {
             load: 0.0,
             level_depth: 0.0,
             stepdown: Stepdown::default(),
+            finishing: Finishing::default(),
+            leads: Leads::default(),
         }
     }
 }
@@ -334,6 +359,8 @@ impl Default for Adaptive {
 impl Adaptive {
     /// Refuses values adaptive clearing can't cut with.
     pub fn validate(&self) -> Result<()> {
+        self.finishing.validate()?;
+        self.leads.validate()?;
         flats(&self.faces)?;
         if !(self.load == 0.0 || (self.load >= 0.01 && self.load <= 100.0)) {
             return Err(MachiningError::Invalid("the load width must be 0 (automatic) or between 0.01 and 100 mm".into()));
@@ -747,6 +774,9 @@ pub struct Operation {
     /// face on the same plane of the same body, or every hole (or boss) of the same diameter.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub alike: bool,
+    /// How it moves between its cuts.
+    #[serde(default, skip_serializing_if = "Linking::is_default")]
+    pub linking: Linking,
     #[serde(flatten)]
     pub kind: Kind,
 }
@@ -755,6 +785,7 @@ impl Operation {
     /// Refuses an operation whose tool or values are out of range.
     pub fn validate(&self) -> Result<()> {
         self.tool.validate()?;
+        self.linking.validate()?;
         self.kind.validate()
     }
 }
@@ -773,6 +804,7 @@ mod tests {
             tool,
             hidden: false,
             alike: false,
+            linking: Linking::default(),
             kind: Kind::Contour(Contour { bottom_offset: -0.3, ..Contour::default() }),
         };
         let text = serde_json::to_string(&op).expect("json");

@@ -425,3 +425,24 @@ fn unusable_input_is_refused_not_a_crash() {
         );
     }
 }
+
+#[test]
+fn a_3d_finishing_pass_follows_roughing_that_leaves_the_amount() {
+    use crate::operation::Finishing;
+    let b = body(land(dome), |_| false);
+    for s in STRATEGIES.iter().copied().filter(|s| s.finishes()) {
+        let op = Surfacing { finishing: Finishing { on: true, amount: 0.5 }, ..setting(s) };
+        let t = suited(s);
+        let path = run(&b, &op, &t).unwrap_or_else(|e| panic!("{}: {e}", s.id()));
+        assert!(gouge(&b, &op, &t, &path) < 0.03, "{}", s.id());
+        // The roughing is what the same operation cuts leaving that much.
+        let rough = run(&b, &Surfacing { stock_to_leave: 0.5, floor_to_leave: 0.5, ..setting(s) }, &t).unwrap();
+        assert_eq!(path.moves.get(..rough.moves.len()), Some(rough.moves.as_slice()), "{}", s.id());
+        assert_eq!(path.passes, rough.passes + 1);
+        let last = Toolpath { moves: path.moves[rough.moves.len()..].to_vec(), ..Toolpath::default() };
+        let low = |p: &Toolpath| left(&b, &t, p, |q| hypot(q[0] - 20.0, q[1] - 15.0) < 3.0);
+        if s != Strategy::Flat && s != Strategy::Contour3d && s != Strategy::Ramp {
+            assert!(low(&last) < 0.12 && low(&rough) > 0.3, "{}: {} then {}", s.id(), low(&rough), low(&last));
+        }
+    }
+}

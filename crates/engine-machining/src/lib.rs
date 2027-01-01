@@ -148,7 +148,10 @@ pub static COMMANDS: &[CommandSpec] = &[
              load? (adaptive: widest sideways bite, mm; 0 = a tenth of the tool), level_depth? (adaptive: mm per level; 0 = twice the tool, within its flutes; the same as stepdown depth), \
              stepdown? ({mode?: auto|passes|depth, passes?, depth? (mm)}: auto is the tool's stepdown (adaptive: levels twice the tool, \
              within its flutes; drill: the peck, and the tool's stepdown a helix turn); passes: that many equal passes (drill: pecks or turns); \
-             depth: equal passes no deeper than that; the other number is kept) \
+             depth: equal passes no deeper than that; the other number is kept), \
+             finishing? ({on?, amount? (mm)}: the passes leave the amount on walls and floors and one last pass takes it off), \
+             leads? ({on?, radius? (mm)}: curves onto the wall and off it; contours, and a pocket's finishing pass), \
+             linking? ({lift?: stock|clearance, plunge_from? (mm above the stock), entry?: plunge|ramp, ramp_angle? (degrees)}) \
              → operation (its id), project. A 2D contour round the face's outer outline",
         ),
     CommandSpec::new("machining.contour", "2D Contour", solidcraft_engine::checked!("machining.contour", ops::new_contour))
@@ -398,7 +401,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&OPERATION_EDIT_CONTRACT)
         .output(output_schema_for::<ops::OperationChanged>)
-        .params("operation (id), name?, visible? (draw its toolpath), tool? (library tool id, copied in), tool_changes? (to the operation's own copy, as machining.tools.edit takes them), face?, side?, direction?, bottom_offset?, stock_to_leave?, clearance?, tabs? ({count?, width?, height?, shape?}), faces?, edges?, options? (the kind's own settings by name), peck? (drill), load? (adaptive), level_depth? (adaptive), stepdown? ({mode?: auto|passes|depth, passes?, depth?}) → operation, project"),
+        .params("operation (id), name?, visible? (draw its toolpath), tool? (library tool id, copied in), tool_changes? (to the operation's own copy, as machining.tools.edit takes them), face?, side?, direction?, bottom_offset?, stock_to_leave?, clearance?, tabs? ({count?, width?, height?, shape?}), faces?, edges?, options? (the kind's own settings by name), peck? (drill), load? (adaptive), level_depth? (adaptive), stepdown? ({mode?: auto|passes|depth, passes?, depth?}), finishing?, leads?, linking? (as machining.operation.add) → operation, project"),
     CommandSpec::new("machining.operation.remove", "Remove Operation", solidcraft_engine::checked!("machining.operation.remove", ops::remove))
         .icon("delete")
         .read_only()

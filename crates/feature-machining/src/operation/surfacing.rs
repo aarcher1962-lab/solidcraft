@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{Direction, EdgeRef, FaceRef, MAX_PICKS, Stepdown, more};
+use super::{Direction, EdgeRef, FaceRef, Finishing, MAX_PICKS, Stepdown, more};
 use crate::tools::{Shape, Tool};
 use crate::{MachiningError, Result};
 
@@ -210,6 +210,8 @@ pub struct Surfacing {
     pub previous_diameter: f64,
     /// How closely passes follow the surface (mm).
     pub tolerance: f64,
+    /// Once more over the surface at the finished size.
+    pub finishing: Finishing,
 }
 
 /// Most passes to each side of a pencil cut.
@@ -246,6 +248,7 @@ impl Default for Surfacing {
             side_passes: 0,
             previous_diameter: 0.0,
             tolerance: 0.01,
+            finishing: Finishing::default(),
         }
     }
 }
@@ -259,6 +262,7 @@ impl Surfacing {
 
     /// Refuses values it can't cut with.
     pub fn validate(&self) -> Result<()> {
+        self.finishing.validate()?;
         if self.faces.len().saturating_add(self.edges.len()) > MAX_PICKS {
             return Err(MachiningError::Invalid(format!("one operation takes at most {MAX_PICKS} edges and faces")));
         }

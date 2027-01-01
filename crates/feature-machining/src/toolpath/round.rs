@@ -1,6 +1,7 @@
 //! Round walls: boring holes in a helix, circular milling of round pockets and bosses, and
 //! threads.
 
+use super::finish::rough_depths;
 use super::{Builder, Heights, MAX_PASSES, MAX_RINGS, PLUNGE_FIT, Toolpath, cut_depths, helix_down, nearest_order};
 use crate::operation::{Bore, Circular, Direction, Stepdown, Thread};
 use crate::profile::Hole;
@@ -29,9 +30,10 @@ pub fn bore(holes: &[Hole], o: &Bore, tool: &Tool, stock_top: f64) -> Result<Too
     tool.validate()?;
     end_mill(tool, "boring")?;
     let tr = tool.diameter / 2.0;
+    let left = o.finishing.left();
     for h in holes {
         h.validate()?;
-        if h.radius - o.stock_to_leave - tr <= PLUNGE_FIT {
+        if h.radius - o.stock_to_leave - left - tr <= PLUNGE_FIT {
             return Err(MachiningError::Invalid(format!(
                 "a {:.3} mm tool can't bore a {:.3} mm hole: it needs room to go round. Choose a smaller tool, or use Drill",
                 tool.diameter,
@@ -49,7 +51,7 @@ pub fn bore(holes: &[Hole], o: &Bore, tool: &Tool, stock_top: f64) -> Result<Too
         let bottom = h.bottom + o.bottom_offset;
         let wall = h.radius - o.stock_to_leave - tr;
         // From the wall in, until what is left in the middle is within the cutter's reach.
-        let mut radii = vec![wall];
+        let mut radii = vec![wall - left];
         while let Some(&last) = radii.last()
             && o.clear_middle
             && last > 0.9 * tr
@@ -58,6 +60,10 @@ pub fn bore(holes: &[Hole], o: &Bore, tool: &Tool, stock_top: f64) -> Result<Too
                 return Err(MachiningError::Invalid(format!("the hole needs more than {MAX_RINGS} rings: use a larger tool or stepover")));
             }
             radii.push((last - step).max(0.5 * tr));
+        }
+        // Down the wall once more at the finished size.
+        if left > 0.0 {
+            radii.insert(0, wall);
         }
         if o.repeat {
             radii.insert(0, wall);
@@ -86,11 +92,16 @@ pub fn circular(walls: &[(Hole, bool)], o: &Circular, tool: &Tool, stock_top: f6
     let step = if o.stepover > 0.0 { o.stepover } else { tool.stepover_mm() }.clamp(0.01, tool.diameter);
     let heights = Heights::new(stock_top, o.clearance);
     let (feed, plunge) = (tool.cutting.feed, tool.cutting.plunge_feed);
+    let left = o.finishing.left();
     let mut b = Builder::new();
     let mut most = 0;
     for (h, hole) in walls {
         h.validate()?;
-        let (_, depths) = cut_depths(h.bottom + o.bottom_offset, tool, stock_top, &o.stepdown)?;
+        let (bottom, mut depths) = rough_depths(h.bottom + o.bottom_offset, left, tool, stock_top, &o.stepdown)?;
+        let roughed = depths.len();
+        if left > 0.0 {
+            depths.push(bottom);
+        }
         most = most.max(depths.len());
         let centre = [h.x, h.y];
         // Climb milling keeps the wall on the right: anticlockwise in a hole, clockwise round a boss.
@@ -98,7 +109,8 @@ pub fn circular(walls: &[(Hole, bool)], o: &Circular, tool: &Tool, stock_top: f6
         let sweep = if anticlockwise { PI } else { -PI };
         // The circles' radii, the wall's last.
         let mut radii: Vec<f64> = Vec::new();
-        let wall = if *hole { h.radius - o.stock_to_leave - tr } else { h.radius + o.stock_to_leave + tr };
+        let finished = if *hole { h.radius - o.stock_to_leave - tr } else { h.radius + o.stock_to_leave + tr };
+        let wall = if *hole { finished - left } else { finished + left };
         if *hole && wall <= PLUNGE_FIT {
             return Err(MachiningError::Invalid(format!(
                 "a {:.3} mm tool can't go round inside a {:.3} mm hole: choose a smaller tool",
@@ -139,14 +151,16 @@ pub fn circular(walls: &[(Hole, bool)], o: &Circular, tool: &Tool, stock_top: f6
                 // Down in the open, then in to the first circle.
                 b.enter([h.x + edge.max(first) + tr + STAND_OFF, h.y, z], heights, plunge)?;
             }
-            for &r in radii.iter().skip(usize::from(*hole)) {
+            // The last pass goes over the floor, then round the wall at the finished size.
+            let end = (level >= roughed).then_some(&finished);
+            for &r in radii.iter().skip(usize::from(*hole)).chain(end) {
                 b.line([h.x + r, h.y, z], feed)?;
                 b.arc([h.x - r, h.y, z], centre, sweep, feed)?;
                 b.arc([h.x + r, h.y, z], centre, sweep, feed)?;
             }
             above = z;
         }
-        let out = if *hole { h.x } else { h.x + wall + STAND_OFF };
+        let out = if *hole { h.x } else { h.x + finished + STAND_OFF };
         b.line([out, h.y, above], feed)?;
         if let Some(a) = b.at {
             b.rapid([a[0], a[1], heights.lift])?;

@@ -452,7 +452,26 @@ fn pline(ring: &[P2]) -> Polyline<f64> {
 
 /// The toolpath of a 3D operation over `body` in `stock`. `runs` are the edges picked, `flow` the
 /// picked faces' own lines.
+///
+/// With a finishing pass it is worked out twice: keeping the finish amount off the surface, then at
+/// the finished size. Clearing leaves steps, so its finishing pass goes over the surface instead:
+/// level passes down the steep parts and rings over the rest.
 pub fn surfacing(body: &Body, runs: &[Run], flow: &[Flow], op: &Surfacing, tool: &Tool, stock: &Bounds) -> Result<Toolpath> {
+    op.validate()?;
+    let left = op.finishing.left();
+    if left <= 0.0 || !op.strategy.finishes() {
+        return once(body, runs, flow, op, tool, stock);
+    }
+    let rough =
+        Surfacing { stock_to_leave: op.stock_to_leave + left, floor_to_leave: op.floor_to_leave + left, finishing: Default::default(), ..op.clone() };
+    let mut last = Surfacing { finishing: Default::default(), ..op.clone() };
+    if op.strategy.clears() {
+        last = Surfacing { strategy: Strategy::SteepShallow, stepdown: Default::default(), stepover: 0.0, ..last };
+    }
+    super::finish::then(once(body, runs, flow, &rough, tool, stock)?, once(body, runs, flow, &last, tool, stock)?)
+}
+
+fn once(body: &Body, runs: &[Run], flow: &[Flow], op: &Surfacing, tool: &Tool, stock: &Bounds) -> Result<Toolpath> {
     body.validate()?;
     op.validate()?;
     tool.validate()?;

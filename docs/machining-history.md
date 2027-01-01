@@ -234,6 +234,15 @@ changed by later ones, and paths are as they were at the time.
   - While the pointer is over a setup's row the view shows that setup alone: its body, copies, stock and toolpaths. A click makes it the setup worked on. Its toolpaths are drawn on every part of its array, but facing the whole stock only once, as it is cut.
   - Past 200,000 points the copies' toolpaths are drawn coarser; the first part's never are.
 
+- **Finishing pass and the Linking tab.**
+  - Finishing pass (Passes tab, off; Finish amount 0.1 mm): `Finishing` is kept in each kind that has a wall or floor to finish. Contours and bores leave it on the wall only, as they are mostly cut through; facing on the floor; pockets, adaptive, slots and circular milling on both. Not for drilling, threads, traces, engraving, chamfers, or 3D Pencil, Corner and Project.
+  - The last pass goes the whole depth at once, as it takes so little. A neck only just wider than the cutter is closed to the roughing, so there the last pass would be a full-depth slot: `finish::unreached` finds such walls and they are cut in the stepdown's passes.
+  - Holding tabs are placed on the finished path first and carried over to the roughing path, so they line up.
+  - 3D operations are worked out twice, the second time at the finished size. Clearing leaves steps, so its last pass is Steep and Shallow with the same tool. Turning it on there sets the stock to leave to 0 (it starts at 0.3 for a separate finishing operation); turning it off puts it back.
+  - Linking tab: how high it lifts between cuts, where plunges start, ramps in place of plunges, and curves onto a wall and off it. The first three are `Operation.linking`, laid over the finished moves by `toolpath::linked`. The curves (`Leads`) need the wall, so contours and the finishing pass of pockets have them. Everything starts as it was, so older operations cut the same.
+  - A ramp zigzags over the start of the cut it leads to. A curve is halved until it clears every wall and tab, and left out when none fits.
+  - Format 17: an older build would drop the finishing pass without a word.
+
 ## Bites
 1. Machining tab, card, sidecar project, New Setup. *(done)*
 2. Setup: stock and work origin. *(done)*
@@ -260,3 +269,4 @@ changed by later ones, and paths are as they were at the time.
 23. Setups shown and hidden, tools and hover in the Browser. *(done)*
 24. Merged SolidCraft 0.76.0: the ribbon's sections and labels are now in `crates/engine/src/ribbon.rs`, Rust is 1.100.1, and `scripts/machining/one-heavy.sh` compiles the biggest crates one at a time. *(done)*
 25. The 3D mouse's keys follow the mode: the 3Dconnexion driver is told Sketch, Model, Machining or Drawing. *(done)*
+26. A finishing pass, and the Linking tab's settings. *(done)*

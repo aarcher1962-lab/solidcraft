@@ -24,7 +24,8 @@ use cavalier_contours::core::math::Vector2;
 use cavalier_contours::polyline::{PlineSource, PlineSourceMut, Polyline};
 use cavalier_contours::shape_algorithms::{Shape, ShapeOffsetOptions};
 
-use super::{Builder, Heights, MAX_ISLANDS, MAX_MOVES, MAX_PASSES, MAX_RINGS, Move, Seg, Toolpath, cut_depths, cut_round, pass_depths};
+use super::finish::{Cleared, finish_area, no_room};
+use super::{Builder, Heights, MAX_ISLANDS, MAX_MOVES, MAX_PASSES, MAX_RINGS, Move, Seg, Toolpath, cut_depths, cut_round, pass_depths, segs_of};
 use crate::operation::{Adaptive, Direction, Stepdown};
 use crate::profile::Profile;
 use crate::tools::{Shape as ToolShape, Tool};
@@ -370,11 +371,15 @@ pub fn adaptive(outer: &Profile, islands: &[Profile], a: &Adaptive, tool: &Tool,
     let (bottom, _) = cut_depths(outer.z + a.bottom_offset, tool, stock_top, &Stepdown::default())?;
     let mut chosen = a.clone();
     chosen.upgrade();
-    let level = chosen.stepdown.step(stock_top - bottom, (2.0 * d).min(tool.flute_length));
+    let left = a.finishing.left();
+    if left > 0.0 && stock_top - bottom - left <= 1e-6 {
+        return Err(MachiningError::Invalid(format!("the finish amount ({left:.2} mm) is as much as the whole cut is deep: make it smaller")));
+    }
+    let level = chosen.stepdown.step(stock_top - bottom - left, (2.0 * d).min(tool.flute_length));
     if level > tool.flute_length + 1e-9 {
         return Err(MachiningError::Invalid(format!("the level depth ({level:.2} mm) is more than the tool's {:.2} mm flutes", tool.flute_length)));
     }
-    let depths = pass_depths(stock_top, bottom, level)?;
+    let depths = pass_depths(stock_top, bottom + left, level)?;
 
     let mut plines = vec![outer.anticlockwise_pline()];
     for island in islands {
@@ -383,7 +388,7 @@ pub fn adaptive(outer: &Profile, islands: &[Profile], a: &Adaptive, tool: &Tool,
         plines.push(pl);
     }
     let r = d / 2.0;
-    let steps = plan(&Area::Walls(plines), r, a.stock_to_leave, load, a.direction)?;
+    let steps = plan(&Area::Walls(plines.clone()), r, a.stock_to_leave + left, load, a.direction).map_err(|e| no_room(e, left))?;
 
     let heights = Heights::new(stock_top, a.clearance);
     let mut b = Builder::new();
@@ -392,7 +397,24 @@ pub fn adaptive(outer: &Profile, islands: &[Profile], a: &Adaptive, tool: &Tool,
         cut_level(&mut b, &steps, above, z, a.direction, heights, tool)?;
         above = z;
     }
-    b.finish(heights, depths.len())
+    if left <= 0.0 {
+        return b.finish(heights, depths.len());
+    }
+    let walls: Vec<Vec<Seg>> = plines.iter().map(segs_of).collect();
+    let cleared = Cleared {
+        shape: &Shape::from_plines(plines),
+        walls: &walls,
+        reach: r + a.stock_to_leave,
+        left,
+        above,
+        bottom,
+        stock_top,
+        direction: a.direction,
+        lead: a.leads.wanted(),
+        pass: tool.cutting.stepdown,
+    };
+    finish_area(&mut b, &cleared, heights, tool)?;
+    b.finish(heights, depths.len() + 1)
 }
 
 /// Cuts a plan at the level `z`; everything it covers is already cleared down to `above`.

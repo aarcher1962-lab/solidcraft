@@ -8,7 +8,8 @@ use solidcraft_engine::Sel;
 use solidcraft_feature_machining::project::default_setup_name;
 use solidcraft_feature_machining::tools::{Tool, Units};
 use solidcraft_feature_machining::{
-    Array, Bounds, Direction, EdgeRef, FaceRef, KIND_IDS, Kind, Layout, Picks, ProgramOptions, Side, StepMode, Stock, Strategy, WorkOrigin,
+    Array, Bounds, Direction, EdgeRef, FaceRef, KIND_IDS, Kind, Layout, Linking, Picks, ProgramOptions, Side, StepMode, Stock, Strategy, Surfacing,
+    WorkOrigin,
 };
 
 use super::tab_spots::{self, Placing};
@@ -85,6 +86,8 @@ pub(super) struct OpDialog {
     side: Option<Side>,
     direction: Option<Direction>,
     numbers: Numbers,
+    /// How it moves between its cuts.
+    linking: Linking,
     /// The system of the tools listed.
     units: Units,
     /// What was picked in the design when last looked at: a change is taken up at once.

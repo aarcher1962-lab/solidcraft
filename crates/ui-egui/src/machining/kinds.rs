@@ -4,14 +4,14 @@
 use serde_json::{Map, Value, json};
 use solidcraft_feature_machining::operation::{MAX_SIDE_PASSES, MAX_THREAD_PASSES};
 use solidcraft_feature_machining::tools::{Shape, Tool};
-use solidcraft_feature_machining::{FaceArea, Kind, Strategy, Surfacing};
+use solidcraft_feature_machining::{Entry, FaceArea, Kind, LiftTo, Linking, Strategy, Surfacing};
 
 use super::{length_row, mm, numeric};
 use crate::ui_kit;
 
 /// What a kind is pointed at, and the settings the dialog sends by names of their own.
-const SENT_APART: [&str; 11] =
-    ["kind", "strategy", "face", "faces", "edges", "side", "direction", "bottom_offset", "stock_to_leave", "clearance", "stepdown"];
+const SENT_APART: [&str; 12] =
+    ["kind", "strategy", "face", "faces", "edges", "side", "direction", "bottom_offset", "stock_to_leave", "clearance", "stepdown", "finishing"];
 
 /// Common threads: the name and the pitch (mm).
 const THREADS: &[(&str, f64)] = &[
@@ -210,5 +210,65 @@ pub(super) fn passes(ui: &mut egui::Ui, kind: &mut Kind, tool: Option<&Tool>) {
             }
         }
         Kind::Contour(_) | Kind::Pocket(_) | Kind::Adaptive(_) | Kind::Drill(_) | Kind::Trace(_) | Kind::Chamfer(_) => {}
+    }
+}
+
+/// The Passes tab's finishing pass. Turning one on for a 3D roughing operation stops it leaving
+/// stock for another operation, as it now finishes by itself; true when it changed that.
+pub(super) fn finishing(ui: &mut egui::Ui, kind: &mut Kind) -> bool {
+    let Some(f) = kind.finishing_mut() else { return false };
+    let changed = ui_kit::checkbox(ui, tr!("ui.machining.finishing_pass"), &mut f.on).changed();
+    let on = f.on;
+    if on {
+        length_row(ui, tr!("ui.machining.finish_amount"), &mut f.amount, 0.01..=5.0);
+    }
+    let clears = matches!(kind, Kind::Surface(x) if x.strategy.clears());
+    if on {
+        let note = match kind {
+            _ if clears => tr!("ui.machining.finishing_note_3d_rough"),
+            Kind::Surface(_) => tr!("ui.machining.finishing_note_3d"),
+            Kind::Contour(_) | Kind::Bore(_) => tr!("ui.machining.finishing_note_wall"),
+            Kind::Face(_) => tr!("ui.machining.finishing_note_floor"),
+            _ => tr!("ui.machining.finishing_note"),
+        };
+        ui_kit::text(ui, note, ui_kit::Text::Note("machining_finishing_note"));
+    }
+    changed && clears
+}
+
+/// The Linking tab: how it lifts and comes down, its ramps and its leads.
+pub(super) fn linking(ui: &mut egui::Ui, kind: &mut Kind, link: &mut Linking, along_line: bool) {
+    let mut lift = usize::from(link.lift == LiftTo::Clearance);
+    let lifts = [tr!("ui.machining.lift_stock"), tr!("ui.machining.lift_clearance")];
+    if ui_kit::choice_row(ui, tr!("ui.machining.lift_to"), "machining_lift_to", &mut lift, &lifts).changed() {
+        link.lift = if lift == 1 { LiftTo::Clearance } else { LiftTo::Stock };
+    }
+    length_row(ui, tr!("ui.machining.plunge_from"), &mut link.plunge_from, 0.1..=100.0);
+    ui_kit::text(ui, tr!("ui.machining.plunge_from_note"), ui_kit::Text::Note("machining_plunge_from_note"));
+    if kind.ramps() {
+        let mut entry = usize::from(link.entry == Entry::Ramp);
+        let entries = [tr!("ui.machining.entry_plunge"), tr!("ui.machining.entry_ramp")];
+        if ui_kit::choice_row(ui, tr!("ui.machining.entry"), "machining_entry", &mut entry, &entries).changed() {
+            link.entry = if entry == 1 { Entry::Ramp } else { Entry::Plunge };
+        }
+        if link.entry == Entry::Ramp {
+            degrees(ui, tr!("ui.machining.ramp_angle"), &mut link.ramp_angle, 0.5..=45.0);
+            ui_kit::text(ui, tr!("ui.machining.ramp_note"), ui_kit::Text::Note("machining_ramp_note"));
+        }
+    }
+    let finishes = kind.finishing().is_some_and(|f| f.on);
+    let contour = matches!(kind, Kind::Contour(_));
+    if let Some(leads) = kind.leads_mut().filter(|_| !along_line) {
+        // A pocket's walls are led onto by its finishing pass.
+        let label = if contour { tr!("ui.machining.leads") } else { tr!("ui.machining.leads_finishing") };
+        ui.add_enabled_ui(contour || finishes, |ui| {
+            ui_kit::checkbox(ui, label, &mut leads.on);
+        });
+        if !contour && !finishes {
+            ui_kit::text(ui, tr!("ui.machining.leads_need_finishing"), ui_kit::Text::Note("machining_leads_need_finishing"));
+        } else if leads.on {
+            length_row(ui, tr!("ui.machining.lead_radius"), &mut leads.radius, 0.1..=50.0);
+            ui_kit::text(ui, tr!("ui.machining.leads_note"), ui_kit::Text::Note("machining_leads_note"));
+        }
     }
 }

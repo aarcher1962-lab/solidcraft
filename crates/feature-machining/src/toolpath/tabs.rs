@@ -9,7 +9,7 @@ use crate::operation::MAX_TABS;
 const MOST: f64 = 0.8;
 
 /// The nearest point of a closed path to `p`: how far along it is, and how far away.
-fn nearest(segs: &[Seg], p: [f64; 2]) -> Option<(f64, f64)> {
+pub(super) fn nearest(segs: &[Seg], p: [f64; 2]) -> Option<(f64, f64)> {
     let mut start = 0.0;
     let mut best: Option<(f64, f64)> = None;
     for seg in segs {
@@ -88,21 +88,11 @@ fn part(seg: &Seg, a: f64, b: f64) -> Seg {
     Seg { from: seg.at(a), to: seg.at(b), arc: seg.arc.map(|(c, sweep)| (c, sweep * share)), length: b - a }
 }
 
-/// The path started where no tab is, as the cutter comes down there: where it starts now if that is
-/// clear, else midway between the two tabs furthest apart.
-pub(super) fn started_clear(segs: Vec<Seg>, mut centres: Vec<f64>, span: f64) -> (Vec<Seg>, Vec<f64>) {
-    let total = total(&segs);
-    centres.sort_by(f64::total_cmp);
-    let (Some(first), Some(last)) = (centres.first().copied(), centres.last().copied()) else { return (segs, centres) };
-    if first >= span / 2.0 && total - last >= span / 2.0 {
-        return (segs, centres);
-    }
-    let next = centres.iter().skip(1).copied().chain([first + total]);
-    let gaps = centres.iter().zip(next).map(|(a, b)| (b - a, (a + b) / 2.0));
-    let start = gaps.max_by(|a, b| a.0.total_cmp(&b.0)).map_or(0.0, |(_, mid)| mid.rem_euclid(total));
+/// A closed path started `start` mm further round.
+pub(super) fn turned_to(segs: &[Seg], start: f64) -> Vec<Seg> {
     let (mut before, mut after) = (Vec::new(), Vec::new());
     let mut at = 0.0;
-    for seg in segs {
+    for &seg in segs {
         let cut = start - at;
         at += seg.length;
         if cut <= 1e-6 {
@@ -115,6 +105,22 @@ pub(super) fn started_clear(segs: Vec<Seg>, mut centres: Vec<f64>, span: f64) ->
         }
     }
     after.extend(before);
+    after
+}
+
+/// The path started where no tab is, as the cutter comes down there: where it starts now if that is
+/// clear, else midway between the two tabs furthest apart.
+pub(super) fn started_clear(segs: Vec<Seg>, mut centres: Vec<f64>, span: f64) -> (Vec<Seg>, Vec<f64>) {
+    let total = total(&segs);
+    centres.sort_by(f64::total_cmp);
+    let (Some(first), Some(last)) = (centres.first().copied(), centres.last().copied()) else { return (segs, centres) };
+    if first >= span / 2.0 && total - last >= span / 2.0 {
+        return (segs, centres);
+    }
+    let next = centres.iter().skip(1).copied().chain([first + total]);
+    let gaps = centres.iter().zip(next).map(|(a, b)| (b - a, (a + b) / 2.0));
+    let start = gaps.max_by(|a, b| a.0.total_cmp(&b.0)).map_or(0.0, |(_, mid)| mid.rem_euclid(total));
+    let after = turned_to(&segs, start);
     let mut centres: Vec<f64> = centres.into_iter().map(|c| (c - start).rem_euclid(total)).collect();
     centres.sort_by(f64::total_cmp);
     (after, centres)
@@ -131,7 +137,7 @@ fn nearest_outline(outlines: &[Vec<Seg>], heights: &[f64], spot: [f64; 3]) -> Op
 }
 
 /// The point `along` mm round a path.
-fn point_at(segs: &[Seg], along: f64) -> [f64; 2] {
+pub(super) fn point_at(segs: &[Seg], along: f64) -> [f64; 2] {
     let mut left = along;
     for seg in segs {
         if left <= seg.length {

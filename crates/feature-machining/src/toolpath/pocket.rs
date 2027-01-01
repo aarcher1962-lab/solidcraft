@@ -1,5 +1,6 @@
 //! 2D Pocket: rings from the wall in, round the islands.
 
+use super::finish::{Cleared, finish_area};
 use super::*;
 
 /// Most rings one pocket level is cleared in; bounds work on hostile input.
@@ -17,6 +18,9 @@ pub const MAX_ISLANDS: usize = 1000;
 /// Rings are joined by a short cut when the next one starts within one and a half stepovers;
 /// otherwise the cutter lifts above the stock, moves, drops to just above the last pass's depth
 /// (already cleared) and plunges.
+///
+/// With a finishing pass, all that keeps the finish amount off the floor and the walls, and the
+/// last pass takes it off.
 pub fn pocket(outer: &Profile, islands: &[Profile], p: &Pocket, tool: &Tool, stock_top: f64) -> Result<Toolpath> {
     outer.validate()?;
     if islands.len() > MAX_ISLANDS {
@@ -27,7 +31,8 @@ pub fn pocket(outer: &Profile, islands: &[Profile], p: &Pocket, tool: &Tool, sto
     }
     p.validate()?;
     tool.validate()?;
-    let (_, depths) = cut_depths(outer.z + p.bottom_offset, tool, stock_top, &p.stepdown)?;
+    let left = p.finishing.left();
+    let (bottom, depths) = finish::rough_depths(outer.z + p.bottom_offset, left, tool, stock_top, &p.stepdown)?;
 
     // The region: the wall anticlockwise, each island clockwise (a hole in the shape).
     let mut plines = vec![outer.anticlockwise_pline()];
@@ -36,17 +41,35 @@ pub fn pocket(outer: &Profile, islands: &[Profile], p: &Pocket, tool: &Tool, sto
         pl.invert_direction_mut();
         plines.push(pl);
     }
+    let walls: Vec<Vec<Seg>> = plines.iter().map(segs_of).collect();
     let shape = Shape::from_plines(plines);
     let step = (tool.diameter * tool.cutting.stepover).max(0.01);
     let radius = tool.diameter / 2.0;
-    let levels = rings(&shape, radius + p.stock_to_leave, step, 0.9 * radius)?;
+    let levels = rings(&shape, radius + p.stock_to_leave + left, step, 0.9 * radius)?;
     if levels.is_empty() {
-        return Err(MachiningError::Invalid(format!("a {:.3} mm tool doesn't fit inside this pocket", tool.diameter)));
+        let e = MachiningError::Invalid(format!("a {:.3} mm tool doesn't fit inside this pocket", tool.diameter));
+        return Err(finish::no_room(e, left));
     }
     let mut b = Builder::new();
     let heights = Heights::new(stock_top, p.clearance);
     clear_rings(&mut b, levels, p.direction, &depths, stock_top, step, heights, tool, |_, _| true)?;
-    b.finish(heights, depths.len())
+    if left <= 0.0 {
+        return b.finish(heights, depths.len());
+    }
+    let cleared = Cleared {
+        shape: &shape,
+        walls: &walls,
+        reach: radius + p.stock_to_leave,
+        left,
+        above: bottom + left,
+        bottom,
+        stock_top,
+        direction: p.direction,
+        lead: p.leads.wanted(),
+        pass: p.stepdown.step(stock_top - bottom, tool.cutting.stepdown),
+    };
+    finish_area(&mut b, &cleared, heights, tool)?;
+    b.finish(heights, depths.len() + 1)
 }
 
 /// The rings that clear `shape`: the first `first` mm inside its edges, each next one `step`
@@ -80,7 +103,7 @@ pub(super) fn rings(shape: &Shape<f64>, first: f64, step: f64, last: f64) -> Res
 }
 
 /// The outlines of a shape that are worth cutting along.
-fn usable_rings(sh: &Shape<f64>) -> Vec<Polyline<f64>> {
+pub(super) fn usable_rings(sh: &Shape<f64>) -> Vec<Polyline<f64>> {
     let usable = |pl: &Polyline<f64>| pl.is_closed() && pl.vertex_count() >= 2 && pl.area().abs() > 1e-9;
     sh.ccw_plines.iter().chain(sh.cw_plines.iter()).map(|ip| ip.polyline.clone()).filter(usable).collect()
 }

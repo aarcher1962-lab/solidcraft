@@ -2,7 +2,8 @@
 
 use cad_geom::det::{cos, sin};
 
-use super::{Builder, Heights, MAX_RINGS, Toolpath, cut_depths};
+use super::finish::rough_depths;
+use super::{Builder, Heights, MAX_RINGS, Toolpath};
 use crate::operation::{Direction, Facing};
 use crate::tools::Tool;
 use crate::{MachiningError, Result};
@@ -26,7 +27,11 @@ pub fn facing(min: [f64; 2], max: [f64; 2], z: f64, f: &Facing, tool: &Tool, sto
                 .into(),
         ));
     }
-    let (_, depths) = cut_depths(z + f.bottom_offset, tool, stock_top, &f.stepdown)?;
+    let left = f.finishing.left();
+    let (bottom, mut depths) = rough_depths(z + f.bottom_offset, left, tool, stock_top, &f.stepdown)?;
+    if left > 0.0 {
+        depths.push(bottom);
+    }
     let r = tool.diameter / 2.0;
     let step = if f.stepover > 0.0 { f.stepover } else { tool.stepover_mm() }.clamp(0.01, tool.diameter);
     // `u` runs along a pass and `v` across them, to its left.

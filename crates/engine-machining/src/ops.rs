@@ -7,8 +7,8 @@ use solidcraft_engine::params::bad;
 use solidcraft_engine::{Result, Session};
 use solidcraft_feature_machining::toolpath::{self, Carving, Move};
 use solidcraft_feature_machining::{
-    Bounds, Contour, Direction, EdgeRef, FaceArea, FaceRef, Hole, KIND_IDS, Kind, Operation, Picks, Profile, Project, Run, Setup, Side, StepMode,
-    Strategy, TabShape, turned_over,
+    Bounds, Contour, Direction, EdgeRef, Entry, FaceArea, FaceRef, Hole, KIND_IDS, Kind, LiftTo, Linking, Operation, Picks, Profile, Project, Run,
+    Setup, Side, StepMode, Strategy, TabShape, turned_over,
 };
 
 use crate::{ProjectReport, geometry, parts, reply, report, store, surfacing, tools};
@@ -79,6 +79,19 @@ pub struct AddParams {
     /// How the depth is split into passes: any of mode (auto|passes|depth), passes, depth (mm).
     #[serde(default)]
     pub stepdown: Option<StepdownChange>,
+    /// A last pass at the finished size, which the passes before it leave a little for: any of on,
+    /// amount (mm). For contours, pockets, adaptive clearing, facing, slots, bores, circular milling
+    /// and most 3D operations.
+    #[serde(default)]
+    pub finishing: Option<FinishingChange>,
+    /// Curving onto the wall and off it: any of on, radius (mm). For contours, and for the
+    /// finishing pass of a pocket or adaptive clearing.
+    #[serde(default)]
+    pub leads: Option<LeadsChange>,
+    /// How it moves between its cuts: any of lift (stock|clearance), plunge_from (mm above the
+    /// stock), entry (plunge|ramp), ramp_angle (degrees).
+    #[serde(default)]
+    pub linking: Option<LinkingChange>,
 }
 
 /// The parameters of the ribbon's operation buttons (`machining.contour` and the rest): `machining.operation.add` with its kind fixed, the setup
@@ -263,6 +276,56 @@ pub struct StepdownChange {
     pub depth: Option<f64>,
 }
 
+/// Finishing-pass values to change; missing ones keep their value.
+#[derive(Debug, Clone, Copy, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FinishingChange {
+    #[serde(default)]
+    pub on: Option<bool>,
+    /// What the roughing leaves and the last pass takes off (mm).
+    #[serde(default)]
+    pub amount: Option<f64>,
+}
+
+/// Lead values to change; missing ones keep their value.
+#[derive(Debug, Clone, Copy, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LeadsChange {
+    #[serde(default)]
+    pub on: Option<bool>,
+    /// The curve's radius (mm); made smaller where there isn't room.
+    #[serde(default)]
+    pub radius: Option<f64>,
+}
+
+/// Linking values to change; missing ones keep their value.
+#[derive(Debug, Clone, Copy, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LinkingChange {
+    /// How high it lifts between cuts: stock (just clear of it) or clearance (the clearance height).
+    #[serde(default)]
+    #[schemars(with = "Option<String>")]
+    pub lift: Option<LiftTo>,
+    /// How far above the stock the rapid down ends and the plunge starts (mm).
+    #[serde(default)]
+    pub plunge_from: Option<f64>,
+    /// How it goes down to a cut: plunge (straight down) or ramp (sloping along the cut).
+    #[serde(default)]
+    #[schemars(with = "Option<String>")]
+    pub entry: Option<Entry>,
+    #[serde(default)]
+    pub ramp_angle: Option<f64>,
+}
+
+impl LinkingChange {
+    fn apply(self, l: &mut Linking) {
+        l.lift = self.lift.unwrap_or(l.lift);
+        l.plunge_from = self.plunge_from.unwrap_or(l.plunge_from);
+        l.entry = self.entry.unwrap_or(l.entry);
+        l.ramp_angle = self.ramp_angle.unwrap_or(l.ramp_angle);
+    }
+}
+
 /// `machining.operation.edit`'s parameters.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -326,6 +389,19 @@ pub struct EditParams {
     /// How the depth is split into passes: any of mode (auto|passes|depth), passes, depth (mm).
     #[serde(default)]
     pub stepdown: Option<StepdownChange>,
+    /// A last pass at the finished size, which the passes before it leave a little for: any of on,
+    /// amount (mm). For contours, pockets, adaptive clearing, facing, slots, bores, circular milling
+    /// and most 3D operations.
+    #[serde(default)]
+    pub finishing: Option<FinishingChange>,
+    /// Curving onto the wall and off it: any of on, radius (mm). For contours, and for the
+    /// finishing pass of a pocket or adaptive clearing.
+    #[serde(default)]
+    pub leads: Option<LeadsChange>,
+    /// How it moves between its cuts: any of lift (stock|clearance), plunge_from (mm above the
+    /// stock), entry (plunge|ramp), ramp_angle (degrees).
+    #[serde(default)]
+    pub linking: Option<LinkingChange>,
 }
 
 /// `machining.operation.remove`'s parameters.
@@ -546,6 +622,12 @@ fn shapes(s: &mut Session, cmd: &str, kind: &Kind, alike: bool, cut: Cut) -> Res
 /// An operation's toolpath from the model as it is now, in `stock`, both in its setup's own
 /// coordinates; `cut` is what its setup cuts.
 pub(crate) fn compute(s: &mut Session, cmd: &str, op: &Operation, stock: &Bounds, cut: Cut) -> Result<toolpath::Toolpath> {
+    let path = cuts(s, cmd, op, stock, cut)?;
+    toolpath::linked(path, &op.linking, op.kind.clearance(), op.kind.ramps()).map_err(|e| bad(cmd, format!("{}: {e}", op.name)))
+}
+
+/// Its cuts, with the usual moves between them.
+fn cuts(s: &mut Session, cmd: &str, op: &Operation, stock: &Bounds, cut: Cut) -> Result<toolpath::Toolpath> {
     if let Kind::Surface(x) = &op.kind {
         return surfacing::compute(s, cmd, op, x, cut, stock);
     }
@@ -628,6 +710,8 @@ struct Changes {
     load: Option<f64>,
     level_depth: Option<f64>,
     stepdown: Option<StepdownChange>,
+    finishing: Option<FinishingChange>,
+    leads: Option<LeadsChange>,
 }
 
 /// Applies `ch` to an operation's kind; refuses values its kind doesn't have.
@@ -714,6 +798,16 @@ fn apply(kind: &mut Kind, ch: &Changes) -> std::result::Result<(), String> {
             put("load", ch.load.map(Value::from));
             set_options(kind, &given)?;
         }
+    }
+    if let Some(c) = ch.finishing {
+        let f = kind.finishing_mut().ok_or("this operation has no finishing pass: it has no wall or floor to leave material on")?;
+        f.on = c.on.unwrap_or(f.on);
+        f.amount = c.amount.unwrap_or(f.amount);
+    }
+    if let Some(c) = ch.leads {
+        let l = kind.leads_mut().ok_or("only contours, pockets and adaptive clearing curve onto a wall")?;
+        l.on = c.on.unwrap_or(l.on);
+        l.radius = c.radius.unwrap_or(l.radius);
     }
     if ch.level_depth.is_none() && ch.stepdown.is_none() {
         return Ok(());
@@ -853,6 +947,8 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> Result<Value> {
         load: a.load,
         level_depth: a.level_depth,
         stepdown: a.stepdown,
+        finishing: a.finishing,
+        leads: a.leads,
     };
     apply(&mut kind, &changes).map_err(|e| bad(CMD, e))?;
     set_options(&mut kind, &a.options.unwrap_or_default()).map_err(|e| bad(CMD, e))?;
@@ -860,8 +956,12 @@ pub(crate) fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let parts = parts(s);
     let (operation, entry) = store::edit(s, CMD, |project: &mut Project| {
         let id = project.add_operation(a.setup, a.name.as_deref(), tool, kind).map_err(|e| bad(CMD, e.to_string()))?;
-        if a.alike {
-            project.edit_operation(id, |op| op.alike = true).map_err(|e| bad(CMD, e.to_string()))?;
+        if a.alike || a.linking.is_some() {
+            let change = |op: &mut Operation| {
+                op.alike = a.alike;
+                a.linking.unwrap_or_default().apply(&mut op.linking);
+            };
+            project.edit_operation(id, change).map_err(|e| bad(CMD, e.to_string()))?;
         }
         Ok(id)
     })?;
@@ -883,6 +983,8 @@ pub(crate) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         load: e.load,
         level_depth: e.level_depth,
         stepdown: e.stepdown,
+        finishing: e.finishing,
+        leads: e.leads,
     };
     // Try the changes on a copy first, so a value its kind doesn't have changes nothing.
     let (mut kind, own_tool, alike, body, flip) = store::with(s, CMD, |entry| {
@@ -930,6 +1032,7 @@ pub(crate) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
                     op.hidden = !visible;
                 }
                 op.alike = alike;
+                e.linking.unwrap_or_default().apply(&mut op.linking);
                 op.kind = kind;
             })
             .map_err(|err| bad(CMD, err.to_string()))

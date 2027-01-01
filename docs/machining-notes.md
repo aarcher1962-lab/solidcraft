@@ -16,9 +16,11 @@ cargo run --release -p solidcraft
 ## Where things live
 - `crates/feature-machining/src/`: the project and toolpath maths, plain values only.
   - `project.rs`, `setup.rs`, `array.rs`: what is saved. `tools.rs`: the tool library.
-  - `operation.rs`, `operation/more.rs` (the later 2D kinds), `operation/surfacing.rs` (3D): settings.
+  - `operation.rs`, `operation/more.rs` (the later 2D kinds), `operation/surfacing.rs` (3D), `operation/linking.rs` (finishing pass,
+    leads, linking): settings.
   - `toolpath.rs`: moves, depth passes, joining rings. One file per 2D kind in `toolpath/`
     (`contour`, `pocket`, `drill`, `facing`, `slot`, `round`, `edges`, `engrave`).
+  - `toolpath/finish.rs`: the finishing pass and leads. `toolpath/linked.rs`: lifts, plunges and ramps.
   - `toolpath/adaptive.rs`: the plan; `adaptive/{grid,walks}.rs`: its grid and its walks.
   - `toolpath/surfacing.rs`: the 3D plan and joining passes; `surfacing/levels.rs` (level layers),
     `patterns.rs` (lines laid over the body), `rings.rs` (even distance), `corners.rs`.
@@ -48,7 +50,7 @@ cargo run --release -p solidcraft
 **The design**
 - Machining never changes the design, its file or its undo. The project is
   `<design>.machining.json` beside it, written after every change once the design has a file.
-- The project file is format 16. Older formats load; a newer or unreadable one is refused and never
+- The project file is format 17. Older formats load; a newer or unreadable one is refused and never
   overwritten. A new saved setting needs a default, and a new format when older builds can't read it.
 - The tool library is per user (`%LOCALAPPDATA%\SolidCraft\Machining\tools.json`, format 3). An
   operation keeps its own copy of its tool. Sizes are kept in mm whatever units show.
@@ -63,6 +65,10 @@ cargo run --release -p solidcraft
   strategy can cut into the body. Picked faces only bound where 3D passes run.
 - A move between cuts stays down only where the way is known to be clear; otherwise it lifts.
 - No pass is deeper than the tool's flutes. A cut that can't be made says why.
+- With a finishing pass, no pass before the last goes nearer the finished size than its amount. Where
+  roughing couldn't reach, the last pass is cut in stepdown passes, never a full-depth slot.
+- Linking is worked out on the finished moves, so a new kind gets it for nothing (`Kind::ramps` says
+  if its plunges can be ramps). A ramp only runs over the cut it leads to, never below it.
 - Several faces are cut each to its own height, highest first (`toolpath::in_turn`).
 
 **The post**
@@ -95,7 +101,7 @@ because a skill needs a row in upstream's `AGENTS.md`, which is at its size limi
 ## Not done
 - Round stock, turning, tilted setups. A setup's stock starts whole: it doesn't know what another
   setup (the other side) has already cut.
-- Linking has no settings; the simulation doesn't show the thread itself.
+- The simulation doesn't show the thread itself.
 - No real cut has been reported yet: do an air cut first.
 
 ## Build notes

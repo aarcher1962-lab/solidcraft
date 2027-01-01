@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{Contour, Direction, FaceRef, MAX_HOLES, Side, Stepdown, flats, one_or_more};
+use super::{Contour, Direction, FaceRef, Finishing, MAX_HOLES, Side, Stepdown, flats, one_or_more};
 use crate::{MachiningError, Result};
 
 /// Most faces or edges one operation follows.
@@ -71,6 +71,8 @@ pub struct Facing {
     pub bottom_offset: f64,
     pub clearance: f64,
     pub stepdown: Stepdown,
+    /// A last pass at the finished size.
+    pub finishing: Finishing,
 }
 
 fn clearance() -> f64 {
@@ -90,12 +92,14 @@ impl Default for Facing {
             bottom_offset: 0.0,
             clearance: clearance(),
             stepdown: Stepdown::default(),
+            finishing: Finishing::default(),
         }
     }
 }
 
 impl Facing {
     pub fn validate(&self) -> Result<()> {
+        self.finishing.validate()?;
         flats(&self.faces)?;
         within("the pass angle (degrees)", self.angle, 0.0, 180.0)?;
         within("the stepover (mm; 0 for the tool's)", self.stepover, 0.0, 100.0)?;
@@ -117,16 +121,27 @@ pub struct Slot {
     pub bottom_offset: f64,
     pub clearance: f64,
     pub stepdown: Stepdown,
+    /// A last pass at the finished size.
+    pub finishing: Finishing,
 }
 
 impl Default for Slot {
     fn default() -> Self {
-        Self { faces: Vec::new(), ramp: true, direction: Direction::Climb, bottom_offset: 0.0, clearance: clearance(), stepdown: Stepdown::default() }
+        Self {
+            faces: Vec::new(),
+            ramp: true,
+            direction: Direction::Climb,
+            bottom_offset: 0.0,
+            clearance: clearance(),
+            stepdown: Stepdown::default(),
+            finishing: Finishing::default(),
+        }
     }
 }
 
 impl Slot {
     pub fn validate(&self) -> Result<()> {
+        self.finishing.validate()?;
         flats(&self.faces)?;
         shared(self.bottom_offset, 0.0, self.clearance, self.stepdown)
     }
@@ -238,6 +253,8 @@ pub struct Bore {
     pub clearance: f64,
     /// How far down each turn goes.
     pub stepdown: Stepdown,
+    /// A last pass at the finished size.
+    pub finishing: Finishing,
 }
 
 impl Default for Bore {
@@ -251,12 +268,14 @@ impl Default for Bore {
             bottom_offset: 0.0,
             clearance: clearance(),
             stepdown: Stepdown::default(),
+            finishing: Finishing::default(),
         }
     }
 }
 
 impl Bore {
     pub fn validate(&self) -> Result<()> {
+        self.finishing.validate()?;
         walls(&self.faces, "boring")?;
         shared(self.bottom_offset, self.stock_to_leave, self.clearance, self.stepdown)
     }
@@ -276,6 +295,8 @@ pub struct Circular {
     pub bottom_offset: f64,
     pub clearance: f64,
     pub stepdown: Stepdown,
+    /// A last pass at the finished size.
+    pub finishing: Finishing,
 }
 
 impl Default for Circular {
@@ -289,12 +310,14 @@ impl Default for Circular {
             bottom_offset: 0.0,
             clearance: clearance(),
             stepdown: Stepdown::default(),
+            finishing: Finishing::default(),
         }
     }
 }
 
 impl Circular {
     pub fn validate(&self) -> Result<()> {
+        self.finishing.validate()?;
         walls(&self.faces, "circular milling")?;
         within("the stepover (mm; 0 for the tool's)", self.stepover, 0.0, 100.0)?;
         within("the material round a boss (mm)", self.around, 0.0, 500.0)?;

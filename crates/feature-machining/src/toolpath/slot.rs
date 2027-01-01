@@ -3,7 +3,8 @@
 use cad_geom::det::{atan2, hypot, tan};
 use cavalier_contours::polyline::{PlineCreation, PlineSource, PlineSourceMut, Polyline};
 
-use super::{Builder, Heights, Seg, Toolpath, cut_depths, cut_round, segs_of};
+use super::finish::rough_depths;
+use super::{Builder, Heights, Seg, Toolpath, cut_round, segs_of};
 use crate::operation::{Direction, Slot};
 use crate::profile::Profile;
 use crate::tools::Tool;
@@ -134,16 +135,20 @@ pub fn slot(outline: &Profile, s: &Slot, tool: &Tool, stock_top: f64) -> Result<
         m.from = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
         m.to = [b[0] + (a[0] - b[0]) * t, b[1] + (a[1] - b[1]) * t];
     }
-    let (_, depths) = cut_depths(outline.z + s.bottom_offset, tool, stock_top, &s.stepdown)?;
+    let left = s.finishing.left();
+    let (bottom, mut depths) = rough_depths(outline.z + s.bottom_offset, left, tool, stock_top, &s.stepdown)?;
     let mut line = Polyline::with_capacity(2, false);
     line.add(m.from[0], m.from[1], m.bulge);
     line.add(m.to[0], m.to[1], 0.0);
     let there = segs_of(&line);
     line.invert_direction_mut();
     let back = segs_of(&line);
-    // The wall, unless one pass down the middle reaches it.
-    let wall: Vec<Vec<Seg>> = if m.width - d > FIT {
-        let mut loops = outline.anticlockwise_pline().parallel_offset(d / 2.0);
+    // The wall with `keep` left on it, unless one pass down the middle reaches it.
+    let wall = |keep: f64| -> Vec<Vec<Seg>> {
+        if m.width - d - 2.0 * keep <= FIT {
+            return Vec::new();
+        }
+        let mut loops = outline.anticlockwise_pline().parallel_offset(d / 2.0 + keep);
         for pl in &mut loops {
             // Climb milling keeps the wall on the right, going round anticlockwise.
             if (pl.area() > 0.0) != (s.direction == Direction::Climb) {
@@ -151,15 +156,18 @@ pub fn slot(outline: &Profile, s: &Slot, tool: &Tool, stock_top: f64) -> Result<
             }
         }
         loops.iter().filter(|pl| pl.is_closed() && pl.area().abs() > 1e-9).map(segs_of).collect()
-    } else {
-        Vec::new()
     };
+    let (rough, last) = (wall(left), wall(0.0));
+    let roughed = depths.len();
+    if left > 0.0 {
+        depths.push(bottom);
+    }
     let heights = Heights::new(stock_top, s.clearance);
     let (feed, plunge) = (tool.cutting.feed, tool.cutting.plunge_feed);
     let mut b = Builder::new();
     b.enter([m.from[0], m.from[1], stock_top], heights, plunge)?;
     let mut at_from = true;
-    for &z in &depths {
+    for (pass, &z) in depths.iter().enumerate() {
         let way = |from: bool| if from { &there } else { &back };
         if s.ramp {
             // Down along the slot, then back over what the ramp left.
@@ -173,7 +181,7 @@ pub fn slot(outline: &Profile, s: &Slot, tool: &Tool, stock_top: f64) -> Result<
             at_from = !at_from;
         }
         let home = b.at;
-        for ring in &wall {
+        for ring in if pass < roughed { &rough } else { &last } {
             if let (Some(first), Some(home)) = (ring.first(), home) {
                 b.line([first.from[0], first.from[1], z], feed)?;
                 cut_round(&mut b, ring, &[], z, feed, plunge)?;

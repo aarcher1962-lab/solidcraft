@@ -174,6 +174,7 @@ pub(in crate::machining) fn open_new_operation(app: &mut SolveApp, kind: &'stati
         side,
         direction,
         numbers,
+        linking: Linking::default(),
         units,
         seen: Vec::new(),
         alike: false,
@@ -216,6 +217,7 @@ pub(in crate::machining) fn open_operation(app: &mut SolveApp, setup: &SetupView
         side,
         direction,
         numbers,
+        linking: op.linking,
         passes,
         tab: TAB_TOOL,
         error: None,
@@ -285,9 +287,7 @@ pub(super) fn show_operation(app: &mut SolveApp, ctx: &egui::Context) {
                     ui_kit::text(ui, note, ui_kit::Text::Note("machining_heights_note"));
                 }
                 TAB_PASSES => passes_tab(ui, &text, &mut d, tool.as_ref()),
-                _ => {
-                    ui_kit::text(ui, &text.linking_note, ui_kit::Text::Note("machining_linking_note"));
-                }
+                _ => super::super::kinds::linking(ui, &mut d.kind, &mut d.linking, d.side == Some(Side::On)),
             });
             if !has_geometry(&d.kind) {
                 ui_kit::text(ui, need(&d.kind), ui_kit::Text::Note("machining_need_geometry"));
@@ -628,6 +628,16 @@ fn passes_tab(ui: &mut egui::Ui, text: &Texts, d: &mut OpDialog, tool: Option<&T
     if let Some(leave) = &mut d.numbers.stock_to_leave {
         length_row(ui, &text.stock_to_leave, leave, 0.0..=if matches!(d.kind, Kind::Surface(_)) { 10.0 } else { 100.0 });
     }
+    // Cut along the line there is no wall to finish.
+    if d.side != Some(Side::On) && super::super::kinds::finishing(ui, &mut d.kind) {
+        let on = d.kind.finishing().is_some_and(|f| f.on);
+        if let Kind::Surface(x) = &mut d.kind {
+            let usual = Surfacing::new(x.strategy);
+            let leave = if on { 0.0 } else { usual.stock_to_leave };
+            x.floor_to_leave = leave;
+            d.numbers.stock_to_leave = Some(leave);
+        }
+    }
     // The stepdown: automatic, a number of passes or a pass depth.
     let Some(stepdown) = &mut d.numbers.stepdown else { return };
     let auto_depth = match (&d.kind, tool) {
@@ -728,6 +738,14 @@ fn apply_operation(app: &mut SolveApp, d: &OpDialog) -> Result<(), String> {
     if let Some(leave) = n.stock_to_leave {
         p.insert("stock_to_leave".into(), json!(leave));
     }
+    if let Some(mut finishing) = d.kind.finishing() {
+        finishing.on &= d.side != Some(Side::On);
+        p.insert("finishing".into(), json!(finishing));
+    }
+    if let Some(leads) = d.kind.leads() {
+        p.insert("leads".into(), json!(leads));
+    }
+    p.insert("linking".into(), json!(d.linking));
     if let Some(tabs) = n.tabs {
         p.insert("tabs".into(), json!(tabs));
     }

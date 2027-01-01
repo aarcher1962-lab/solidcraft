@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::array::Array;
-use crate::operation::{Kind, MAX_OPERATIONS, Operation};
+use crate::operation::{Kind, Linking, MAX_OPERATIONS, Operation};
 #[cfg(test)]
 use crate::setup::StockPlace;
 use crate::setup::{Stock, WorkOrigin};
@@ -25,7 +25,8 @@ use crate::{MachiningError, Result};
 /// 11: every operation takes several faces, and can take all that are like them.
 /// 12: 3D operations. 13: setups flipped over, to cut the part's underside. 14: arrays leave stock
 /// round their outside. 15: holding tabs can be triangular. 16: they can be placed by hand.
-pub const FORMAT: u32 = 16;
+/// 17: a finishing pass, and how an operation moves between its cuts.
+pub const FORMAT: u32 = 17;
 
 /// The largest sidecar read (bytes). Projects are small; anything bigger is not ours.
 pub const MAX_SIDECAR_BYTES: usize = 8 * 1024 * 1024;
@@ -300,7 +301,7 @@ impl Project {
         if count >= MAX_OPERATIONS {
             return Err(MachiningError::Invalid(format!("a setup holds at most {MAX_OPERATIONS} operations")));
         }
-        let mut op = Operation { id: 0, name: String::new(), tool, hidden: false, alike: false, kind };
+        let mut op = Operation { id: 0, name: String::new(), tool, hidden: false, alike: false, linking: Linking::default(), kind };
         op.validate()?;
         op.id = self.take_id()?;
         op.name = name.map(clean_name).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("{} {}", op.kind.label(), count + 1));

@@ -759,3 +759,60 @@ fn a_setup_hides_and_an_operations_own_tool_changes_alone() {
     }
     assert_eq!(tool(&s.execute("machining.setup.edit", &json!({"setup": 1, "visible": true})).expect("shown")), tool(&edited));
 }
+
+#[test]
+fn finishing_passes_leads_and_linking_are_set_posted_and_simulated_without_harm() {
+    let mut s = session();
+    s.execute("solid.box", &json!({"length": 80, "width": 60, "height": 10, "body_name": "Tray"})).expect("box");
+    let measured = s.execute("machining.setup.add", &json!({})).expect("setup");
+    let min: [f64; 3] = serde_json::from_value(measured["project"]["model_box"]["min"].clone()).expect("min");
+    let hollow = json!({"length": 50, "width": 30, "height": 6, "corner": [min[0] + 15.0, min[1] + 15.0, min[2] + 4.0], "operation": "cut", "targets": ["Tray"]});
+    s.execute("solid.box", &hollow).expect("hollow");
+    let faces = s.execute("model.faces", &json!({"body": "Tray"})).expect("faces");
+    let floor = index_where(&faces, "faces", |f| {
+        f["plane_normal"][2].as_f64().is_some_and(|n| n > 0.999) && f["centroid"][2].as_f64().is_some_and(|c| (c - min[2] - 4.0).abs() < 1e-6)
+    });
+    let bottom = flat_face(&mut s, "Tray", -1.0);
+    let finishing = json!({"on": true, "amount": 0.2});
+    let linking = json!({"lift": "clearance", "plunge_from": 2.0, "entry": "ramp", "ramp_angle": 4.0});
+    for (kind, face) in [("pocket", floor), ("adaptive", floor), ("pocket3d", floor), ("contour", bottom)] {
+        let mut p = json!({"setup": 1, "tool": 2, "kind": kind, "linking": linking, "finishing": finishing});
+        if kind != "pocket3d" {
+            p["face"] = json!({"body": "Tray", "index": face});
+            p["leads"] = json!({"on": true});
+        } else {
+            p["faces"] = json!([]);
+        }
+        let added = s.execute("machining.operation.add", &p).unwrap_or_else(|e| panic!("{kind}: {e}"));
+        let ops = added["project"]["setups"][0]["operations"].as_array().expect("operations");
+        let op = ops.last().expect("one");
+        assert_eq!((&op["finishing"], &op["linking"]), (&finishing, &linking), "{kind}");
+        let id = &op["id"];
+        let passes =
+            |s: &mut Session| s.execute("machining.toolpath", &json!({"operation": id})).unwrap_or_else(|e| panic!("{kind}: {e}"))["passes"].clone();
+        let with = passes(&mut s).as_u64().expect("passes");
+        // One value changes alone.
+        s.execute("machining.operation.edit", &json!({"operation": id, "finishing": {"on": false}})).expect("off");
+        assert_eq!(passes(&mut s).as_u64(), Some(with - 1), "{kind}");
+        let back =
+            s.execute("machining.operation.edit", &json!({"operation": id, "finishing": {"on": true}, "linking": {"ramp_angle": 3.0}})).expect("on");
+        let ops = back["project"]["setups"][0]["operations"].as_array().expect("operations");
+        let op = ops.last().expect("one");
+        assert_eq!((op["finishing"]["amount"].as_f64(), &op["linking"]["entry"]), (Some(0.2), &json!("ramp")), "{kind}");
+        for bad in [
+            json!({"finishing": {"amount": -1}}),
+            json!({"linking": {"ramp_angle": 90}}),
+            json!({"linking": {"plunge_from": 0}}),
+            json!({"linking": {"lift": "moon"}}),
+        ] {
+            let mut p = bad.clone();
+            p["operation"] = id.clone();
+            assert!(s.execute("machining.operation.edit", &p).is_err(), "{kind} {bad}");
+        }
+    }
+    let sim = s.execute("machining.simulate", &json!({"setup": 1, "check": true, "problems": true, "side": 120})).expect("simulates");
+    assert_eq!(sim["problems"], json!([]), "nothing is hit or gouged");
+    // Refused where there is nothing to finish.
+    let hole = json!({"setup": 1, "tool": 2, "kind": "trace", "face": {"body": "Tray", "index": bottom}, "finishing": finishing});
+    assert!(s.execute("machining.operation.add", &hole).is_err());
+}
